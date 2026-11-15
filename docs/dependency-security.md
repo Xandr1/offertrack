@@ -35,11 +35,17 @@ The pnpm 12 lockfile is split into environment and project documents by
 `scripts/osv/split-pnpm-lockfile.sh`. Both documents are explicit scanner
 inputs; an unexpected lockfile layout fails before scanning.
 
-The baseline verified locally with OSV-Scanner 2.3.8 on 2026-08-01 is:
+The baseline verified locally with OSV-Scanner 2.3.8 on 2026-11-15 is:
 
-- unaccepted findings: **0**;
-- accepted, documented findings: **0**; and
-- raw findings: **0**.
+- blocking Critical findings: **0** (down from 6 before remediation);
+- non-blocking High findings: **11**;
+- non-blocking Medium findings: **8**;
+- Low or unknown-severity findings: **0**;
+- ignored advisory IDs: **0**; and
+- raw findings: **19**, including repeated packages across the two Python locks.
+
+The scanner returned 1 because non-blocking findings remain; the unchanged
+Critical-only evaluator returned 0.
 
 The GitHub Actions job prints a Critical/High/Medium/Low breakdown and advisory
 IDs, reports findings with missing or unusable severity separately, and retains
@@ -67,7 +73,7 @@ verification. `allowBuilds` is the build-script policy, with scripts for
 
 The following overrides retain the reviewed fixed versions. Convergence
 selectors (`package@`) pin only dependency edges whose declared semver ranges
-accept the target. `@babel/core@`, `form-data@`, `nanoid@`, and `postcss@` use
+accept the target. `@babel/core@`, `form-data@`, `handlebars@`, `nanoid@`, and `postcss@` use
 this form; the two old PostCSS selectors converge on one target. The separate
 `brace-expansion` and `js-yaml` selectors retain fixes for two major versions,
 which a single convergence selector cannot express. `browserslist@<=4.28.6`
@@ -82,6 +88,7 @@ These security overrides are temporary:
 | `@babel/core@` -> 7.29.6 | `GHSA-4x5r-pxfx-6jf8` | Jest/ts-jest | The supported upstream graph resolves 7.29.6 or later without the override. |
 | `brace-expansion` 1.1.14 -> 1.1.18 and 5.0.6 -> 5.0.9 | `GHSA-mh99-v99m-4gvg`, `GHSA-rgw5-rvv9-x895` | `minimatch` 3.x and 10.x through ESLint and Jest | Both supported `minimatch` branches resolve their corresponding fixed `brace-expansion` release. |
 | `form-data@` -> 4.0.6 | `GHSA-hmw2-7cc7-3qxx` | `jest-environment-jsdom` -> `jsdom` | jsdom's supported graph resolves 4.0.6 or later. |
+| `handlebars@` -> 4.7.10 | `GHSA-8r5x-fm3f-whwj`, `GHSA-p8wg-vrv2-v86f` | `ts-jest` | The supported ts-jest graph resolves 4.7.10 or later without the override. |
 | `baseline-browser-mapping` 2.10.32 -> 2.11.21 | `GHSA-w5vr-8v7q-w6rv` | Next/browserslist | The supported graph resolves 2.11.21 or later without the override. |
 | `js-yaml` 3.14.2 -> 3.15.2 | `GHSA-h67p-54hq-rp68`, `GHSA-5p4m-2wfm-xmqj`, `GHSA-2883-xcg3-v3hh` | Jest coverage -> `@istanbuljs/load-nyc-config` | The Jest coverage graph resolves a fixed 3.x release or removes it. |
 | `js-yaml` 4.1.1 -> 4.3.2 | `GHSA-h67p-54hq-rp68`, `GHSA-5p4m-2wfm-xmqj`, `GHSA-2883-xcg3-v3hh` | ESLint | The supported ESLint graph resolves 4.3.2 or later. |
@@ -90,9 +97,17 @@ These security overrides are temporary:
 | `sharp` -> 0.35.5 | `GHSA-f88m-g3jw-g9cj`, `GHSA-wq5f-xc86-pv6w` | Next | The supported Next graph resolves a fixed Sharp release without the override. |
 
 After regeneration, a frozen pnpm install resolved each fixed version. Frontend
-lint, typecheck, all 42 Jest suites (270 tests), and the Next production build
+lint, typecheck, all 49 Jest suites (336 tests), and the Next production build
 passed in the CI Node/pnpm toolchain. Remove an override only after the same
 checks and the Critical-only OSV policy passes without it.
+
+Next.js and `eslint-config-next` are pinned together at 16.4.1. This fixes the
+Critical image-optimization and cache-function RCE advisories
+[`GHSA-2464-fhr4-w9xw`](https://github.com/vercel/next.js/security/advisories/GHSA-2464-fhr4-w9xw)
+and [`GHSA-673q-mjm6-r5xr`](https://github.com/vercel/next.js/security/advisories/GHSA-673q-mjm6-r5xr).
+The Handlebars override fixes the two Critical JavaScript-injection advisories
+in the test dependency graph. The OSV threshold, scan coverage, fail-closed
+checks, and advisory-ignore configuration are unchanged.
 
 ## Maven dependency management
 
@@ -186,6 +201,12 @@ independently verifies and installs the committed production lock,
 The test dependency range now requires pytest 9.0.3 or later within major
 version 9, resolving `GHSA-6w46-j5rx-g56g`; the generated test lock currently
 resolves pytest 9.1.1.
+
+Both Python locks resolve `certifi` 2026.10.18, which removes compromised
+emSign CA trust for
+[`GHSA-6q48-6c7w-9gw2`](https://github.com/certifi/python-certifi/security/advisories/GHSA-6q48-6c7w-9gw2)
+(`PYSEC-2026-4320`). This targeted regeneration constrains the other packages
+to their existing versions and updates both lock checksum manifests.
 
 Normal service startup and tests do not install the local project. If packaging
 verification requires an installation, first install all third-party build and
