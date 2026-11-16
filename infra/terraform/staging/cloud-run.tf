@@ -155,6 +155,13 @@ resource "google_cloud_run_v2_service" "ai" {
   deletion_protection = true
   ingress             = "INGRESS_TRAFFIC_ALL"
 
+  # Create disabled. Lifecycle automation owns these two service-level fields;
+  # revision limits, all other scaling parameters, and the template stay here.
+  scaling {
+    scaling_mode          = "MANUAL"
+    manual_instance_count = 0
+  }
+
   template {
     service_account                  = google_service_account.staging["ai"].email
     timeout                          = "60s"
@@ -253,7 +260,7 @@ resource "google_cloud_run_v2_service" "ai" {
   }
 
   lifecycle {
-    ignore_changes = [template[0].containers[0].image, traffic]
+    ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
   }
 
   depends_on = [
@@ -276,6 +283,11 @@ resource "google_cloud_run_v2_service" "core" {
   ingress              = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
   default_uri_disabled = true
   invoker_iam_disabled = true
+
+  scaling {
+    scaling_mode          = "MANUAL"
+    manual_instance_count = 0
+  }
 
   template {
     service_account                  = google_service_account.staging["core"].email
@@ -376,7 +388,7 @@ resource "google_cloud_run_v2_service" "core" {
   }
 
   lifecycle {
-    ignore_changes = [template[0].containers[0].image, traffic]
+    ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
   }
 
   depends_on = [
@@ -464,6 +476,11 @@ resource "google_cloud_run_v2_service" "web" {
   default_uri_disabled = true
   invoker_iam_disabled = true
 
+  scaling {
+    scaling_mode          = "MANUAL"
+    manual_instance_count = 0
+  }
+
   template {
     service_account                  = google_service_account.staging["web"].email
     timeout                          = "30s"
@@ -542,7 +559,7 @@ resource "google_cloud_run_v2_service" "web" {
   }
 
   lifecycle {
-    ignore_changes = [template[0].containers[0].image, traffic]
+    ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
   }
 
   depends_on = [google_project_service.required["run.googleapis.com"]]

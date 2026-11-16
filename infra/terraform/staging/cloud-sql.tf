@@ -6,6 +6,8 @@ resource "google_sql_database_instance" "postgres" {
   deletion_protection = true
 
   settings {
+    # Safe initial state; ON/OFF owns only this temporary activation switch.
+    activation_policy           = "NEVER"
     tier                        = var.cloud_sql_tier
     edition                     = "ENTERPRISE"
     availability_type           = "ZONAL"
@@ -62,9 +64,9 @@ resource "google_sql_database_instance" "postgres" {
   }
 
   lifecycle {
-    # Cloud SQL updates disk_size after API-driven automatic growth. Ignoring only
-    # that field prevents Terraform from attempting an unsupported disk shrink.
-    ignore_changes = [settings[0].disk_size]
+    # Ignore automatic disk growth to avoid unsupported shrink, and only the
+    # temporary activation policy owned by staging lifecycle automation.
+    ignore_changes = [settings[0].disk_size, settings[0].activation_policy]
   }
 
   depends_on = [

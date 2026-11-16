@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""On-demand staging. Only field-masked scaling, tag cleanup, and SQL activation writes.
+
+All cloud I/O goes through Http.request; no SDK or third-party dependencies.
+GCS generations fence every state/lock update. GitHub proves abandoned lock owners
+terminal before recovery; elapsed wall time alone never permits stealing a lock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import os
+import re
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
+
+from cloud import ApiFailure, Failure, Http, access_token
+
+PROJECT = "offertrack-staging"
+NUMBER = "765846644391"
+REGION = "europe-central2"
+SQL = "offertrack-stg-postgres"
+JOB = "offertrack-stg-migrate"
+BUCKET = "offertrack-staging-lifecycle-765846644391"
+OBJECT = "lifecycle.json"
+REPO = "Xandr1/offertrack"
+PARENT = f"projects/{PROJECT}/locations/{REGION}"
+RUN = "https://run.googleapis.com/v2/"
+SQL_API = f"https://sqladmin.googleapis.com/v1/projects/{PROJECT}"
+SERVICES = ("ai", "core", "web")
+STATES = {"off", "on", "activating", "stopping"}
+PHASES = {"validate", "lease", "sql-start", "enable-ai", "enable-core", "enable-web",
+          "health", "disable-web", "disable-core", "disable-ai", "drain", "sql-stop",
+          "verify-off", "ready", "deploy"}
+
+
+def utcnow():
+    return datetime.now(UTC)
+
+
+def stamp(value):
+    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def instant(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        raise Failure("Lifecycle timestamp must be UTC RFC3339 seconds")
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise Failure("Lifecycle timestamp is invalid") from None
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+class MissingState(Failure):
+    pass
+
+
+def validate_state(state, now=None):
+    require(isinstance(state, dict) and set(state) == {
+        "version", "project", "region", "state", "expires_at", "activated_at",
+        "updated_at", "phase", "lock",
+    }, "Lifecycle state is missing or malformed; use the documented recovery procedure")
+    require(type(state["version"]) is int and state["version"] == 1 and state["project"] == PROJECT and state["region"] == REGION,
+            "Lifecycle state targets an unexpected environment")
+    require(state["state"] in STATES and state["phase"] in PHASES, "Invalid lifecycle state or phase")
+    instant(state["updated_at"])
+    if now is not None:
+        require(instant(state["updated_at"]) <= now + timedelta(seconds=30), "Lifecycle update timestamp is in the future")
+    if state["state"] == "off" or (state["state"] == "stopping" and state["expires_at"] is None):
+        require(state["expires_at"] is None and state["activated_at"] is None, "OFF/shutdown state contains an inconsistent lease")
+    else:
+        start, expiry = instant(state["activated_at"]), instant(state["expires_at"])
+        require(timedelta(0) < expiry - start <= timedelta(hours=20), "Lifecycle lease exceeds its permitted bounds")
+        if now is not None:
+            require(start <= now + timedelta(seconds=30), "Lifecycle activation timestamp is in the future")
+    lock = state["lock"]
+    if lock is not None:
+        require(isinstance(lock, dict) and set(lock) == {"run_id", "attempt", "operation"}, "Malformed lifecycle lock")
+        require(all(isinstance(lock[key], str) and re.fullmatch(r"[1-9][0-9]*", lock[key])
+                    for key in ("run_id", "attempt")), "Malformed lifecycle lock owner")
+        require(lock["operation"] in {"on", "off", "expire", "deploy"}, "Malformed lifecycle lock operation")
+    return state
+
+
+class Store:
+    def __init__(self, http, token, now=utcnow):
+        self.http, self.token = http, token
+        self.now = now
+        self.url = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o/{OBJECT}"
+
+    def read(self):
+        try:
+            metadata = self.http.request("GET", self.url, token=self.token)
+        except ApiFailure as error:
+            if error.status == 404:
+                raise MissingState("Lifecycle metadata is missing; apply Terraform and bootstrap explicit Staging OFF with initialize=true") from None
+            raise
+        generation = metadata.get("generation")
+        require(isinstance(generation, str) and generation.isdigit(), "Invalid lifecycle object generation")
+        # Pin the content read to the exact metadata generation, avoiding a TOCTOU read.
+        state = self.http.request("GET", self.url + "?" + urlencode({"alt": "media", "generation": generation}), token=self.token)
+        return validate_state(state, self.now()), generation
+
+    def write(self, state, generation):
+        validate_state(state, self.now())
+        url = f"https://storage.googleapis.com/upload/storage/v1/b/{BUCKET}/o?" + urlencode({
+            "uploadType": "media", "name": OBJECT, "ifGenerationMatch": generation,
+        })
+        try:
+            result = self.http.request("POST", url, token=self.token, body=state)
+        except ApiFailure as error:
+            if error.status == 412:
+                raise Failure("Lifecycle state changed concurrently; no overwrite was made, rerun after the owning workflow completes") from None
+            raise
+        new_generation = result.get("generation")
+        require(isinstance(new_generation, str) and new_generation.isdigit(), "Invalid state-write acknowledgement; rerun to reconcile")
+        return new_generation
+
+
+class Lifecycle:
+    def __init__(self, http, token, domain, owner, *, now=utcnow, monotonic=time.monotonic, pause=time.sleep):
+        require(bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}", domain))
+                and not domain.endswith(".run.app"), "STAGING_BASE_DOMAIN must match the Terraform-owned domain")
+        self.http, self.token, self.domain, self.owner = http, token, domain, owner
+        self.now, self.monotonic, self.pause = now, monotonic, pause
+        self.store = Store(http, token, now=now)
+        self.state, self.generation = None, None
+        self.locked = False
+        self.phase = "validate"
+
+    def api(self, method, url, body=None):
+        return self.http.request(method, url, token=self.token, body=body)
+
+    def poll(self, check, seconds, description):
+        deadline = self.monotonic() + seconds
+        while True:
+            value = check()
+            if value:
+                return value
+            remaining = deadline - self.monotonic()
+            require(remaining > 0, f"Timed out during {description}; rerun ON/OFF to reconcile")
+            self.pause(min(5, remaining))
+
+    def save(self, **changes):
+        self.state.update(changes, updated_at=stamp(self.now()))
+        self.generation = self.store.write(self.state, self.generation)
+
+    def phase_start(self, phase):
+        self.phase = phase
+        self.save(phase=phase)
+        print(f"staging-lifecycle: phase={phase}", flush=True)
+
+    def acquire(self, operation):
+        self.state, self.generation = self.store.read()
+        lock = self.state["lock"]
+        if lock:
+            # Even a rerun must prove its previous attempt stopped. Never steal a
+            # live deployment's lock because the activation lease has expired.
+            require(any(lock[key] != self.owner[key] for key in self.owner), "This workflow attempt already owns an operation; concurrent invocation refused")
+            token = os.environ.get("GITHUB_TOKEN", "")
+            require(bool(token), "GitHub token required to establish abandoned-lock owner status")
+            run = self.http.request("GET", f"https://api.github.com/repos/{REPO}/actions/runs/"
+                                    f"{lock['run_id']}/attempts/{lock['attempt']}", token=token)
+            require(str(run.get("id")) == lock["run_id"] and str(run.get("run_attempt")) == lock["attempt"]
+                    and run.get("repository", {}).get("full_name") == REPO
+                    and run.get("status") == "completed", "Another workflow attempt is still active or its status cannot be proved; retry after it completes")
+        self.save(lock=dict(self.owner, operation=operation))
+        self.locked = True
+
+    def release(self):
+        if self.locked:
+            self.save(lock=None)
+            self.locked = False
+
+    def service_url(self, service):
+        require(service in SERVICES, "Unexpected Cloud Run service")
+        return RUN + PARENT + f"/services/offertrack-stg-{service}"
+
+    def service(self, service):
+        value = self.api("GET", self.service_url(service))
+        require(value.get("name") == f"{PARENT}/services/offertrack-stg-{service}" and not value.get("deleteTime"),
+                "Unexpected or deleted Cloud Run resource")
+        return value
+
+    def revision(self, service, name):
+        require(isinstance(name, str), "Cloud Run revision identity is missing")
+        service_name = "offertrack-stg-" + service
+        prefix = f"{PARENT}/services/{service_name}/revisions/"
+        if re.fullmatch(service_name + r"-[a-z0-9-]+", name):
+            name = prefix + name
+        require(bool(re.fullmatch(re.escape(prefix + service_name) + r"-[a-z0-9-]+", name)), "Unexpected Cloud Run revision identity")
+        return self.api("GET", RUN + name)
+
+    def settled(self, service, allow_failed=False):
+        value = self.service(service)
+        if value.get("reconciling") or str(value.get("generation")) != str(value.get("observedGeneration")):
+            return None
+        require(allow_failed or value.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED", "Cloud Run reconciliation failed; inspect GCP and rerun to reconcile")
+        return value
+
+    def sql(self):
+        value = self.api("GET", SQL_API + f"/instances/{SQL}")
+        require(value.get("name") == SQL and value.get("project") == PROJECT and value.get("region") == REGION
+                and value.get("databaseVersion") == "POSTGRES_16", "Unexpected Cloud SQL instance")
+        require(value.get("settings", {}).get("activationPolicy") in {"ALWAYS", "NEVER"}, "Unexpected Cloud SQL activation policy")
+        return value
+
+    def pages(self, url, key):
+        token = ""
+        for _ in range(100):
+            page = self.api("GET", url + ("&" if "?" in url else "?") + urlencode({"pageToken": token}))
+            values = page.get(key, [])
+            require(isinstance(values, list) and all(isinstance(value, dict) for value in values), "Malformed resource-status list")
+            yield from values
+            token = page.get("nextPageToken", "")
+            if not token:
+                return
+            require(isinstance(token, str), "Malformed pagination token")
+        raise Failure("Resource-status pagination exceeded the bound")
+
+    def no_migrations(self):
+        url = RUN + PARENT + f"/jobs/{JOB}"
+        job = self.api("GET", url)
+        require(job.get("name") == f"{PARENT}/jobs/{JOB}", "Unexpected migration job")
+        for execution in self.pages(url + "/executions?pageSize=100", "executions"):
+            require(isinstance(execution.get("name"), str) and execution["name"].startswith(f"{PARENT}/jobs/{JOB}/executions/"), "Unexpected migration execution")
+            require(bool(execution.get("completionTime")) and not execution.get("reconciling")
+                    and not execution.get("runningCount", 0), "Active or pending migration execution prevents lifecycle changes; wait for it to finish")
+
+    def wait_sql_operations(self):
+        def complete():
+            return all(operation.get("status") == "DONE" for operation in self.pages(
+                SQL_API + "/operations?" + urlencode({"instance": SQL, "maxResults": 100}), "items"))
+        self.poll(complete, 600, "pending Cloud SQL operations")
+
+    def set_sql(self, policy):
+        self.wait_sql_operations()
+        value = self.sql()
+        if value["settings"]["activationPolicy"] != policy:
+            operation = self.api("PATCH", SQL_API + f"/instances/{SQL}", {"settings": {
+                "activationPolicy": policy, "settingsVersion": value["settings"]["settingsVersion"],
+            }})
+            name = operation.get("name")
+            require(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9-]+", name), "Invalid Cloud SQL operation acknowledgement")
+            def done():
+                result = self.api("GET", SQL_API + "/operations/" + name)
+                if result.get("status") != "DONE":
+                    return False
+                require(not result.get("error"), "Cloud SQL activation operation failed; inspect GCP and rerun")
+                return True
+            self.poll(done, 600, "Cloud SQL activation operation")
+        self.wait_sql_operations()
+        def ready():
+            current = self.sql()
+            require(current.get("state") in {"RUNNABLE", "MAINTENANCE"}, "Cloud SQL is in an unexpected state; operator action required")
+            # SQL Admin reports RUNNABLE both for running and owner-stopped
+            # instances. NEVER + completed operation is the stopped contract.
+            return current["settings"]["activationPolicy"] == policy and current["state"] == "RUNNABLE"
+        self.poll(ready, 300, "Cloud SQL readiness/state")
+
+    @staticmethod
+    def distribution(value):
+        targets = {}
+        for item in value.get("traffic", []):
+            if item.get("percent", 0) > 0:
+                target = tuple((key, item[key]) for key in ("type", "revision") if key in item)
+                targets[target] = targets.get(target, 0) + item["percent"]
+        return [dict((*target, ("percent", percent))) for target, percent in sorted(targets.items())]
+
+    @staticmethod
+    def disabled(value):
+        scaling = value.get("scaling", {})
+        return (scaling.get("scalingMode") == "MANUAL" and scaling.get("manualInstanceCount", 0) == 0
+                and not any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in value.get(key, [])))
+
+    def scale(self, service, enabled):
+        before = self.poll(lambda: self.settled(service, allow_failed=True), 300, "Cloud Run reconciliation")
+        scaling = before.get("scaling", {})
+        desired = "AUTOMATIC" if enabled else "MANUAL"
+        tags = any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in before.get(key, []))
+        require(not enabled or not tags, "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
+        manual_count = None if enabled else 0
+        if (scaling.get("scalingMode", "AUTOMATIC") != desired
+                or (enabled and scaling.get("manualInstanceCount") is not None)
+                or (not enabled and (tags or scaling.get("manualInstanceCount", 0) != 0))):
+            body = {"name": before["name"], "etag": before["etag"], "scaling": {
+                # The Admin API clears the manual count with JSON null when
+                # returning to automatic scaling; zero means manual shutdown.
+                "scalingMode": desired, "manualInstanceCount": manual_count,
+            }}
+            mask = "scaling.scalingMode,scaling.manualInstanceCount"
+            if not enabled and tags:
+                body["traffic"] = self.distribution(before)
+                mask += ",traffic"
+            self.api("PATCH", self.service_url(service) + "?" + urlencode({"updateMask": mask}), body)
+        def applied():
+            after = self.settled(service, allow_failed=not enabled)
+            if not after:
+                return False
+            require(after.get("template") == before.get("template") and self.distribution(after) == self.distribution(before),
+                    "Cloud Run template/image or traffic distribution changed unexpectedly; operator reconciliation required")
+            require({k: v for k, v in after.get("scaling", {}).items() if k not in {"scalingMode", "manualInstanceCount"}}
+                    == {k: v for k, v in scaling.items() if k not in {"scalingMode", "manualInstanceCount"}}, "Cloud Run scaling limits changed unexpectedly")
+            return (after.get("scaling", {}).get("scalingMode", "AUTOMATIC") == "AUTOMATIC"
+                    and after.get("scaling", {}).get("manualInstanceCount") is None) if enabled else self.disabled(after)
+        self.poll(applied, 300, "Cloud Run scaling/tag propagation")
+
+    def preflight(self):
+        project = self.api("GET", f"https://cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}")
+        require(project.get("projectId") == PROJECT and project.get("projectNumber") == NUMBER
+                and project.get("lifecycleState") == "ACTIVE", "Unexpected GCP project")
+        self.sql()
+        services = {name: self.poll(lambda name=name: self.settled(name, allow_failed=True), 300, "Cloud Run reconciliation") for name in SERVICES}
+        for name, value in services.items():
+            template = value.get("template", {})
+            require(template.get("serviceAccount") == f"offertrack-stg-{name}@{PROJECT}.iam.gserviceaccount.com", "Unexpected Cloud Run service identity")
+            containers = template.get("containers", [])
+            component = {"ai": "ai-service", "core": "core-api", "web": "web"}[name]
+            require(len(containers) == 1 and re.fullmatch(
+                rf"{REGION}-docker.pkg.dev/{PROJECT}/offertrack/{component}@sha256:[0-9a-f]{{64}}", containers[0].get("image", "")), "Cloud Run must retain an immutable staging image")
+            require(template.get("scaling", {}).get("maxInstanceCount") == 2
+                    and template.get("scaling", {}).get("minInstanceCount", 0) == 0, "Cloud Run revision scaling differs from Terraform contract")
+            require(template.get("timeout") == ("30s" if name == "web" else "60s"), "Cloud Run timeout differs from Terraform drain contract")
+            if name in {"core", "web"}:
+                require(value.get("ingress") == "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+                        and value.get("defaultUriDisabled") is True and value.get("invokerIamDisabled") is True,
+                        "Browser service ingress differs from Terraform security contract")
+            else:
+                require(not value.get("invokerIamDisabled", False) and template.get("vpcAccess", {}).get("egress") == "ALL_TRAFFIC",
+                        "AI IAM or egress differs from Terraform security contract")
+            if name == "core":
+                require(template.get("vpcAccess", {}).get("egress") == "PRIVATE_RANGES_ONLY", "Core VPC differs from Terraform security contract")
+                self.core_environment(containers[0])
+            require(sum(item.get("percent", 0) for item in value.get("traffic", [])) == 100, "Cloud Run traffic distribution is invalid")
+        return services
+
+    def core_environment(self, container):
+        env = {entry["name"]: entry for entry in container.get("env", [])}
+        for key, expected in {
+            "APP_CORE_URL": f"https://api.staging.{self.domain}", "APP_WEB_URL": f"https://staging.{self.domain}",
+            "CORS_ALLOWED_ORIGINS": f"https://staging.{self.domain}",
+            "GOOGLE_REDIRECT_URI": f"https://api.staging.{self.domain}/login/oauth2/code/google",
+            "AUTH_COOKIE_SAME_SITE": "Lax", "AUTH_COOKIE_DOMAIN": "", "AUTH_COOKIE_SECURE": "true",
+            "JWT_ACCESS_TOKEN_TTL": "15m", "AUTH_SESSION_INACTIVITY_TTL": "7d", "AUTH_SESSION_ABSOLUTE_TTL": "30d",
+            "AUTH_SESSION_MAX_ACTIVE": "10", "AI_SERVICE_AUTH_MODE": "google-id-token", "SPRING_FLYWAY_ENABLED": "false",
+            "RATE_LIMIT_FAIL_OPEN": "false", "SPRING_PROFILES_ACTIVE": "staging",
+        }.items():
+            require(key in env and env[key].get("value", "") == expected, "Core runtime differs from Terraform auth/security contract")
+        pin = env.get("DEPENDENCY_HEALTH_KEY", {}).get("valueSource", {}).get("secretKeyRef", {})
+        require(pin.get("secret") in {"offertrack-stg-dependency-health-key", f"projects/{PROJECT}/secrets/offertrack-stg-dependency-health-key"}
+                and bool(re.fullmatch(r"[1-9][0-9]*", pin.get("version", ""))), "Core dependency-health secret pin is invalid")
+        return pin["version"]
+
+    def verify_off(self):
+        for name in SERVICES:
+            value = self.poll(lambda name=name: self.settled(name, allow_failed=True), 300, "disabled Cloud Run reconciliation")
+            require(self.disabled(value), "OFF state is inconsistent: Cloud Run is enabled or still tagged; run Staging OFF")
+        self.wait_sql_operations()
+        sql = self.sql()
+        require(sql["state"] == "RUNNABLE" and sql["settings"]["activationPolicy"] == "NEVER", "OFF state is inconsistent: Cloud SQL is not owner-stopped; run Staging OFF")
+
+    def active(self, minutes=0):
+        require(self.state["state"] == "on", "Staging is OFF or incomplete; run Staging ON, then retry deployment")
+        require(instant(self.state["expires_at"]) - self.now() >= timedelta(minutes=minutes),
+                f"Activation lease has less than {minutes} minutes remaining; explicitly renew with Staging ON before deployment")
+        sql = self.sql()
+        require(sql["state"] == "RUNNABLE" and sql["settings"]["activationPolicy"] == "ALWAYS", "Cloud SQL is not running; run Staging ON to reconcile")
+        self.wait_sql_operations()
+        for name in SERVICES:
+            value = self.poll(lambda name=name: self.settled(name), 300, "serving Cloud Run reconciliation")
+            require(value.get("scaling", {}).get("scalingMode", "AUTOMATIC") == "AUTOMATIC", "Cloud Run is disabled; run Staging ON to reconcile")
+
+    def health(self):
+        ai_token = os.environ.get("AI_ID_TOKEN", "").strip()
+        require(bool(ai_token), "AI_ID_TOKEN is required for authenticated AI health")
+        checks = [
+            (f"https://offertrack-stg-ai-{NUMBER}.{REGION}.run.app/health", ai_token, None, "ok"),
+            (f"https://api.staging.{self.domain}/actuator/health/readiness", None, None, "UP"),
+        ]
+        for url, token, _, expected in checks:
+            def healthy(url=url, token=token, expected=expected):
+                try:
+                    result = self.http.request("GET", url, token=token)
+                except ApiFailure as error:
+                    if error.status in {429, 500, 502, 503, 504}:
+                        return False
+                    raise
+                return result.get("status") == expected
+            self.poll(healthy, 180, "application health")
+        core = self.service("core")
+        # Read the exact serving revision, not an abandoned candidate's secret pin.
+        revisions = {item.get("revision") for item in core.get("trafficStatuses", []) if item.get("percent", 0) > 0}
+        require(bool(revisions), "No serving Core revision was reported")
+        pins = set()
+        for revision in revisions:
+            config = self.revision("core", revision)
+            pins.add(self.core_environment(config["containers"][0]))
+        require(len(pins) == 1, "Serving Core revisions have different health-secret pins; reconcile through Terraform")
+        secret = self.api("GET", f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/offertrack-stg-dependency-health-key/versions/{pins.pop()}:access")
+        try:
+            key = base64.b64decode(secret["payload"]["data"], validate=True).decode()
+        except (KeyError, ValueError, UnicodeError):
+            raise Failure("Invalid dependency-health credential payload") from None
+        require(bool(key) and not any(c in key for c in "\r\n"), "Invalid dependency-health credential")
+        # Credential travels in memory through a request header, never argv/files/logs.
+        self.dependency_health(key)
+        edge = self.api("GET", f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/global/urlMaps/offertrack-stg-browser")
+        matchers = edge.get("pathMatchers", [])
+        require(edge.get("name") == "offertrack-stg-browser" and {matcher.get("name") for matcher in matchers} == {"core", "web"},
+                "Browser edge differs from Terraform maintenance contract")
+        maintenance_flags = []
+        for matcher in matchers:
+            rules = [rule for rule in matcher.get("routeRules", []) if rule.get("priority") == 1000]
+            if rules:
+                abort = rules[0].get("routeAction", {}).get("faultInjectionPolicy", {}).get("abort", {})
+                require(len(rules) == 1 and abort.get("httpStatus") == 503 and abort.get("percentage") == 100,
+                        "Browser edge maintenance rule is inconsistent")
+            maintenance_flags.append(bool(rules))
+        require(len(set(maintenance_flags)) == 1, "Browser services disagree on maintenance; reconcile through Terraform")
+        maintenance = maintenance_flags[0]
+        print("staging-lifecycle: auth_maintenance_enabled=" + str(maintenance).lower())
+        if maintenance:
+            print("staging-lifecycle: operator action required: use the Terraform-controlled auth-security rollout before reopening application traffic")
+
+    def dependency_health(self, key):
+        # Keep custom header support at the same HTTP boundary as every other check.
+        url = f"https://api.staging.{self.domain}/actuator/health/dependencies"
+        self.poll(lambda: self.http.health(url, {"X-Dependency-Health-Key": key}, "UP"), 180, "authenticated dependency health")
+        self.poll(lambda: self.http.health(f"https://staging.{self.domain}/login", {}, None), 180, "Web readiness")
+
+    def on(self, hours, renew):
+        require(type(hours) is int and 1 <= hours <= 20, "Activation duration must be an integer from 1 to 20 hours")
+        services = self.preflight()
+        require(not any(item.get("tag") for value in services.values() for key in ("traffic", "trafficStatuses")
+                        for item in value.get(key, [])), "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
+        self.no_migrations()
+        current = self.now()
+        if self.state["state"] == "off" or self.state["expires_at"] is None or renew:
+            self.phase_start("lease")
+            self.save(state="activating", activated_at=stamp(current), expires_at=stamp(current + timedelta(hours=hours)))
+        else:
+            require(instant(self.state["expires_at"]) > current, "Activation lease expired; run OFF or explicitly renew with Staging ON")
+            self.save(state="activating")
+        self.phase_start("sql-start")
+        self.set_sql("ALWAYS")
+        for name in SERVICES:
+            self.phase_start("enable-" + name)
+            self.scale(name, True)
+        self.phase_start("health")
+        self.health()
+        require(instant(self.state["expires_at"]) > self.now(), "Lease expired during activation; run Staging OFF")
+        self.save(state="on", phase="ready")
+        print(f"staging-lifecycle: state=on expires_at={self.state['expires_at']}")
+
+    def off(self):
+        services = self.preflight()
+        self.no_migrations()
+        # Existing revisions can have an older request timeout than the latest
+        # template. Include every serving/tagged revision in the drain bound.
+        drain_seconds = 0
+        for name, value in services.items():
+            revisions = {item.get("revision") for item in value.get("trafficStatuses", [])
+                         if item.get("percent", 0) > 0 or item.get("tag")}
+            require(bool(revisions), "Cloud Run reported no traffic revisions; shutdown requires operator reconciliation")
+            for revision in revisions:
+                timeout = self.revision(name, revision).get("timeout", "")
+                require(bool(re.fullmatch(r"[1-9][0-9]*s", timeout)) and int(timeout[:-1]) <= 3600,
+                        "Cloud Run revision request timeout is invalid")
+                drain_seconds = max(drain_seconds, int(timeout[:-1]) + 10)
+        # Preserve any existing activation lease through failures. OFF/bootstrap
+        # never invents one; an interrupted shutdown always resumes regardless
+        # of expiration, and a later first ON can establish its normal lease.
+        self.save(state="stopping")
+        for name in reversed(SERVICES):
+            self.phase_start("disable-" + name)
+            self.scale(name, False)
+        self.phase_start("drain")
+        # Wait the longest effective request deadline plus the platform's 10s
+        # termination grace, verifying zero/tags each poll.
+        deadline = self.monotonic() + drain_seconds
+        def drained():
+            for name in SERVICES:
+                value = self.settled(name, allow_failed=True)
+                require(value is not None and self.disabled(value), "Service changed while draining; SQL remains running")
+            return self.monotonic() >= deadline
+        self.poll(drained, drain_seconds + 5, "in-flight request drain")
+        self.no_migrations()
+        self.phase_start("sql-stop")
+        self.set_sql("NEVER")
+        self.phase_start("verify-off")
+        self.verify_off()
+        self.save(state="off", activated_at=None, expires_at=None, phase="ready")
+        print("staging-lifecycle: state=off")
+
+    def execute(self, operation, hours=8, renew=False, initialize=False):
+        require(not renew or operation == "on", "Explicit renewal is supported only for ON")
+        if initialize:
+            require(operation == "off", "Initialization is supported only for explicit OFF")
+            try:
+                self.store.read()
+            except MissingState:
+                # Creating only metadata does not assert the resources are OFF.
+                self.preflight()
+                self.no_migrations()
+                self.store.write({"version": 1, "project": PROJECT, "region": REGION, "state": "stopping",
+                                  "activated_at": None, "expires_at": None,
+                                  "updated_at": stamp(self.now()), "phase": "validate", "lock": None}, "0")
+        if operation == "expire":
+            self.state, self.generation = self.store.read()
+            if self.state["state"] == "off" and self.state["lock"] is None:
+                self.verify_off()
+                print("staging-lifecycle: state=off; no changes")
+                return
+        self.acquire(operation)
+        try:
+            if operation == "on":
+                self.on(hours, renew)
+            elif operation == "off":
+                self.off()
+            elif operation == "expire":
+                if self.state["state"] == "off":
+                    self.verify_off()
+                    print("staging-lifecycle: state=off; no changes")
+                elif self.state["state"] == "stopping" or instant(self.state["expires_at"]) <= self.now():
+                    self.off()
+                else:
+                    self.preflight()
+                    if self.state["state"] == "on":
+                        self.active()
+                    else:
+                        raise Failure("Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
+                    print(f"staging-lifecycle: lease unexpired expires_at={self.state['expires_at']}; no resource changes")
+        finally:
+            self.release()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("on", "off", "expire", "deploy-acquire", "deploy-check", "deploy-release"))
+    parser.add_argument("--hours", type=int, default=8)
+    parser.add_argument("--renew", action="store_true")
+    parser.add_argument("--initialize", action="store_true")
+    args = parser.parse_args()
+    owner = {"run_id": os.environ.get("GITHUB_RUN_ID", ""), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "")}
+    lifecycle = None
+    try:
+        require(os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("GITHUB_REF") == "refs/heads/main",
+                "Lifecycle automation requires the trusted repository and main branch")
+        require(all(re.fullmatch(r"[1-9][0-9]*", value) for value in owner.values()), "A GitHub workflow run/attempt is required")
+        lifecycle = Lifecycle(Http(), access_token(), os.environ.get("STAGING_BASE_DOMAIN", ""), owner)
+        if args.operation == "deploy-acquire":
+            lifecycle.acquire("deploy")
+            try:
+                lifecycle.preflight()
+                lifecycle.active(minutes=70)
+                lifecycle.no_migrations()
+                lifecycle.phase_start("deploy")
+            except Failure:
+                lifecycle.release()
+                raise
+        elif args.operation in {"deploy-release", "deploy-check"}:
+            lifecycle.state, lifecycle.generation = lifecycle.store.read()
+            require(lifecycle.state["lock"] == dict(owner, operation="deploy"), "Deployment does not own the lifecycle lock")
+            lifecycle.locked = True
+            if args.operation == "deploy-release":
+                lifecycle.release()
+            else:
+                lifecycle.active(minutes=20)
+        else:
+            lifecycle.execute(args.operation, args.hours, args.renew, args.initialize)
+    except (Failure, KeyError, TypeError, ValueError):
+        # Only application-owned Failure text is safe to log; never repr API data.
+        error = sys.exception()
+        detail = str(error) if isinstance(error, Failure) else "Malformed API/state response; inspect control-plane status and rerun to reconcile"
+        print(f"staging-lifecycle: failed phase={lifecycle.phase if lifecycle else 'validate'}: {detail}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

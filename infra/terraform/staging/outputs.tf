@@ -141,3 +141,13 @@ output "auth_maintenance_enabled" {
   description = "Must remain true until both new revisions and their public configuration are verified."
   value       = var.auth_maintenance_enabled
 }
+
+output "lifecycle_state_object" {
+  description = "Dedicated non-secret lease/operation state, independent of Terraform state."
+  value       = "gs://${google_storage_bucket.lifecycle.name}/lifecycle.json"
+}
+
+output "lifecycle_workload_identity_provider" {
+  description = "Workflow-scoped WIF provider for lifecycle automation only."
+  value       = google_iam_workload_identity_pool_provider.github_lifecycle.name
+}

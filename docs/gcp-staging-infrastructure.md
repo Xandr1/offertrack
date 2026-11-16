@@ -43,12 +43,12 @@ Cloud Run's `invoker_iam_disabled` service field. Public invocation does not
 bypass Spring Security:
 the existing JWT HttpOnly cookie, OAuth, CSRF, CORS, rate limiting, and user
 isolation remain authoritative. AI has no unauthenticated binding. Only the Core
-runtime and staging deployer can invoke it.
+runtime, staging deployer, and dedicated lifecycle identity can invoke it.
 
 The public liveness and readiness endpoints are intentionally lightweight. The
 detail-free `/actuator/health/dependencies` check requires the separately
 pinned `offertrack-stg-dependency-health-key` value in
-`X-Dependency-Health-Key`. Core and the deployer are its only accessors. The
+`X-Dependency-Health-Key`. Core, deployer, and lifecycle are its only accessors. The
 deployer cannot access the AI internal key. Deployment checks resolve the
 dependency-health version from the exact Core revision, keep the value in the
 single shell process that needs it, and never write it to `$GITHUB_ENV`, print
@@ -132,7 +132,7 @@ unchanged.
 
 Terraform owns:
 
-- Cloud Run service/job shape, identities, resources, scaling, probes, ingress,
+- Cloud Run service/job shape, identities, resources, scaling limits, probes, ingress,
   Direct VPC egress, runtime environment, and Secret Manager references;
 - Artifact Registry immutability;
 - service, job, repository, secret, and service-account IAM; and
@@ -154,11 +154,18 @@ artifact; scanner failure, malformed/missing reports, identity mismatch, and fix
 CRITICAL findings block rollout. Fixable HIGH findings and unfixed HIGH/CRITICAL
 findings remain visible as non-blocking residual risk. Only sanitized summaries are logged.
 
-Terraform ignores only the four container image fields. It does not ignore
-runtime configuration, IAM, networking, probes, resources, or scaling. This is
-the intentional source-of-truth boundary: normal image deployments do not
-rewrite Terraform-managed configuration, and a later Terraform apply does not
-roll a service back to its seed image.
+Terraform ignores the four deployment-owned container image fields and service
+traffic. It also ignores exactly Cloud SQL `settings[0].activation_policy` and
+Cloud Run service-level `scaling[0].scaling_mode` / `manual_instance_count`, owned
+by lifecycle automation. Revision min/max instances (currently 0/2), service
+min/max settings, runtime configuration, IAM, networking, probes, and resources
+remain Terraform-owned. Services and SQL are initially defined disabled
+(`MANUAL/0`, `NEVER`); ignores retain refreshed activation values during unrelated
+applies. Normal ON/OFF needs no import, state recreation, replacement, or new
+revision. A plan after OFF must retain these values. Verify the real provider
+plan before applying; never approve a plan that would restore availability while
+the lifecycle object says OFF. Keep `enable_cloud_run_runtime=true` for an
+existing runtime; switching it off means resource deletion, not staging OFF.
 
 ## PostgreSQL rate limiting
 
@@ -250,7 +257,7 @@ never versions or values:
 | `offertrack-stg-jwt-secret`            |                           32 UTF-8 bytes | Core                           |
 | `offertrack-stg-oauth-cookie-secret`   |              32 bytes, distinct from JWT | Core                           |
 | `offertrack-stg-rate-limit-key-secret` |        32 bytes, distinct from JWT/OAuth | Core                           |
-| `offertrack-stg-dependency-health-key` | 32 bytes, distinct from application keys | Core and deployer              |
+| `offertrack-stg-dependency-health-key` | 32 bytes, distinct from application keys | Core, deployer, lifecycle       |
 | `offertrack-stg-db-app-password`       |            operational policy: 32+ bytes | Core and DB bootstrap          |
 | `offertrack-stg-db-migrator-password`  |  operational policy: 32+ bytes, distinct | migration job and DB bootstrap |
 | `offertrack-stg-google-client-secret`  |                           16 UTF-8 bytes | Core                           |
@@ -318,7 +325,8 @@ Runtime access is narrowly scoped:
 | AI       | OpenAI and shared internal-key containers                                                                                                                                                    |
 | Migrator | migration DB password container                                                                                                                                                              |
 | Web      | no secret access                                                                                                                                                                             |
-| Deployer | dedicated dependency-health secret only; repository writer; developer on exactly three services and one job; job execution; AI invocation; `serviceAccountUser` on the four runtime accounts |
+| Deployer | dedicated dependency-health secret only; repository writer; developer on exactly three services and one job; job execution; AI invocation; `serviceAccountUser` on the four runtime accounts; SQL/project status and lifecycle object lock access |
+| Lifecycle | exact SQL/service activation, migration status, lifecycle object, AI invocation, dedicated dependency-health secret, project/edge status; detailed scopes below |
 
 The deployer has no project-wide Cloud Run or Secret Manager role, no access to
 the AI internal key or other runtime secrets, and no Owner, Editor,
@@ -334,9 +342,31 @@ GitHub authenticates without a key through provider:
 projects/765846644391/locations/global/workloadIdentityPools/offertrack-github/providers/github-actions
 ```
 
-The provider requires immutable repository and owner IDs, the exact repository,
-and `refs/heads/main`. Only the repository principal can impersonate
-`offertrack-stg-deployer`; GitHub cannot impersonate the infra identity.
+The deployer provider requires immutable repository/owner IDs, exact repository
+and owner names, `refs/heads/main` as a branch, exact
+`Xandr1/offertrack/.github/workflows/deploy-staging.yml@refs/heads/main`
+`workflow_ref`, `event_name=workflow_dispatch`, and the environment-free
+`repo:Xandr1/offertrack:ref:refs/heads/main` subject. These claims match the actual
+deployment worker, which depends on the separate protected `staging` authorization
+job. Other workflows, events, branches, tags, and environment subjects cannot
+authenticate through this provider. See [GitHub's OIDC claims](https://docs.github.com/en/actions/reference/security/oidc).
+GitHub cannot impersonate the infra identity. The deployer IAM binding and roles,
+and the separate lifecycle provider/identity, remain unchanged.
+
+To adopt this tightening, let existing deployments finish. Confirm that the
+reviewed workflow on `main` has the environment-free worker behind the protected
+`authorize` job; merge that workflow change first if main still uses an
+environment-subject worker. Then review/apply the provider condition through the
+existing privileged Terraform process before the next deployment. The worker in
+this PR uses the required subject; live main must be checked separately. This is
+an in-place restriction, not an identity/provider replacement. Do not add a temporary
+wildcard, old-workflow exception, service-account key, or extra impersonation
+grant. Verify actual token claims against the documented names without logging
+tokens; a custom repository OIDC subject must be explicitly reconciled before
+deploying. After apply, verify the approved manual main deployment can authenticate
+and unrelated workflow/branch/event tokens are denied. Verify lifecycle still
+authenticates through its own provider and no GitHub principal can impersonate
+infra. Static tests/validation do not prove live WIF enforcement or IAM propagation.
 
 ## Image publication
 
@@ -374,7 +404,22 @@ deployment traceable.
 the `STAGING_DEPLOY_ENABLED=true` repository-variable kill switch. Before cloud
 authentication or deployment, the GitHub API must find a successful
 push-triggered `CI` run on `main` for the exact selected `github.sha`; otherwise
-the workflow fails closed. The workflow checks out and deploys that exact SHA.
+the workflow fails closed. A second GitHub metadata gate requires a successful
+exact-SHA `osv-scan.yml` run on trusted `main`, started within 24 hours. A newer
+completed non-success prevents using an older success. Both checks run before
+GCP authentication and image publication; see [dependency security](dependency-security.md#deployment-freshness-gate).
+The workflow checks out and deploys that exact SHA.
+
+After WIF authentication, deployment acquires the durable lifecycle lock and
+checks that the state is ON, SQL is `ALWAYS/RUNNABLE` with no pending operation,
+and the three services use automatic scaling. At least **70 minutes** must
+remain at this check, covering the job's 60-minute timeout plus margin. Before
+migration it checks again for at least **20 minutes**. OFF or an insufficient
+lease fails with an instruction to activate or explicitly renew; deployment
+never starts resources or extends a lease. The lock covers image preparation,
+scans, candidates, migration, promotion, and smoke, and is released in an
+`always()` step. Interrupted attempts require terminal-owner verification before
+the next operation can take ownership.
 
 The order is fixed:
 
@@ -501,7 +546,10 @@ Before enabling the deployment workflow:
    identity. This creates or reconciles the foundation, deployer publication
    rights, secret containers, and database without Cloud Run resources.
 4. Add all ten secret versions through the non-logging process above.
-5. Run the database role bootstrap through an authorized private path.
+5. Run the database role bootstrap through an authorized private path. New
+   foundations define SQL as `NEVER`; the privileged initial bootstrap must
+   explicitly start it for role/schema initialization. This is a one-time
+   infrastructure/bootstrap operation before lifecycle adoption, not routine ON.
 6. Build and publish seed Core/AI/Web images by full commit SHA. The Web seed
    uses the deterministic Core URL above. Record their digests.
 7. Set `enable_cloud_run_runtime = true`, supply those digests and pinned secret
@@ -518,3 +566,484 @@ Before enabling the deployment workflow:
 
 Do not claim a deployment until Terraform apply, role bootstrap, migration job,
 service rollout, and real staging checks have actually run.
+
+## On-demand lifecycle
+
+`scripts/staging/lifecycle.py` and `.github/workflows/staging-lifecycle.yml`
+implement ON, OFF, and expiration reconciliation for the exact project/number,
+region, three services, instance, and migration job listed above. They use
+GitHub OIDC/WIF and bounded REST calls via the standard-library HTTP boundary
+in `scripts/staging/cloud.py`. There is no permanent scheduler service, new
+application endpoint, service-account key, or application database lease table.
+
+The dedicated Terraform-managed bucket
+`offertrack-staging-lifecycle-765846644391` stores `lifecycle.json`, separately
+from `offertrack-staging-tfstate-2908/staging`. It contains only schema version,
+project/region, `off` / `activating` / `on` / `stopping`, UTC `activated_at`,
+`expires_at`, `updated_at`, a bounded phase name, and the owning GitHub run ID,
+attempt, and operation. OFF has no activation lease; an interrupted OFF begun
+without a lease retains `stopping` with null lease timestamps and is always
+eligible for OFF reconciliation. No runtime configuration, URLs with credentials, secret
+values, database contents, or tokens enter this object. GCS generation-pinned
+reads and `ifGenerationMatch` writes provide compare-and-swap protection. A
+conflict fails; it never overwrites another operation. Terraform manages the
+bucket and IAM, **not the mutable object**. Public access is prohibited and
+uniform bucket-level IAM is enforced. Seven-day soft deletion aids operator
+recovery; `prevent_destroy` and `force_destroy=false` protect the bucket.
+
+The resource-changing jobs in both workflow files use `staging-operations` with
+`cancel-in-progress: false`. Manual lifecycle and deployment first run an
+`authorize` job with `environment: staging` and no GCP/OIDC permissions. That
+approval job has no concurrency group. The resource-changing job depends on its
+success and has no environment; scheduled `expire` has neither an environment
+nor an approval dependency. Workflow-level concurrency is deliberately absent:
+an approval wait must not hold the operation group and block expiration. A
+deployment approved after automatic OFF fails its activation check and must be
+retried after an authorized ON; approval does not activate staging.
+GitHub permits one running and, by default, one pending run; a later queued run
+can replace the earlier pending run. This is not a FIFO or a guarantee that a
+manual request will execute. Check that the requested run completed; redispatch
+a replaced ON/OFF/renewal. Expiration checks always reread the durable lease
+after obtaining the lock, so a delayed check cannot use a stale pre-renewal
+expiration. An expired lease never authorizes taking a live deployment's lock.
+The lock lasts across the complete deployment, including migration. On
+interruption, recovery checks the exact previous GitHub **attempt** through the
+Actions API and permits takeover only when it is `completed`. Missing GitHub
+metadata, access failures, and active owners fail closed. There is no timed lock
+stealing. Do not bypass this protocol with a parallel local operation, Terraform
+apply, or manually launched migration.
+
+### Bootstrap and GitHub configuration
+
+Repository changes do not create live GCP/GitHub configuration. This PR introduces
+the lifecycle workflow; **first-time adoption does not require a previous
+lifecycle workflow on main**. Choose the appropriate path below. These are
+operator procedures, not operations performed by repository validation.
+
+#### First-time adoption on the existing staging runtime
+
+1. Reserve a bootstrap window, keep new deployments disabled with
+   `STAGING_DEPLOY_ENABLED=false`, and let existing deployments and migration
+   executions finish. Leave repository variable `STAGING_LIFECYCLE_ENABLED`
+   unset or `false` during infrastructure preparation. Merge the reviewed PR to
+   trusted `main` so `.github/workflows/staging-lifecycle.yml` and its script
+   exist at the exact paths required by WIF. Merge alone does not create a
+   lifecycle identity, bucket, or lease. Existing staging can still be active;
+   the first OFF below performs its controlled shutdown. There is no earlier
+   lifecycle OFF operation to invoke.
+2. Use the existing staging Terraform backend and reviewed runtime inputs.
+   Complete the **privileged bucket IAM bootstrap** below as the authorized
+   bootstrap operator before the infra account's first bucket plan/refresh/apply.
+   Then review/apply the full lifecycle infrastructure through the existing
+   privileged foundation process: bucket, lifecycle service account, custom
+   roles, resource/object IAM grants, dedicated WIF provider and impersonation
+   binding, and activation/scaling ignores. Allow for IAM propagation; a
+   successful static validation or IAM apply alone does not establish effective
+   access. Terraform creates the bucket and IAM, **not `lifecycle.json`**.
+3. Keep `enable_cloud_run_runtime=true`, current immutable images, and existing
+   numeric secret pins for the existing runtime. Require all three services and
+   the migration job to exist, with no unexpected replacement or edge/network
+   change in the plan. A brand-new environment must first complete the database
+   roles, schema, and runtime prerequisites above; normal ON does not run Flyway
+   or repair an uninitialized schema. Do not recreate Terraform state or
+   application resources to adopt lifecycle management.
+4. Configure the GitHub **staging** environment to allow only `main`, preserving
+   its existing approvals. Keep `main` as the default branch and enable scheduled
+   Actions. Set repository variable `STAGING_BASE_DOMAIN` to the Terraform domain;
+   it cannot be available only in the staging environment because the workers
+   are environment-free. Confirm the applied lifecycle WIF provider/account match
+   the workflow and its main-branch subject/event claims described below. Keep
+   `STAGING_DEPLOY_ENABLED` disabled until deployment is separately authorized;
+   that switch is independent of lifecycle operations.
+5. Once Terraform/IAM/WIF preparation is complete, set repository variable
+   **`STAGING_LIFECYCLE_ENABLED=true` before dispatching initialization**. The
+   flag gates manual OFF/ON as well as scheduled expiration, so initialization
+   cannot run while it is false. On `main`, dispatch **Staging ON or OFF** with
+   `operation=off`, `initialize=true`, and complete its staging approval:
+
+   ```bash
+   gh workflow run staging-lifecycle.yml --ref main -f operation=off -f initialize=true
+   ```
+
+   This is the first lifecycle operation. After resource/migration checks it
+   creates the missing object with generation zero in
+   `gs://offertrack-staging-lifecycle-765846644391/lifecycle.json`, initially as
+   `stopping` without an activation lease, then reconciles OFF. It records `off`
+   with null lease timestamps only after services are manual zero with no tags
+   and SQL is owner-stopped. It never overwrites existing malformed state or
+   bypasses a live operation lock. If interrupted, follow the recovery procedure
+   below and rerun OFF; do not delete the object or invent a lease.
+6. Require that initial OFF to finish successfully before ON or deployment.
+   A scheduled check can start between enabling the flag and creating the object
+   (including while initial OFF awaits approval). Missing metadata fails visibly
+   without changing application resources; it is not initialized automatically.
+   After initialization, verify a scheduled check can read the recorded OFF state
+   without approval. Monitor missing/failed runs rather than treating an enabled
+   flag as proof that automatic shutdown works.
+7. Run the first ON with `initialize=false` (the default) and a bounded duration:
+
+   ```bash
+   gh workflow run staging-lifecycle.yml --ref main -f operation=on -f hours=8
+   ```
+
+   Complete its approval and require ON health checks and the durable UTC
+   expiration to succeed. Maintenance remains Terraform-controlled. Leave
+   `STAGING_LIFECYCLE_ENABLED=true` for normal ON/OFF and automatic expiration;
+   setting it false disables automation and does **not** shut down resources.
+   Perform the live acceptance checks below, then enable deployment separately
+   when authorized and while the activation lease is sufficient.
+
+#### Upgrading an already-working lifecycle deployment
+
+Use this path only when a lifecycle workflow already works on `main` and valid
+durable state already exists. If no previous workflow exists, use first-time
+adoption above instead.
+
+1. Complete OFF using the existing working workflow while its current WIF trust
+   still matches. Confirm OFF and let all operations finish, then temporarily
+   set `STAGING_LIFECYCLE_ENABLED=false` for the workflow/provider cutover. Do not
+   disable automation as a substitute for OFF while an active lease remains.
+2. Merge the reviewed upgrade to `main`. Apply any required bucket IAM bootstrap
+   and full Terraform/IAM/WIF updates through the existing infra process, with
+   staging OFF. Preserve the bucket, `lifecycle.json`, runtime inputs, and state
+   backend. Do not delete or reinitialize a valid lifecycle object, or add
+   permissive trust rules to bridge old and new subjects.
+3. Once the updated worker claims and effective grants match, restore
+   `STAGING_LIFECYCLE_ENABLED=true`. Run ordinary OFF (`initialize=false`) to
+   reconcile/verify the retained state, verify scheduled checks, then run ON
+   with the desired duration. Keep deployment authorization separate as above.
+
+Both paths retain contents/actions read and id-token write on resource-changing
+jobs, while authorization jobs have `permissions: {}`. No new GitHub/GCP secret
+values or separate environment are required. Do not disable staging/production
+approvals for cost control.
+
+The workflow uses provider
+`projects/765846644391/locations/global/workloadIdentityPools/offertrack-github/providers/github-staging-lifecycle`
+and account `offertrack-stg-lifecycle@offertrack-staging.iam.gserviceaccount.com`.
+The separate provider checks immutable repository/owner IDs, exact repository,
+`main`, exact lifecycle `workflow_ref`, the environment-free
+`repo:Xandr1/offertrack:ref:refs/heads/main` subject, and only `workflow_dispatch`
+or `schedule` events. Both actual workers are environment-free; the manual one
+depends on the protected `authorize` job. This dependency in the trusted main
+workflow enforces manual approval; WIF does not independently attest that a
+previous job was approved. Protect changes to that workflow and the trusted
+branch. An unrelated workflow, other branch/event, or environment subject is
+not accepted. The approval job cannot mint an OIDC token.
+For first-time adoption, install this WIF policy before enabling initialization;
+there is no previous lifecycle subject or workflow to migrate. For an existing
+deployment changing from environment-subject to branch-subject workers, follow
+the upgrade path and keep staging OFF during that cutover. Do not introduce a
+permissive transition rule. Verify actual OIDC claims and an autonomous expiration
+run before relying on unattended shutdown. Default subject formatting is assumed;
+a repository-wide custom OIDC subject must be explicitly reconciled with this
+exact policy, never accepted through a wildcard.
+Its unique mapped principal attribute prevents the broader existing deployment
+provider from impersonating lifecycle. The deployer and infra identities retain
+their distinct roles.
+
+GitHub plan/visibility limits still apply to the existing manual gate. GitHub
+documents required reviewers and wait timers as public-repository features on
+Free, Pro, and Team; private repositories need a plan supporting those rules.
+Environment branch rules and variables in private repositories require Pro,
+Team, or Enterprise. Expiration does not rely on any environment protection
+feature. See [GitHub environment protection availability](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
+and [OIDC subjects and event claims](https://docs.github.com/en/actions/reference/security/oidc).
+
+### Privileged bucket IAM bootstrap
+
+This is an operator procedure, **not executed by local validation**. Use the
+existing staging GCS backend and reviewed ignored runtime inputs (`staging.local.tfvars`
+in these examples); never initialize new state or replace the existing bucket.
+The bootstrap operator must already have approved custom-role/project-IAM
+administration and access to the existing Terraform backend. Use that separate
+operator's short-lived credentials, not the infra account whose grants are being
+bootstrapped. A gcloud active account alone does not establish Terraform's ADC
+identity; check the approved impersonation configuration before applying.
+
+The pinned Google provider **7.45.0** calls `Buckets.Insert`, then immediately
+`Buckets.Get` after creation; refresh uses GET and configuration updates use
+PATCH followed by GET. Bucket IAM members use GET/PUT of the bucket IAM policy.
+Therefore creation alone is insufficient. The required permission contract is:
+
+| Permission | Scope and purpose |
+| --- | --- |
+| `storage.buckets.create` | Project; bucket creation is authorized on the project and cannot be restricted to a future bucket name. Existing dedicated create-only role is retained. |
+| `storage.buckets.get`, `storage.buckets.update` | Exact lifecycle bucket; provider create/read/refresh/update. |
+| `storage.buckets.getIamPolicy`, `storage.buckets.setIamPolicy` | Exact lifecycle bucket; lifecycle/deployer object-access bindings. |
+
+The latter four are in `offertrackStgLifecycleBucketManage`, bound at project
+level with **both** exact `projects/_/buckets/offertrack-staging-lifecycle-765846644391`
+resource name and `storage.googleapis.com/Bucket` type. The condition can be
+installed before the bucket exists. It references no bucket resource in its
+Terraform expression, so there is no dependency cycle. The bucket explicitly
+depends on both infra grants. Neither role gives bucket listing/deletion,
+object access, or access to the separate Terraform-state bucket. Bucket deletion
+is intentionally excluded because `prevent_destroy=true` remains in force.
+
+1. As the **bootstrap operator**, initialize the actual backend and prepare this
+   narrowly targeted, saved IAM plan. Targets are only for this one-time
+   permission prerequisite; routine plans/applies remain full-root operations.
+
+   ```bash
+   terraform -chdir=infra/terraform/staging init -input=false -lockfile=readonly
+   terraform -chdir=infra/terraform/staging plan -input=false -var-file=staging.local.tfvars \
+     -target=google_project_iam_member.infra_lifecycle_bucket_create \
+     -target=google_project_iam_member.infra_lifecycle_bucket_manage \
+     -out=lifecycle-bucket-bootstrap.tfplan
+   terraform -chdir=infra/terraform/staging show -no-color lifecycle-bucket-bootstrap.tfplan
+   terraform -chdir=infra/terraform/staging apply -input=false lifecycle-bucket-bootstrap.tfplan
+   ```
+
+   Review that only the two scoped roles/grants and their existing identity/API
+   prerequisites are involved. This creates/updates the custom roles and installs
+   the infra grants **using the operator's existing authority**, before the infra
+   executor needs them. This also handles refresh of an already-existing bucket;
+   `depends_on` alone does not order refresh before permission changes.
+2. Account for **IAM propagation**. A successful IAM apply/readback is not proof
+   of effective access. Using the existing approved short-lived infra
+   impersonation path, verify metadata and IAM reads before a full infra plan if
+   the bucket exists:
+
+   ```bash
+   gcloud storage buckets describe gs://offertrack-staging-lifecycle-765846644391 \
+     --impersonate-service-account=offertrack-stg-infra@offertrack-staging.iam.gserviceaccount.com \
+     --format='value(name)'
+   gcloud storage buckets get-iam-policy gs://offertrack-staging-lifecycle-765846644391 \
+     --impersonate-service-account=offertrack-stg-infra@offertrack-staging.iam.gserviceaccount.com \
+     --format='value(version)'
+   ```
+
+   If the bucket does not exist yet, 404 is expected and does **not** prove
+   permission sufficiency. Initial creation and immediate refresh remain a live
+   acceptance check. On permission-denied or propagation failure, stop the full
+   apply, confirm executor/condition/grants, and retry the reviewed operation
+   only within a bounded operator window (for example ten minutes). If access
+   still fails, investigate instead of granting Storage Admin or retrying
+   indefinitely. Do not assume a fixed sleep makes IAM effective.
+3. Through the existing foundation process, apply any remaining new roles/grants
+   as the bootstrap operator if they exceed the infra account's existing custom
+   role administration. Then use the infra identity for a reviewed full plan and
+   apply, including the bucket. A partially created bucket is retained in GCP;
+   after propagation, refresh/reconcile it through the existing state rather
+   than delete/recreate it. Require metadata reads, configuration update, and
+   bucket IAM reconciliation to work under the intended infra identity.
+4. For an existing installation, the full plan intentionally removes the old
+   bucket-local `roles/storage.admin` grant for infra. Establish/verify the new
+   conditional grant first. The bucket's resource address, name, location,
+   protections, object contents, and lifecycle/deployer object grants are
+   unchanged. Require no bucket/SQL/Run replacement or unrelated changes.
+5. No ad-hoc project Storage Admin grant is required or should remain. The two
+   narrow infra bindings are permanent Terraform-owned prerequisites; removing
+   them would break refresh/update. Remove only any separately recorded temporary
+   bootstrap-operator IAM grants through the existing access process after
+   acceptance, preserving the operator's pre-existing grants and the infra
+   bindings. Retire the reviewed local plan files according to existing state/
+   plan handling rules; no plans or credential files belong in Git.
+
+Static contracts and `terraform validate` verify shape only. Live creation,
+refresh, update, IAM reconciliation, propagation, and denied access to unrelated
+buckets must still be tested. References: [provider bucket implementation](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/storage/resource_storage_bucket.go),
+[provider bucket IAM implementation](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/storage/iam_storage_bucket.go),
+[Storage permissions](https://docs.cloud.google.com/storage/docs/access-control/iam-permissions),
+and [IAM propagation](https://docs.cloud.google.com/iam/docs/access-change-propagation).
+
+Lifecycle IAM is deliberately limited:
+
+| Scope | Permissions/use |
+| --- | --- |
+| Exact SQL instance, conditional project binding | `cloudsql.instances.get`, `cloudsql.instances.update`; read/poll operations and patch activation only |
+| Three service IAM policies | `run.services.get`, `run.services.update`, `run.revisions.get`; scaling/tag cleanup and effective Core revision verification |
+| Migration job IAM policy | `run.jobs.get`, `run.executions.list`; status only, no execute/cancel/update |
+| Lifecycle object only | `storage.objects.get/create/delete`; overwrite requires delete, generation preconditions fence updates |
+| Exact dependency-health secret | `roles/secretmanager.secretAccessor`, numeric serving-revision pin only |
+| AI service only | `roles/run.invoker`; fresh health ID token |
+| Project / exact URL map | `resourcemanager.projects.get` for identity; conditional `compute.urlMaps.get` for maintenance status |
+
+The deployer additionally gets SQL **get only**, project identity read, and
+read/write on this same metadata object to hold/release its lock. IAM cannot
+restrict a JSON object's individual fields, or SQL/Run update permissions to
+specific patch fields: the reviewed script uses precise SQL settings and Run
+update masks. Lifecycle automation does not deploy images. Its identity has no
+Artifact Registry, migration execution, IAM modification, application-secret, or
+runtime/infra impersonation grants. SQL/Run update permissions cannot enforce
+field masks through IAM; workflow scope and reviewed code enforce this boundary.
+No broad project SQL/Run administrator role is added. The initial live
+IAM acceptance must verify all these REST calls, especially conditional SQL
+operation reads and scaling-only service updates, without broadening access on
+an error. Permission references: [Cloud SQL methods](https://docs.cloud.google.com/sql/docs/postgres/iam-permissions),
+[Cloud SQL conditions](https://docs.cloud.google.com/sql/docs/postgres/iam-conditions),
+[Run permissions](https://docs.cloud.google.com/run/docs/reference/iam/permissions),
+and [GCS object replacement](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/insert).
+
+### Manual ON, renewal, and OFF
+
+Use Actions → **Staging ON or OFF** → Run workflow on **main**, or:
+
+```bash
+gh workflow run staging-lifecycle.yml --ref main -f operation=on -f hours=8
+# Explicit renewal starts a new bounded lease from now; verify this run completes.
+gh workflow run staging-lifecycle.yml --ref main -f operation=on -f hours=8 -f renew=true
+gh workflow run staging-lifecycle.yml --ref main -f operation=off
+```
+
+ON accepts integer **1–20 hours**, default **8**. With an existing unexpired
+lease, repeated ON keeps the original expiration, even if `hours` differs.
+An expired lease requires explicit renewal or OFF. A failed ON retains its
+bounded lease and phase, allowing ON to resume or OFF to close the environment.
+
+ON validates exact resource identities, immutable image locations, the existing
+0/2 revision scaling limits, request timeouts, runtime service accounts, private
+Core/AI networking mode, browser ingress/default URL settings, and Core auth,
+URL, rate-limit, and numeric dependency-health configuration. It rejects
+remaining tags with an instruction to clean them through OFF. It persists the
+lease **before** enabling anything, waits for pending SQL operations, patches
+only `activationPolicy=ALWAYS` with `settingsVersion`, and bounds SQL polling.
+It restores **AI → Core → Web** to service-level `AUTOMATIC`, preserving all
+min/max settings, template/image, and traffic distribution. The REST PATCH sends
+`scalingMode: AUTOMATIC` and `manualInstanceCount: null` with exactly
+`updateMask=scaling.scalingMode,scaling.manualInstanceCount`; shutdown keeps
+`MANUAL/0`. Reconciliation accepts a cleared count returned as null or omitted,
+and requires it to be cleared before reporting success. The PATCH retains ETag
+validation and does not set a template, image, `forceNewRevision`, or launch stage.
+Google's example also changes launch stage; lifecycle intentionally limits the
+mask to the two fields it owns, per the [PATCH API schema](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.services/patch)
+and [manual-to-automatic example](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling#rest_api).
+It verifies AI
+`/health` with IAM, Core readiness, authenticated Core dependency health using
+the **serving** revision's pinned dedicated key, and Web `/login`. Dependency
+health proves the private DB/Core-to-AI path; the GitHub runner never connects
+to the private SQL address. It reports ON and UTC expiration only after these
+checks. If edge maintenance remains enabled, ON reports operator action through
+the existing Terraform rollout; it does not reopen auth/application traffic.
+
+OFF checks for active, pending, or cancelling migration executions before any
+runtime write, then disables **Web → Core → AI** with service-level `MANUAL/0`.
+Cloud Run explicitly leaves tag-only revisions active when scaling a service
+to zero, so each disabling patch also removes **all** tags (including abandoned
+`candidate` and unexpected names), dropping zero-percent tag-only entries and
+preserving each positive-percent revision target. Tags are not restored by ON;
+the next deployment validates and recreates its candidate. This necessary tag
+cleanup is the only lifecycle traffic edit. See [Cloud Run disabling semantics](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling#disable_a_service).
+The script waits for matching observed generations and no tags in either
+desired or observed traffic. It permits cleanup even when the previous
+candidate left a terminal failure condition. It then verifies the zero/tag
+state while waiting the longest effective serving/tagged revision request
+deadline (currently at most 60 seconds) plus the platform's 10-second termination
+grace, rechecks migrations, and only then
+sets SQL `activationPolicy=NEVER`. It verifies operation completion, the NEVER
+policy, and SQL Admin state `RUNNABLE`, which means either running **or
+owner-stopped** in this API; `SUSPENDED` indicates another problem, not successful
+OFF. Finally it records `off` with no lease. See [SQL state semantics](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/instances#sqlinstancestate).
+
+OFF retains SQL data/backups, databases, service accounts, secrets, images,
+revisions, job/service definitions, IAM, Terraform state, NAT/firewall/network,
+load balancer, forwarding rule, reserved public IP, certificate, and DNS. A
+repeated OFF reconciles any mismatch without deleting resources. Once OFF is
+consistent, scheduled checks make only reads, including no metadata write.
+
+### Automatic expiration and interrupted-operation recovery
+
+The same workflow runs at **:13 and :43 UTC every hour**. It checks durable state
+under the same lock as manual operations/deployment. Unexpired ON makes no
+runtime changes; an expired ON/activation or an incomplete OFF reconciles OFF.
+An unexpired but interrupted activation fails visibly and asks for ON/OFF
+recovery; its expired lease can subsequently close it. Missing, malformed, or
+inconsistent metadata/state fails visibly. A busy migration prevents shutdown;
+the next scheduled or manual OFF retries without cancelling that execution.
+
+The expiration job cannot wait for an environment reviewer: it has no environment
+or approval dependency, and approval jobs do not own shared concurrency. GitHub
+schedules can still be delayed, skipped, or disabled; active operations, pending
+run replacement, queues, and GCP operation times add delay. This is **best-effort cost
+control, not a strict shutdown deadline**. Monitor Actions and the actual lease
+and resource state, and run manual OFF when a check does not complete. A renewal
+is effective only when its workflow has written the durable new expiration.
+Neither pending renewal nor ON execution implicitly extends it.
+
+Errors report the precise bounded phase without API bodies, credentials, or
+protected configuration. Calls have a 30-second network timeout; reconciliation
+polls every at most five seconds with explicit operation/health deadlines.
+Mutations are not blindly retried after uncertain API results. The next attempt
+waits for outstanding SQL/Run reconciliation and compares actual state before
+issuing a new field-masked write. Workflow timeouts are also bounded.
+
+| Situation | Recovery |
+| --- | --- |
+| SQL startup failure/timeout | Lease remains `activating`; services stay disabled until SQL is ready. Rerun ON under the same lease, explicitly renew if expired, or OFF. |
+| Partial Run shutdown/tag propagation failure | Phase remains `stopping`; SQL stays running. Rerun OFF; it reconciles already-disabled services and waits for pending operations. |
+| Workflow/runner interruption | Wait for/cancel the previous GitHub attempt and confirm it is terminal; the next workflow verifies that status before taking its lock. Do not manually clear a live lock. |
+| Expired lease during deployment | Running deployment keeps the lock; scheduled OFF waits. After completion it shuts down, unless an explicit renewal actually completed first. |
+| Failed candidate left tags | OFF clears them while preserving stable traffic; then ON and deployment can proceed. |
+| Wrong Terraform-managed configuration | Reconcile through the existing infra process while lifecycle/deployment is idle, review the plan, then ON/OFF again. Never patch secrets/security through lifecycle. |
+| Missing/corrupt metadata | Stop conflicting workflows and inspect SQL/services/migrations. Missing object: explicit OFF with `initialize=true`. Existing corrupt object: authorized bucket/infra operator restores a verified soft-deleted generation or, after proving all owners terminal, removes **only** `lifecycle.json` with a generation precondition and bootstraps OFF. No normal operation guesses a lease. |
+
+For an actual SQL outage, billing suspension, failed migration, or application
+health failure, repair the cause through existing authorized procedures. Never
+recover by deleting SQL/state, rolling back the auth session schema, granting
+broad admin to lifecycle, or clearing maintenance automatically.
+
+### Live verification and cost comparison
+
+These are post-apply acceptance steps, **not results established by unit tests**:
+
+1. Inspect the effective dedicated IAM/WIF restrictions; confirm feature-branch,
+   wrong-workflow, wrong-event, and unexpected environment-subject tokens cannot
+   impersonate lifecycle. Verify manual workers start only after `authorize`.
+2. Run ON → health/smoke → OFF → repeated OFF → ON, including a candidate-tag
+   failure, explicit renewal, expired lease, and an interrupted attempt. Use only
+   approved staging data and coordinate migration tests. Confirm unchanged
+   immutable image references, traffic percentages, security, and max instances.
+3. On OFF, independently check service-level manual zero and absence of desired
+   and observed tags. Verify canonical, formerly tagged AI URLs with an IAM token
+   and stable/candidate edge probes cannot reach the applications. Confirm SQL
+   NEVER plus completed operations and stopped status in Console. After ON,
+   verify readiness, authenticated dependencies, persisted data, and the first
+   real AI outbound fetch after cold start through NAT/firewall boundaries.
+4. Run a refreshed Terraform plan after OFF and after ON with the real runtime
+   inputs. Require no activation/scaling drift, unchanged immutable images, no
+   replacement, and no availability restoration in unrelated changes. Apply only
+   through the authorized infra process while workflows are idle.
+5. Leave a manual ON or deployment waiting for `staging` approval while an expired
+   lease's scheduled job runs. Confirm the scheduled worker runs without review,
+   and the waiting approval owns neither GitHub operation concurrency nor the GCS
+   lock. Verify schedule runs from default `main` and a delayed check after renewal
+   reads the new lease. Verify
+   deployment rejects OFF, a lease below 70 minutes, and stale/failed OSV before
+   image publication.
+
+OFF reduces running Cloud SQL compute and application serving usage. It does
+**not** cost zero. No measured savings or fixed price estimate is claimed here.
+The load balancer, forwarding rule, public IP, managed certificate, and DNS stay
+attached so initial provisioning and TLS renewal remain possible; see
+[Google-managed certificate requirements](https://docs.cloud.google.com/load-balancing/docs/ssl-certificates/google-managed-certs).
+
+| Component retained during OFF | Expected billable component; verify by SKU |
+| --- | --- |
+| Cloud SQL | Persistent SSD storage, backups/PITR logs, applicable IP charges; compute stops after NEVER completes. Stopped time does not establish new successful backup/PITR coverage; verify retention and recovery objectives. |
+| HTTPS edge | Global load-balancing/forwarding-rule hourly charges, applicable public IPv4 and processing usage. |
+| Cloud NAT | Existing PUBLIC/AUTO_ONLY NAT on the primary subnet remains. Gateway usage is based on assigned resources; allocated NAT IP hours and processed traffic can still be billable. |
+| Artifact Registry | Retained immutable images/storage and any transfer/scan usage. |
+| Lifecycle bucket | Small object/soft-deleted-generation storage and read/write operation charges. |
+| Other | Logging, Secret Manager access, network transfer, build/scan/workflow usage, and other usage-dependent services. |
+
+NAT architecture is unchanged: regional router, auto-allocated IPs,
+`LIST_OF_SUBNETWORKS` / primary IPv4 range, minimum 64 ports per VM, and the
+AI-only firewall tag/rules. Public NAT pricing includes gateway assignment
+hours, external IP hours, processed GiB, and transfer. Direct VPC assignments and
+automatic IP release can lag service shutdown, so measure actual NAT/IP SKUs
+instead of assuming zero. A permanent egress redesign is not justified by this
+milestone. See [Cloud NAT pricing](https://cloud.google.com/nat/pricing).
+
+For a straightforward comparison, use **Cloud Billing → Reports / Cost table**
+in the existing billing account. Filter project `offertrack-staging`, choose
+equal-duration baseline and post-rollout periods with comparable builds/tests,
+group first by **Service**, then by **SKU**, and export CSV. Keep currency,
+credits/discount treatment, timezone, and date range consistent. Record actual
+ON hours from completed workflow/state timestamps alongside SQL compute,
+storage/backup, Cloud Run, load-balancer/forwarding/IP, NAT/IP, Registry, Storage,
+and Logging totals. Allow billing data to settle and exclude one-time bootstrap
+usage from the recurring comparison. Project SQL compute hours should trend
+toward the chosen 10–20 weekly ON hours rather than 168; monetary savings depend
+on actual SKU rates/discounts and retained costs. No analytics stack or new
+billing-export infrastructure is required.

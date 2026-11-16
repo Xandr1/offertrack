@@ -233,6 +233,15 @@ service continues to use `SERVER_PORT=18080`.
 
 ## Container vulnerability policy
 
+Core retains its digest-pinned Temurin/Alpine base and explicitly installs
+`brotli-libs=1.2.1-r0` from Alpine 3.23, replacing the inherited vulnerable
+1.2.0-r0 package for `CVE-2026-111497`. The exact package pin follows the existing
+runtime-package pattern; no base digest or severity policy is changed. See the
+[Alpine package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/brotli-libs)
+and [security tracker](https://security.alpinelinux.org/vuln/CVE-2026-111497).
+Rebuild Core and scan the actual final image with the policy below; the Dockerfile
+pin alone is not evidence that a current scan has no fixable Critical findings.
+
 CI independently scans each exact local image with Trivy 0.70.0. Scans cover OS
 and library vulnerabilities at HIGH and CRITICAL severity, include unfixed
 findings, emit JSON, and use a five-minute scanner timeout. Each scan is allowed

@@ -178,6 +178,7 @@ class ImageContractTest(unittest.TestCase):
         )
         self.assertIn("ENV SERVER_PORT=8080", dockerfile)
         for fixed_package in (
+            "brotli-libs=1.2.1-r0",
             "libcrypto3=3.5.9-r0",
             "libexpat=2.8.5-r0",
             "libssl3=3.5.9-r0",
