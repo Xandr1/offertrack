@@ -16,6 +16,10 @@ locals {
       account_id   = "offertrack-stg-infra"
       display_name = "OfferTrack staging Terraform infrastructure"
     }
+    lifecycle = {
+      account_id   = "offertrack-stg-lifecycle"
+      display_name = "OfferTrack staging activation automation"
+    }
     migrator = {
       account_id   = "offertrack-stg-migrator"
       display_name = "OfferTrack staging database migrator"

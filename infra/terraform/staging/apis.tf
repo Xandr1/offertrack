@@ -11,6 +11,7 @@ locals {
     "serviceusage.googleapis.com",
     "sqladmin.googleapis.com",
     "sts.googleapis.com",
+    "storage.googleapis.com",
   ])
 }
 

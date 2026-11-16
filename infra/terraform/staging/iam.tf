@@ -59,6 +59,10 @@ locals {
       service_account = "deployer"
       secret          = "dependency_health_key"
     }
+    lifecycle_dependency_health_key = {
+      service_account = "lifecycle"
+      secret          = "dependency_health_key"
+    }
     migrator_db_password = {
       service_account = "migrator"
       secret          = "db_migrator_password"
@@ -203,7 +207,7 @@ resource "google_cloud_run_v2_job_iam_member" "deployer_job_executor" {
 }
 
 resource "google_cloud_run_v2_service_iam_member" "ai_invoker" {
-  for_each = var.enable_cloud_run_runtime ? toset(["core", "deployer"]) : toset([])
+  for_each = var.enable_cloud_run_runtime ? toset(["core", "deployer", "lifecycle"]) : toset([])
 
   project  = var.project_id
   location = var.region

@@ -7,6 +7,14 @@ The cutover requires a maintenance window and reauthentication. Follow
 
 ## Prerequisites
 
+- Activate staging through **Staging ON or OFF**, operation `on`, with enough
+  lease time for the cutover. Use explicit `renew=true` if extending an existing
+  lease; deployment requires 70 minutes remaining. The lifecycle workflow checks
+  health and reports maintenance but never disables `auth_maintenance_enabled`.
+  See [lifecycle setup and recovery](gcp-staging-infrastructure.md#on-demand-lifecycle).
+- Require a fresh successful OSV run for the exact deployment SHA on `main`
+  (24-hour maximum scan age), in addition to successful CI. Rerun the target
+  SHA's OSV push run when stale, then retry deployment.
 - Select a commit with passing backend, Web, Terraform/staging, container-smoke,
   and Playwright checks. Keep immutable image digests and revision names.
 - Set Terraform `staging_base_domain` and GitHub `STAGING_BASE_DOMAIN` to the
@@ -32,7 +40,10 @@ The cutover requires a maintenance window and reauthentication. Follow
    CORS origin, explicit Google callback, host-only Lax cookies, 15-minute access
    JWTs, seven-day inactivity, thirty-day absolute expiry, and ten sessions.
    Check the effective Cloud SQL logging settings without printing credentials.
-3. Enable/run the manual **Deploy staging** workflow for the CI-approved commit.
+3. Enable/run the manual **Deploy staging** workflow for the CI-approved commit
+   while staging is ON. Serialize privileged Terraform and manual migration work
+   with lifecycle/deployment operations; never start a migration outside their
+   shared operation lock while an OFF operation could run.
    Preserve its order: verify/promote AI; execute the additive Flyway migration
    job; verify/promote the session-aware Core candidate; build Web with the final
    Core URL; verify/promote the Web candidate. A failed phase stops the sequence.

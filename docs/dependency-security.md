@@ -5,8 +5,9 @@ production-image Trivy policy, including the non-blocking accepted residual
 risk for HIGH/CRITICAL findings without an upstream fix, is documented in
 [Production container images](container-images.md#container-vulnerability-policy).
 
-OfferTrack runs the pinned OSV-Scanner 2.3.8 on pull requests that change
-dependency inputs, weekly, and on demand. Only Critical findings block the job.
+OfferTrack runs the pinned OSV-Scanner 2.3.8 on every push to `main` without path
+filters, on pull requests that change dependency inputs, weekly, and on demand.
+Only Critical findings block the job.
 High, Medium, and Low findings remain visible in the GitHub Actions summary and
 the retained OSV JSON artifact, but do not block CI. Missing, malformed, or
 unparsable scanner output fails the job closed.
@@ -162,7 +163,8 @@ at least its fixed baseline and the Maven, smoke, and scan checks pass without i
 
 The Core runtime image also pins Alpine's `libexpat=2.8.5-r0`, replacing
 2.8.4-r0 because Trivy reports the fixable HIGH `CVE-2026-93990`. This retains
-the existing policy that blocks fixable HIGH and CRITICAL image findings.
+the current image policy: fixable CRITICAL blocks; fixable HIGH and unfixed
+HIGH/CRITICAL are reported without blocking. Scanner/report failures block.
 OpenSSL, libcrypto3, and libssl3 move together from 3.5.8-r0 to 3.5.9-r0,
 the available [Alpine 3.23 package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/openssl)
 and [upstream security patch](https://openssl-library.org/news/openssl-3.5-notes/);
@@ -218,3 +220,37 @@ python -m pip install --no-deps --no-build-isolation .
 
 This prevents local-project installation from re-resolving third-party
 dependencies.
+
+## Deployment freshness gate
+
+`scripts/staging/verify_workflow_run.py` is a reusable GitHub metadata gate;
+staging calls it before WIF authentication or publishing any images. It resolves
+the expected active `.github/workflows/osv-scan.yml` workflow ID, then paginates
+its runs for the exact selected full SHA and trusted `main`. Qualifying events
+are `push`, `schedule`, or `workflow_dispatch` in the same repository; PR/fork,
+wrong-branch, wrong-workflow, and wrong-SHA runs cannot qualify. Only a completed
+`success` qualifies. The newest relevant completed attempt, ordered by scan
+start time (including reruns), must succeed, so a
+newer failed, cancelled, skipped, timed-out, or otherwise unsuccessful attempt
+supersedes an older green result. In-progress runs are never successes.
+
+The default maximum age is **24 hours**, measured conservatively from
+`run_started_at`, not an artifact timestamp, original run creation time, or CI
+success. Future/inconsistent timestamps, malformed/missing metadata, pagination
+overflow, and API errors fail closed. The helper permits a stricter age and
+parameterizes workflow/SHA/repository so the same gate can later serve production
+without production infrastructure changes here.
+
+If the gate fails, run OSV for that exact SHA and wait for success before retrying
+deployment. For the current `main` head, dispatch **OSV dependency scan** on
+`main`. For an older selected SHA with an existing push scan, rerun that specific
+Actions run (`gh run rerun RUN_ID`); ensure the new attempt's scan start is fresh.
+A manual scan of a later `main` SHA cannot approve an older target. The new
+unfiltered push trigger ensures every new main commit has a full-scan run.
+
+This gate supplements existing successful exact-SHA CI, the complete pnpm/Maven/
+Python OSV inventory, and the unchanged Critical-only source policy. Exact
+deployment image digests still pass the independent Trivy gate: fixable CRITICAL
+blocks; fixable HIGH and unfixed HIGH/CRITICAL are reported without blocking;
+scanner or malformed-report failure blocks. No severity threshold or advisory
+ignore was changed for lifecycle/freshness support.

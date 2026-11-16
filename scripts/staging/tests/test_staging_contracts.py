@@ -224,7 +224,7 @@ class CloudRunContractTest(unittest.TestCase):
         )
 
         self.assertIn('role     = "roles/run.invoker"', ai_invoker)
-        self.assertIn('toset(["core", "deployer"])', ai_invoker)
+        self.assertIn('toset(["core", "deployer", "lifecycle"])', ai_invoker)
         self.assertNotIn('member   = "allUsers"', self.iam)
         self.assertIn('role     = "roles/run.developer"', service_developer)
         self.assertIn('google_service_account.staging["deployer"].email', service_developer)
@@ -273,6 +273,7 @@ class CloudRunContractTest(unittest.TestCase):
         self.assertEqual({"ai_internal_key", "openai_api_key"}, by_identity["ai"])
         self.assertEqual({"db_migrator_password"}, by_identity["migrator"])
         self.assertEqual({"dependency_health_key"}, by_identity["deployer"])
+        self.assertEqual({"dependency_health_key"}, by_identity["lifecycle"])
         self.assertNotIn("ai_internal_key", by_identity["deployer"])
         self.assertNotIn("web", by_identity)
         self.assertIn("for_each = local.secret_access_grants", runtime_access)
