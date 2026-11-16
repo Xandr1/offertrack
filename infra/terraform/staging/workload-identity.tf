@@ -12,7 +12,7 @@ resource "google_iam_workload_identity_pool_provider" "github" {
   workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
   workload_identity_pool_provider_id = "github-actions"
   display_name                       = "OfferTrack GitHub Actions"
-  description                        = "GitHub OIDC restricted to the immutable OfferTrack repository and owner IDs on main."
+  description                        = "GitHub OIDC for the staging deployment workflow dispatched on main."
 
   attribute_mapping = {
     "google.subject"                = "assertion.sub"
@@ -30,7 +30,10 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     assertion.ref == "refs/heads/main" &&
     assertion.ref_type == "branch" &&
     assertion.repository == "Xandr1/offertrack" &&
-    assertion.repository_owner == "Xandr1"
+    assertion.repository_owner == "Xandr1" &&
+    assertion.workflow_ref == "Xandr1/offertrack/.github/workflows/deploy-staging.yml@refs/heads/main" &&
+    assertion.event_name == "workflow_dispatch" &&
+    assertion.sub == "repo:Xandr1/offertrack:ref:refs/heads/main"
   EOT
 
   oidc {

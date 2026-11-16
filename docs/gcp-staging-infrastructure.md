@@ -342,9 +342,31 @@ GitHub authenticates without a key through provider:
 projects/765846644391/locations/global/workloadIdentityPools/offertrack-github/providers/github-actions
 ```
 
-The provider requires immutable repository and owner IDs, the exact repository,
-and `refs/heads/main`. Only the repository principal can impersonate
-`offertrack-stg-deployer`; GitHub cannot impersonate the infra identity.
+The deployer provider requires immutable repository/owner IDs, exact repository
+and owner names, `refs/heads/main` as a branch, exact
+`Xandr1/offertrack/.github/workflows/deploy-staging.yml@refs/heads/main`
+`workflow_ref`, `event_name=workflow_dispatch`, and the environment-free
+`repo:Xandr1/offertrack:ref:refs/heads/main` subject. These claims match the actual
+deployment worker, which depends on the separate protected `staging` authorization
+job. Other workflows, events, branches, tags, and environment subjects cannot
+authenticate through this provider. See [GitHub's OIDC claims](https://docs.github.com/en/actions/reference/security/oidc).
+GitHub cannot impersonate the infra identity. The deployer IAM binding and roles,
+and the separate lifecycle provider/identity, remain unchanged.
+
+To adopt this tightening, let existing deployments finish. Confirm that the
+reviewed workflow on `main` has the environment-free worker behind the protected
+`authorize` job; merge that workflow change first if main still uses an
+environment-subject worker. Then review/apply the provider condition through the
+existing privileged Terraform process before the next deployment. The worker in
+this PR uses the required subject; live main must be checked separately. This is
+an in-place restriction, not an identity/provider replacement. Do not add a temporary
+wildcard, old-workflow exception, service-account key, or extra impersonation
+grant. Verify actual token claims against the documented names without logging
+tokens; a custom repository OIDC subject must be explicitly reconciled before
+deploying. After apply, verify the approved manual main deployment can authenticate
+and unrelated workflow/branch/event tokens are denied. Verify lifecycle still
+authenticates through its own provider and no GitHub principal can impersonate
+infra. Static tests/validation do not prove live WIF enforcement or IAM propagation.
 
 ## Image publication
 
