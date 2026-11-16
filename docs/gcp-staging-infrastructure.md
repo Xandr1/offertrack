@@ -615,47 +615,108 @@ apply, or manually launched migration.
 
 ### Bootstrap and GitHub configuration
 
-Repository implementation does not create live GCP/GitHub configuration. Before
-enabling it:
+Repository changes do not create live GCP/GitHub configuration. This PR introduces
+the lifecycle workflow; **first-time adoption does not require a previous
+lifecycle workflow on main**. Choose the appropriate path below. These are
+operator procedures, not operations performed by repository validation.
 
-1. When adopting this fix, first complete OFF with the previously working
-   lifecycle workflow while its OIDC subject still matches the old WIF policy.
-   Merge to trusted `main`; complete the **privileged bucket IAM bootstrap**
-   below before using the infra account for its first bucket plan/refresh/apply.
-   Review/apply the lifecycle identity/provider, other custom roles and grants,
-   and activation ignores through the existing privileged foundation process.
-   The infra identity gets project-level bucket creation plus exactly four
-   metadata/IAM permissions conditioned on the one lifecycle bucket, with no
-   object or new Terraform-state access. No state recreation or application
-   resource replacement is part of lifecycle adoption.
-2. Keep `enable_cloud_run_runtime=true` and all existing numeric secret pins and
-   immutable images for an existing environment. Review changes to protected
-   fields and confirm no unexpected replacement or edge/network change. Creating
-   a brand-new environment still requires the privileged initial database-role
-   and Flyway bootstrap above; normal ON does not perform migrations or repair
-   an uninitialized schema.
-3. Configure the GitHub **staging** environment to allow only `main`. Use
-   `STAGING_BASE_DOMAIN` matching Terraform, repository variable
-   `STAGING_LIFECYCLE_ENABLED=true`, and, separately,
-   `STAGING_DEPLOY_ENABLED=true` when deployment is authorized. Lifecycle uses
-   its own switch so disabling deployment does not disable automatic OFF.
-   Keep `main` as the repository default branch and enable scheduled Actions.
-   Keep existing `staging` deployment protection/approvals: only the authorization
-   jobs use that environment. Scheduled expiration uses no environment and no
-   environment secrets/variables, so `STAGING_BASE_DOMAIN` must be a repository
-   variable, not available only in `staging`. Resource-changing jobs retain
-   contents/actions read and id-token write; authorization jobs have
-   `permissions: {}`. No new GitHub/GCP secret values or separate environment
-   are required. Do not disable staging/production approvals for cost control.
-4. On `main`, run **Staging ON or OFF**, `operation=off`, `initialize=true` once.
-   This explicitly creates a missing object with generation zero and immediately
-   reconciles OFF after exact resource and migration checks. It never overwrites
-   malformed/existing state. Verify completion before ordinary ON or deployment.
-   A missing object otherwise fails visibly, including scheduled checks.
-5. Run ON, verify health, and perform the live acceptance checklist below. Keep
-   automatic lifecycle disabled until bootstrap is understood; once enabled,
-   monitor failed or absent expiration checks. Disabling this switch also
-   disables scheduled cost control.
+#### First-time adoption on the existing staging runtime
+
+1. Reserve a bootstrap window, keep new deployments disabled with
+   `STAGING_DEPLOY_ENABLED=false`, and let existing deployments and migration
+   executions finish. Leave repository variable `STAGING_LIFECYCLE_ENABLED`
+   unset or `false` during infrastructure preparation. Merge the reviewed PR to
+   trusted `main` so `.github/workflows/staging-lifecycle.yml` and its script
+   exist at the exact paths required by WIF. Merge alone does not create a
+   lifecycle identity, bucket, or lease. Existing staging can still be active;
+   the first OFF below performs its controlled shutdown. There is no earlier
+   lifecycle OFF operation to invoke.
+2. Use the existing staging Terraform backend and reviewed runtime inputs.
+   Complete the **privileged bucket IAM bootstrap** below as the authorized
+   bootstrap operator before the infra account's first bucket plan/refresh/apply.
+   Then review/apply the full lifecycle infrastructure through the existing
+   privileged foundation process: bucket, lifecycle service account, custom
+   roles, resource/object IAM grants, dedicated WIF provider and impersonation
+   binding, and activation/scaling ignores. Allow for IAM propagation; a
+   successful static validation or IAM apply alone does not establish effective
+   access. Terraform creates the bucket and IAM, **not `lifecycle.json`**.
+3. Keep `enable_cloud_run_runtime=true`, current immutable images, and existing
+   numeric secret pins for the existing runtime. Require all three services and
+   the migration job to exist, with no unexpected replacement or edge/network
+   change in the plan. A brand-new environment must first complete the database
+   roles, schema, and runtime prerequisites above; normal ON does not run Flyway
+   or repair an uninitialized schema. Do not recreate Terraform state or
+   application resources to adopt lifecycle management.
+4. Configure the GitHub **staging** environment to allow only `main`, preserving
+   its existing approvals. Keep `main` as the default branch and enable scheduled
+   Actions. Set repository variable `STAGING_BASE_DOMAIN` to the Terraform domain;
+   it cannot be available only in the staging environment because the workers
+   are environment-free. Confirm the applied lifecycle WIF provider/account match
+   the workflow and its main-branch subject/event claims described below. Keep
+   `STAGING_DEPLOY_ENABLED` disabled until deployment is separately authorized;
+   that switch is independent of lifecycle operations.
+5. Once Terraform/IAM/WIF preparation is complete, set repository variable
+   **`STAGING_LIFECYCLE_ENABLED=true` before dispatching initialization**. The
+   flag gates manual OFF/ON as well as scheduled expiration, so initialization
+   cannot run while it is false. On `main`, dispatch **Staging ON or OFF** with
+   `operation=off`, `initialize=true`, and complete its staging approval:
+
+   ```bash
+   gh workflow run staging-lifecycle.yml --ref main -f operation=off -f initialize=true
+   ```
+
+   This is the first lifecycle operation. After resource/migration checks it
+   creates the missing object with generation zero in
+   `gs://offertrack-staging-lifecycle-765846644391/lifecycle.json`, initially as
+   `stopping` without an activation lease, then reconciles OFF. It records `off`
+   with null lease timestamps only after services are manual zero with no tags
+   and SQL is owner-stopped. It never overwrites existing malformed state or
+   bypasses a live operation lock. If interrupted, follow the recovery procedure
+   below and rerun OFF; do not delete the object or invent a lease.
+6. Require that initial OFF to finish successfully before ON or deployment.
+   A scheduled check can start between enabling the flag and creating the object
+   (including while initial OFF awaits approval). Missing metadata fails visibly
+   without changing application resources; it is not initialized automatically.
+   After initialization, verify a scheduled check can read the recorded OFF state
+   without approval. Monitor missing/failed runs rather than treating an enabled
+   flag as proof that automatic shutdown works.
+7. Run the first ON with `initialize=false` (the default) and a bounded duration:
+
+   ```bash
+   gh workflow run staging-lifecycle.yml --ref main -f operation=on -f hours=8
+   ```
+
+   Complete its approval and require ON health checks and the durable UTC
+   expiration to succeed. Maintenance remains Terraform-controlled. Leave
+   `STAGING_LIFECYCLE_ENABLED=true` for normal ON/OFF and automatic expiration;
+   setting it false disables automation and does **not** shut down resources.
+   Perform the live acceptance checks below, then enable deployment separately
+   when authorized and while the activation lease is sufficient.
+
+#### Upgrading an already-working lifecycle deployment
+
+Use this path only when a lifecycle workflow already works on `main` and valid
+durable state already exists. If no previous workflow exists, use first-time
+adoption above instead.
+
+1. Complete OFF using the existing working workflow while its current WIF trust
+   still matches. Confirm OFF and let all operations finish, then temporarily
+   set `STAGING_LIFECYCLE_ENABLED=false` for the workflow/provider cutover. Do not
+   disable automation as a substitute for OFF while an active lease remains.
+2. Merge the reviewed upgrade to `main`. Apply any required bucket IAM bootstrap
+   and full Terraform/IAM/WIF updates through the existing infra process, with
+   staging OFF. Preserve the bucket, `lifecycle.json`, runtime inputs, and state
+   backend. Do not delete or reinitialize a valid lifecycle object, or add
+   permissive trust rules to bridge old and new subjects.
+3. Once the updated worker claims and effective grants match, restore
+   `STAGING_LIFECYCLE_ENABLED=true`. Run ordinary OFF (`initialize=false`) to
+   reconcile/verify the retained state, verify scheduled checks, then run ON
+   with the desired duration. Keep deployment authorization separate as above.
+
+Both paths retain contents/actions read and id-token write on resource-changing
+jobs, while authorization jobs have `permissions: {}`. No new GitHub/GCP secret
+values or separate environment are required. Do not disable staging/production
+approvals for cost control.
 
 The workflow uses provider
 `projects/765846644391/locations/global/workloadIdentityPools/offertrack-github/providers/github-staging-lifecycle`
@@ -669,13 +730,14 @@ workflow enforces manual approval; WIF does not independently attest that a
 previous job was approved. Protect changes to that workflow and the trusted
 branch. An unrelated workflow, other branch/event, or environment subject is
 not accepted. The approval job cannot mint an OIDC token.
-Apply this WIF subject/event change through the infra process before enabling
-the new workers or activating a lease. Old environment-subject workers and new
-branch-subject workers deliberately do not share a permissive transition rule;
-keep staging OFF during the workflow/provider cutover. Then verify actual OIDC
-claims and an autonomous expiration run before ON. Default subject formatting is
-assumed; a repository-wide custom OIDC subject must be explicitly reconciled
-with this exact policy, never accepted through a wildcard.
+For first-time adoption, install this WIF policy before enabling initialization;
+there is no previous lifecycle subject or workflow to migrate. For an existing
+deployment changing from environment-subject to branch-subject workers, follow
+the upgrade path and keep staging OFF during that cutover. Do not introduce a
+permissive transition rule. Verify actual OIDC claims and an autonomous expiration
+run before relying on unattended shutdown. Default subject formatting is assumed;
+a repository-wide custom OIDC subject must be explicitly reconciled with this
+exact policy, never accepted through a wildcard.
 Its unique mapped principal attribute prevents the broader existing deployment
 provider from impersonating lifecycle. The deployer and infra identities retain
 their distinct roles.
