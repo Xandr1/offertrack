@@ -16,7 +16,14 @@ resource "google_storage_bucket" "lifecycle" {
     prevent_destroy = true
   }
 
-  depends_on = [google_project_service.required["storage.googleapis.com"]]
+  # These grants must exist before creation AND the provider's immediate GET.
+  # Bootstrap them as the privileged operator before the infra account's first
+  # plan/refresh; depends_on alone cannot solve IAM propagation or refresh order.
+  depends_on = [
+    google_project_service.required["storage.googleapis.com"],
+    google_project_iam_member.infra_lifecycle_bucket_create,
+    google_project_iam_member.infra_lifecycle_bucket_manage,
+  ]
 }
 
 resource "google_project_iam_custom_role" "lifecycle_bucket_create" {
@@ -32,10 +39,29 @@ resource "google_project_iam_member" "infra_lifecycle_bucket_create" {
   member  = "serviceAccount:${google_service_account.staging["infra"].email}"
 }
 
-resource "google_storage_bucket_iam_member" "infra_lifecycle_bucket" {
-  bucket = google_storage_bucket.lifecycle.name
-  role   = "roles/storage.admin"
-  member = "serviceAccount:${google_service_account.staging["infra"].email}"
+resource "google_project_iam_custom_role" "lifecycle_bucket_manage" {
+  project = var.project_id
+  role_id = "offertrackStgLifecycleBucketManage"
+  title   = "OfferTrack lifecycle bucket configuration and IAM"
+  permissions = [
+    "storage.buckets.get",
+    "storage.buckets.update",
+    "storage.buckets.getIamPolicy",
+    "storage.buckets.setIamPolicy",
+  ]
+}
+
+# Bind at the project before the bucket exists, but authorize only this exact
+# bucket's metadata/IAM. No object, list, delete, or Terraform-state permissions.
+# Keep the name independent of google_storage_bucket.lifecycle to avoid a cycle.
+resource "google_project_iam_member" "infra_lifecycle_bucket_manage" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.lifecycle_bucket_manage.name
+  member  = "serviceAccount:${google_service_account.staging["infra"].email}"
+  condition {
+    title      = "OnlyLifecycleBucketConfiguration"
+    expression = "resource.name == 'projects/_/buckets/offertrack-staging-lifecycle-${var.project_number}' && resource.type == 'storage.googleapis.com/Bucket'"
+  }
 }
 
 # Replacing an existing GCS object requires delete as well as create. There is
@@ -175,8 +201,9 @@ resource "google_iam_workload_identity_pool_provider" "github_lifecycle" {
     assertion.repository == "Xandr1/offertrack" &&
     assertion.ref == "refs/heads/main" &&
     assertion.ref_type == "branch" &&
-    assertion.sub == "repo:Xandr1/offertrack:environment:staging" &&
-    assertion.workflow_ref == "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main"
+    assertion.workflow_ref == "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main" &&
+    assertion.sub == "repo:Xandr1/offertrack:ref:refs/heads/main" &&
+    (assertion.event_name == "workflow_dispatch" || assertion.event_name == "schedule")
   EOT
   oidc {
     issuer_uri = "https://token.actions.githubusercontent.com/"

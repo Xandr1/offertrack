@@ -3,10 +3,6 @@ name: Deploy staging
 on:
   workflow_dispatch:
 
-concurrency:
-  group: staging-operations
-  cancel-in-progress: false
-
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   PROJECT_ID: offertrack-staging
@@ -21,14 +17,29 @@ env:
   OFFERTRACK_CODEGEN_PROJECT_NAME: offertrack-codegen-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
+  authorize:
+    name: Authorize staging deployment
+    if: github.ref == 'refs/heads/main' && vars.STAGING_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: staging
+    permissions: {}
+    steps:
+      - name: Confirm staging environment authorization
+        run: echo "Deployment authorized through staging protection rules."
+
   deploy:
     name: Immutable staging rollout
+    needs: authorize
     if: >-
       github.ref == 'refs/heads/main' &&
       vars.STAGING_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: staging
+    # Environment approval happens in authorize, outside the operation lock.
+    concurrency:
+      group: staging-operations
+      cancel-in-progress: false
     permissions:
       actions: read
       contents: read

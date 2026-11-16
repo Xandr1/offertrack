@@ -569,7 +569,15 @@ bucket and IAM, **not the mutable object**. Public access is prohibited and
 uniform bucket-level IAM is enforced. Seven-day soft deletion aids operator
 recovery; `prevent_destroy` and `force_destroy=false` protect the bucket.
 
-Both workflow files use `staging-operations` with `cancel-in-progress: false`.
+The resource-changing jobs in both workflow files use `staging-operations` with
+`cancel-in-progress: false`. Manual lifecycle and deployment first run an
+`authorize` job with `environment: staging` and no GCP/OIDC permissions. That
+approval job has no concurrency group. The resource-changing job depends on its
+success and has no environment; scheduled `expire` has neither an environment
+nor an approval dependency. Workflow-level concurrency is deliberately absent:
+an approval wait must not hold the operation group and block expiration. A
+deployment approved after automatic OFF fails its activation check and must be
+retried after an authorized ON; approval does not activate staging.
 GitHub permits one running and, by default, one pending run; a later queued run
 can replace the earlier pending run. This is not a FIFO or a guarantee that a
 manual request will execute. Check that the requested run completed; redispatch
@@ -588,14 +596,16 @@ apply, or manually launched migration.
 Repository implementation does not create live GCP/GitHub configuration. Before
 enabling it:
 
-1. Merge to trusted `main`; review the Terraform plan using the existing infra
-   process and apply the bucket, dedicated identity/provider, custom roles,
-   grants, and narrow activation ignores. Bootstrap authority must be able to
-   create project custom roles and the new bucket and set their IAM. The infra
-   identity gains project `storage.buckets.create` plus bucket-local
-   `roles/storage.admin` on this bucket, with no new Terraform-state access.
-   Terraform's pre-existing role-creation/bootstrap requirements still apply.
-   No state recreation or resource replacement is part of lifecycle adoption.
+1. When adopting this fix, first complete OFF with the previously working
+   lifecycle workflow while its OIDC subject still matches the old WIF policy.
+   Merge to trusted `main`; complete the **privileged bucket IAM bootstrap**
+   below before using the infra account for its first bucket plan/refresh/apply.
+   Review/apply the lifecycle identity/provider, other custom roles and grants,
+   and activation ignores through the existing privileged foundation process.
+   The infra identity gets project-level bucket creation plus exactly four
+   metadata/IAM permissions conditioned on the one lifecycle bucket, with no
+   object or new Terraform-state access. No state recreation or application
+   resource replacement is part of lifecycle adoption.
 2. Keep `enable_cloud_run_runtime=true` and all existing numeric secret pins and
    immutable images for an existing environment. Review changes to protected
    fields and confirm no unexpected replacement or edge/network change. Creating
@@ -608,10 +618,13 @@ enabling it:
    `STAGING_DEPLOY_ENABLED=true` when deployment is authorized. Lifecycle uses
    its own switch so disabling deployment does not disable automatic OFF.
    Keep `main` as the repository default branch and enable scheduled Actions.
-   Required reviewers on this shared environment also delay/block scheduled OFF;
-   choose environment rules consistent with unattended shutdown and monitor
-   waiting/failed runs. Both workflows need contents/actions read and id-token
-   write, with no new GitHub or GCP secret values.
+   Keep existing `staging` deployment protection/approvals: only the authorization
+   jobs use that environment. Scheduled expiration uses no environment and no
+   environment secrets/variables, so `STAGING_BASE_DOMAIN` must be a repository
+   variable, not available only in `staging`. Resource-changing jobs retain
+   contents/actions read and id-token write; authorization jobs have
+   `permissions: {}`. No new GitHub/GCP secret values or separate environment
+   are required. Do not disable staging/production approvals for cost control.
 4. On `main`, run **Staging ON or OFF**, `operation=off`, `initialize=true` once.
    This explicitly creates a missing object with generation zero and immediately
    reconciles OFF after exact resource and migration checks. It never overwrites
@@ -626,10 +639,130 @@ The workflow uses provider
 `projects/765846644391/locations/global/workloadIdentityPools/offertrack-github/providers/github-staging-lifecycle`
 and account `offertrack-stg-lifecycle@offertrack-staging.iam.gserviceaccount.com`.
 The separate provider checks immutable repository/owner IDs, exact repository,
-`main`, the `staging` environment subject, and the exact lifecycle `workflow_ref`.
+`main`, exact lifecycle `workflow_ref`, the environment-free
+`repo:Xandr1/offertrack:ref:refs/heads/main` subject, and only `workflow_dispatch`
+or `schedule` events. Both actual workers are environment-free; the manual one
+depends on the protected `authorize` job. This dependency in the trusted main
+workflow enforces manual approval; WIF does not independently attest that a
+previous job was approved. Protect changes to that workflow and the trusted
+branch. An unrelated workflow, other branch/event, or environment subject is
+not accepted. The approval job cannot mint an OIDC token.
+Apply this WIF subject/event change through the infra process before enabling
+the new workers or activating a lease. Old environment-subject workers and new
+branch-subject workers deliberately do not share a permissive transition rule;
+keep staging OFF during the workflow/provider cutover. Then verify actual OIDC
+claims and an autonomous expiration run before ON. Default subject formatting is
+assumed; a repository-wide custom OIDC subject must be explicitly reconciled
+with this exact policy, never accepted through a wildcard.
 Its unique mapped principal attribute prevents the broader existing deployment
 provider from impersonating lifecycle. The deployer and infra identities retain
 their distinct roles.
+
+GitHub plan/visibility limits still apply to the existing manual gate. GitHub
+documents required reviewers and wait timers as public-repository features on
+Free, Pro, and Team; private repositories need a plan supporting those rules.
+Environment branch rules and variables in private repositories require Pro,
+Team, or Enterprise. Expiration does not rely on any environment protection
+feature. See [GitHub environment protection availability](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
+and [OIDC subjects and event claims](https://docs.github.com/en/actions/reference/security/oidc).
+
+### Privileged bucket IAM bootstrap
+
+This is an operator procedure, **not executed by local validation**. Use the
+existing staging GCS backend and reviewed ignored runtime inputs (`staging.local.tfvars`
+in these examples); never initialize new state or replace the existing bucket.
+The bootstrap operator must already have approved custom-role/project-IAM
+administration and access to the existing Terraform backend. Use that separate
+operator's short-lived credentials, not the infra account whose grants are being
+bootstrapped. A gcloud active account alone does not establish Terraform's ADC
+identity; check the approved impersonation configuration before applying.
+
+The pinned Google provider **7.45.0** calls `Buckets.Insert`, then immediately
+`Buckets.Get` after creation; refresh uses GET and configuration updates use
+PATCH followed by GET. Bucket IAM members use GET/PUT of the bucket IAM policy.
+Therefore creation alone is insufficient. The required permission contract is:
+
+| Permission | Scope and purpose |
+| --- | --- |
+| `storage.buckets.create` | Project; bucket creation is authorized on the project and cannot be restricted to a future bucket name. Existing dedicated create-only role is retained. |
+| `storage.buckets.get`, `storage.buckets.update` | Exact lifecycle bucket; provider create/read/refresh/update. |
+| `storage.buckets.getIamPolicy`, `storage.buckets.setIamPolicy` | Exact lifecycle bucket; lifecycle/deployer object-access bindings. |
+
+The latter four are in `offertrackStgLifecycleBucketManage`, bound at project
+level with **both** exact `projects/_/buckets/offertrack-staging-lifecycle-765846644391`
+resource name and `storage.googleapis.com/Bucket` type. The condition can be
+installed before the bucket exists. It references no bucket resource in its
+Terraform expression, so there is no dependency cycle. The bucket explicitly
+depends on both infra grants. Neither role gives bucket listing/deletion,
+object access, or access to the separate Terraform-state bucket. Bucket deletion
+is intentionally excluded because `prevent_destroy=true` remains in force.
+
+1. As the **bootstrap operator**, initialize the actual backend and prepare this
+   narrowly targeted, saved IAM plan. Targets are only for this one-time
+   permission prerequisite; routine plans/applies remain full-root operations.
+
+   ```bash
+   terraform -chdir=infra/terraform/staging init -input=false -lockfile=readonly
+   terraform -chdir=infra/terraform/staging plan -input=false -var-file=staging.local.tfvars \
+     -target=google_project_iam_member.infra_lifecycle_bucket_create \
+     -target=google_project_iam_member.infra_lifecycle_bucket_manage \
+     -out=lifecycle-bucket-bootstrap.tfplan
+   terraform -chdir=infra/terraform/staging show -no-color lifecycle-bucket-bootstrap.tfplan
+   terraform -chdir=infra/terraform/staging apply -input=false lifecycle-bucket-bootstrap.tfplan
+   ```
+
+   Review that only the two scoped roles/grants and their existing identity/API
+   prerequisites are involved. This creates/updates the custom roles and installs
+   the infra grants **using the operator's existing authority**, before the infra
+   executor needs them. This also handles refresh of an already-existing bucket;
+   `depends_on` alone does not order refresh before permission changes.
+2. Account for **IAM propagation**. A successful IAM apply/readback is not proof
+   of effective access. Using the existing approved short-lived infra
+   impersonation path, verify metadata and IAM reads before a full infra plan if
+   the bucket exists:
+
+   ```bash
+   gcloud storage buckets describe gs://offertrack-staging-lifecycle-765846644391 \
+     --impersonate-service-account=offertrack-stg-infra@offertrack-staging.iam.gserviceaccount.com \
+     --format='value(name)'
+   gcloud storage buckets get-iam-policy gs://offertrack-staging-lifecycle-765846644391 \
+     --impersonate-service-account=offertrack-stg-infra@offertrack-staging.iam.gserviceaccount.com \
+     --format='value(version)'
+   ```
+
+   If the bucket does not exist yet, 404 is expected and does **not** prove
+   permission sufficiency. Initial creation and immediate refresh remain a live
+   acceptance check. On permission-denied or propagation failure, stop the full
+   apply, confirm executor/condition/grants, and retry the reviewed operation
+   only within a bounded operator window (for example ten minutes). If access
+   still fails, investigate instead of granting Storage Admin or retrying
+   indefinitely. Do not assume a fixed sleep makes IAM effective.
+3. Through the existing foundation process, apply any remaining new roles/grants
+   as the bootstrap operator if they exceed the infra account's existing custom
+   role administration. Then use the infra identity for a reviewed full plan and
+   apply, including the bucket. A partially created bucket is retained in GCP;
+   after propagation, refresh/reconcile it through the existing state rather
+   than delete/recreate it. Require metadata reads, configuration update, and
+   bucket IAM reconciliation to work under the intended infra identity.
+4. For an existing installation, the full plan intentionally removes the old
+   bucket-local `roles/storage.admin` grant for infra. Establish/verify the new
+   conditional grant first. The bucket's resource address, name, location,
+   protections, object contents, and lifecycle/deployer object grants are
+   unchanged. Require no bucket/SQL/Run replacement or unrelated changes.
+5. No ad-hoc project Storage Admin grant is required or should remain. The two
+   narrow infra bindings are permanent Terraform-owned prerequisites; removing
+   them would break refresh/update. Remove only any separately recorded temporary
+   bootstrap-operator IAM grants through the existing access process after
+   acceptance, preserving the operator's pre-existing grants and the infra
+   bindings. Retire the reviewed local plan files according to existing state/
+   plan handling rules; no plans or credential files belong in Git.
+
+Static contracts and `terraform validate` verify shape only. Live creation,
+refresh, update, IAM reconciliation, propagation, and denied access to unrelated
+buckets must still be tested. References: [provider bucket implementation](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/storage/resource_storage_bucket.go),
+[provider bucket IAM implementation](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/storage/iam_storage_bucket.go),
+[Storage permissions](https://docs.cloud.google.com/storage/docs/access-control/iam-permissions),
+and [IAM propagation](https://docs.cloud.google.com/iam/docs/access-change-propagation).
 
 Lifecycle IAM is deliberately limited:
 
@@ -683,7 +816,16 @@ remaining tags with an instruction to clean them through OFF. It persists the
 lease **before** enabling anything, waits for pending SQL operations, patches
 only `activationPolicy=ALWAYS` with `settingsVersion`, and bounds SQL polling.
 It restores **AI → Core → Web** to service-level `AUTOMATIC`, preserving all
-min/max settings, template/image, and traffic distribution. It verifies AI
+min/max settings, template/image, and traffic distribution. The REST PATCH sends
+`scalingMode: AUTOMATIC` and `manualInstanceCount: null` with exactly
+`updateMask=scaling.scalingMode,scaling.manualInstanceCount`; shutdown keeps
+`MANUAL/0`. Reconciliation accepts a cleared count returned as null or omitted,
+and requires it to be cleared before reporting success. The PATCH retains ETag
+validation and does not set a template, image, `forceNewRevision`, or launch stage.
+Google's example also changes launch stage; lifecycle intentionally limits the
+mask to the two fields it owns, per the [PATCH API schema](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.services/patch)
+and [manual-to-automatic example](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling#rest_api).
+It verifies AI
 `/health` with IAM, Core readiness, authenticated Core dependency health using
 the **serving** revision's pinned dedicated key, and Web `/login`. Dependency
 health proves the private DB/Core-to-AI path; the GitHub runner never connects
@@ -726,8 +868,10 @@ recovery; its expired lease can subsequently close it. Missing, malformed, or
 inconsistent metadata/state fails visibly. A busy migration prevents shutdown;
 the next scheduled or manual OFF retries without cancelling that execution.
 
-GitHub schedules can be delayed, skipped, disabled, or held for environment
-approval; queues and GCP operation times add delay. This is **best-effort cost
+The expiration job cannot wait for an environment reviewer: it has no environment
+or approval dependency, and approval jobs do not own shared concurrency. GitHub
+schedules can still be delayed, skipped, or disabled; active operations, pending
+run replacement, queues, and GCP operation times add delay. This is **best-effort cost
 control, not a strict shutdown deadline**. Monitor Actions and the actual lease
 and resource state, and run manual OFF when a check does not complete. A renewal
 is effective only when its workflow has written the durable new expiration.
@@ -760,7 +904,8 @@ broad admin to lifecycle, or clearing maintenance automatically.
 These are post-apply acceptance steps, **not results established by unit tests**:
 
 1. Inspect the effective dedicated IAM/WIF restrictions; confirm feature-branch,
-   wrong-workflow, and wrong-environment tokens cannot impersonate lifecycle.
+   wrong-workflow, wrong-event, and unexpected environment-subject tokens cannot
+   impersonate lifecycle. Verify manual workers start only after `authorize`.
 2. Run ON → health/smoke → OFF → repeated OFF → ON, including a candidate-tag
    failure, explicit renewal, expired lease, and an interrupted attempt. Use only
    approved staging data and coordinate migration tests. Confirm unchanged
@@ -775,8 +920,11 @@ These are post-apply acceptance steps, **not results established by unit tests**
    inputs. Require no activation/scaling drift, unchanged immutable images, no
    replacement, and no availability restoration in unrelated changes. Apply only
    through the authorized infra process while workflows are idle.
-5. Verify schedule runs from default `main`, environment approvals do not block
-   automatic OFF, and a delayed check after renewal reads the new lease. Verify
+5. Leave a manual ON or deployment waiting for `staging` approval while an expired
+   lease's scheduled job runs. Confirm the scheduled worker runs without review,
+   and the waiting approval owns neither GitHub operation concurrency nor the GCS
+   lock. Verify schedule runs from default `main` and a delayed check after renewal
+   reads the new lease. Verify
    deployment rejects OFF, a lease below 70 minutes, and stale/failed OSV before
    image publication.
 

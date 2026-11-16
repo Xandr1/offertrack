@@ -287,9 +287,14 @@ class Lifecycle:
         desired = "AUTOMATIC" if enabled else "MANUAL"
         tags = any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in before.get(key, []))
         require(not enabled or not tags, "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
-        if scaling.get("scalingMode", "AUTOMATIC") != desired or (not enabled and (tags or scaling.get("manualInstanceCount", 0) != 0)):
+        manual_count = None if enabled else 0
+        if (scaling.get("scalingMode", "AUTOMATIC") != desired
+                or (enabled and scaling.get("manualInstanceCount") is not None)
+                or (not enabled and (tags or scaling.get("manualInstanceCount", 0) != 0))):
             body = {"name": before["name"], "etag": before["etag"], "scaling": {
-                "scalingMode": desired, "manualInstanceCount": 0,
+                # The Admin API clears the manual count with JSON null when
+                # returning to automatic scaling; zero means manual shutdown.
+                "scalingMode": desired, "manualInstanceCount": manual_count,
             }}
             mask = "scaling.scalingMode,scaling.manualInstanceCount"
             if not enabled and tags:
@@ -304,7 +309,8 @@ class Lifecycle:
                     "Cloud Run template/image or traffic distribution changed unexpectedly; operator reconciliation required")
             require({k: v for k, v in after.get("scaling", {}).items() if k not in {"scalingMode", "manualInstanceCount"}}
                     == {k: v for k, v in scaling.items() if k not in {"scalingMode", "manualInstanceCount"}}, "Cloud Run scaling limits changed unexpectedly")
-            return (after.get("scaling", {}).get("scalingMode", "AUTOMATIC") == "AUTOMATIC") if enabled else self.disabled(after)
+            return (after.get("scaling", {}).get("scalingMode", "AUTOMATIC") == "AUTOMATIC"
+                    and after.get("scaling", {}).get("manualInstanceCount") is None) if enabled else self.disabled(after)
         self.poll(applied, 300, "Cloud Run scaling/tag propagation")
 
     def preflight(self):

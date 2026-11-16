@@ -12,6 +12,12 @@ The cutover requires a maintenance window and reauthentication. Follow
   lease; deployment requires 70 minutes remaining. The lifecycle workflow checks
   health and reports maintenance but never disables `auth_maintenance_enabled`.
   See [lifecycle setup and recovery](gcp-staging-infrastructure.md#on-demand-lifecycle).
+- Keep `staging` protection rules on the manual authorization jobs. Actual
+  lifecycle/deployment workers require that authorization before entering shared
+  concurrency; scheduled expiration has no environment or approval dependency.
+  An approval wait therefore cannot block automatic OFF. If OFF occurs while
+  deployment awaits approval, its subsequent activation check fails until staging
+  is explicitly activated again.
 - Require a fresh successful OSV run for the exact deployment SHA on `main`
   (24-hour maximum scan age), in addition to successful CI. Rerun the target
   SHA's OSV push run when stale, then retry deployment.

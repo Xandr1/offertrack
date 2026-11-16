@@ -23,23 +23,33 @@ on:
   schedule:
     - cron: "13,43 * * * *"
 
-# Shared with deployment. Running operations are never cancelled. GitHub may
-# replace a pending run; durable expiration is authoritative, not queue order.
-concurrency:
-  group: staging-operations
-  cancel-in-progress: false
-
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   STAGING_BASE_DOMAIN: ${{ vars.STAGING_BASE_DOMAIN }}
 
 jobs:
+  authorize:
+    name: Authorize manual staging lifecycle
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.STAGING_LIFECYCLE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: staging
+    permissions: {}
+    steps:
+      - name: Confirm staging environment authorization
+        run: echo "Manual lifecycle operation authorized through staging protection rules."
+
   lifecycle:
-    name: ${{ github.event_name == 'schedule' && 'Check staging expiration' || format('Staging {0}', inputs.operation) }}
-    if: github.ref == 'refs/heads/main' && vars.STAGING_LIFECYCLE_ENABLED == 'true'
+    name: ${{ format('Staging {0}', inputs.operation) }}
+    needs: authorize
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.STAGING_LIFECYCLE_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment: staging
+    # Approval is complete before entering this critical section. No environment
+    # here: another approval wait must never hold the staging operation group.
+    concurrency:
+      group: staging-operations
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -81,8 +91,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           AI_ID_TOKEN: ${{ steps.ai_health.outputs.id_token }}
-          OPERATION: ${{ github.event_name == 'schedule' && 'expire' || inputs.operation }}
-          HOURS: ${{ github.event_name == 'schedule' && 8 || inputs.hours }}
+          OPERATION: ${{ inputs.operation }}
+          HOURS: ${{ inputs.hours }}
           RENEW: ${{ inputs.renew }}
           INITIALIZE: ${{ inputs.initialize }}
         shell: bash
@@ -93,3 +103,41 @@ jobs:
           if [[ "$RENEW" == true ]]; then args+=(--renew); fi
           if [[ "$INITIALIZE" == true ]]; then args+=(--initialize); fi
           python scripts/staging/lifecycle.py "${args[@]}"
+
+  expire:
+    name: Check staging expiration without deployment approval
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && vars.STAGING_LIFECYCLE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # Intentionally no environment or approval dependency. Same lock/concurrency
+    # as manual operations/deployment; an active migration still prevents OFF.
+    concurrency:
+      group: staging-operations
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Checkout trusted lifecycle implementation
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Authenticate lifecycle identity through WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: offertrack-staging
+          workload_identity_provider: projects/765846644391/locations/global/workloadIdentityPools/offertrack-github/providers/github-staging-lifecycle
+          service_account: offertrack-stg-lifecycle@offertrack-staging.iam.gserviceaccount.com
+
+      - name: Setup Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          project_id: offertrack-staging
+          version: ">= 516.0.0"
+
+      - name: Reconcile persisted expiration
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/staging/lifecycle.py expire

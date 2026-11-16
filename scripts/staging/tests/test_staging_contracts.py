@@ -461,7 +461,7 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
 
     def test_deployment_is_manual_only_and_restricted_to_main(self) -> None:
         trigger = self.workflow[
-            self.workflow.index("\non:\n") + 1 : self.workflow.index("\nconcurrency:")
+            self.workflow.index("\non:\n") + 1 : self.workflow.index("\nenv:")
         ]
         self.assertIn("workflow_dispatch:", trigger)
         self.assertNotIn("workflow_run:", trigger)

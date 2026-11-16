@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import copy
 import io
 import os
+import re
 import sys
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -67,8 +69,10 @@ def service(name, active):
                                          "env": entries}]},
             "ingress": "INGRESS_TRAFFIC_ALL" if name == "ai" else "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER",
             "defaultUriDisabled": name != "ai", "invokerIamDisabled": name != "ai",
-            "scaling": {"scalingMode": "AUTOMATIC" if active else "MANUAL", "manualInstanceCount": 0,
+            "scaling": {"scalingMode": "AUTOMATIC", **({} if active else {"scalingMode": "MANUAL", "manualInstanceCount": 0}),
                         "minInstanceCount": 0, "maxInstanceCount": 2},
+            "latestCreatedRevision": full_name + f"/revisions/offertrack-stg-{name}-ready-1",
+            "latestReadyRevision": full_name + f"/revisions/offertrack-stg-{name}-ready-1",
             "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
             "trafficStatuses": [{"revision": full_name + f"/revisions/offertrack-stg-{name}-ready-1", "percent": 100}]}
 
@@ -89,6 +93,9 @@ class FakeHttp(cloud.Http):
         self.maintenance = True
         self.busy = 0
         self.stale_tags = False
+        self.return_cleared_count = False
+        self.run_patch_pending = False
+        self.run_patch_failed = False
 
     def request(self, method, url, *, token=None, body=None, headers=None, json_response=True):
         self.calls.append((method, url, copy.deepcopy(body)))
@@ -140,10 +147,27 @@ class FakeHttp(cloud.Http):
             if "/revisions/" in parts.path:
                 return {"containers": copy.deepcopy(value["template"]["containers"]), "timeout": value["template"]["timeout"]}
             if method == "PATCH":
-                assert body["etag"] == value["etag"]
-                assert set(body) <= {"name", "etag", "scaling", "traffic"}
-                assert query["updateMask"][0].split(",")[:2] == ["scaling.scalingMode", "scaling.manualInstanceCount"]
+                expected_keys = {"name", "etag", "scaling"} | ({"traffic"} if "traffic" in body else set())
+                expected_mask = "scaling.scalingMode,scaling.manualInstanceCount" + (",traffic" if "traffic" in body else "")
+                if (set(body) != expected_keys or body.get("name") != value["name"]
+                        or query != {"updateMask": [expected_mask]}):
+                    raise cloud.ApiFailure(400)
+                if body.get("etag") != value["etag"]:
+                    raise cloud.ApiFailure(412)
+                scaling = body["scaling"]
+                if (set(scaling) != {"scalingMode", "manualInstanceCount"}
+                        or not ((scaling["scalingMode"] == "AUTOMATIC" and scaling["manualInstanceCount"] is None)
+                                or (scaling["scalingMode"] == "MANUAL" and type(scaling["manualInstanceCount"]) is int
+                                    and scaling["manualInstanceCount"] == 0))):
+                    raise cloud.ApiFailure(400)
+                if self.run_patch_failed:
+                    value["terminalCondition"]["state"] = "CONDITION_FAILED"
+                    return {"name": f"{lc.PARENT}/operations/run-operation-1"}
                 value["scaling"].update(body["scaling"])
+                if scaling["scalingMode"] == "AUTOMATIC" and not self.return_cleared_count:
+                    value["scaling"].pop("manualInstanceCount", None)
+                if self.run_patch_pending:
+                    value["reconciling"] = True
                 if "traffic" in body:
                     value["traffic"] = copy.deepcopy(body["traffic"])
                     if not self.stale_tags:
@@ -216,6 +240,95 @@ class LifecycleTest(unittest.TestCase):
         http.calls.clear()
         self.controller(http).execute("off")
         self.assertEqual([], http.resource_writes())
+
+    def test_automatic_patch_clears_manual_count_with_exact_mask_and_preserves_service(self):
+        for explicit_null in (False, True):
+            with self.subTest(explicit_null=explicit_null):
+                http = FakeHttp()
+                http.return_cleared_count = explicit_null
+                before = copy.deepcopy(http.services["core"])
+                controller = self.controller(http)
+                controller.scale("core", True)
+                writes = http.resource_writes()
+                self.assertEqual(1, len(writes))
+                method, url, body = writes[0]
+                self.assertEqual("PATCH", method)
+                self.assertEqual(controller.service_url("core"), url.split("?")[0])
+                self.assertEqual({"updateMask": ["scaling.scalingMode,scaling.manualInstanceCount"]}, parse_qs(urlsplit(url).query))
+                self.assertEqual({"name": before["name"], "etag": before["etag"],
+                                  "scaling": {"scalingMode": "AUTOMATIC", "manualInstanceCount": None}}, body)
+                expected = copy.deepcopy(before)
+                expected["scaling"]["scalingMode"] = "AUTOMATIC"
+                if explicit_null:
+                    expected["scaling"]["manualInstanceCount"] = None
+                else:
+                    expected["scaling"].pop("manualInstanceCount")
+                self.assertEqual(expected, http.services["core"])
+                controller.scale("core", True)
+                self.assertEqual(1, len(http.resource_writes()), "Repeated ON must not create an update/revision")
+
+    def test_manual_shutdown_patch_has_exact_zero_mask_and_preserves_service(self):
+        http = FakeHttp(True)
+        before = copy.deepcopy(http.services["core"])
+        controller = self.controller(http)
+        controller.scale("core", False)
+        self.assertEqual([("PATCH", controller.service_url("core") + "?updateMask=scaling.scalingMode%2Cscaling.manualInstanceCount",
+                           {"name": before["name"], "etag": before["etag"],
+                            "scaling": {"scalingMode": "MANUAL", "manualInstanceCount": 0}})], http.resource_writes())
+        expected = copy.deepcopy(before)
+        expected["scaling"].update(scalingMode="MANUAL", manualInstanceCount=0)
+        self.assertEqual(expected, http.services["core"])
+        controller.scale("core", False)
+        self.assertEqual(1, len(http.resource_writes()), "Repeated OFF must not create an update/revision")
+
+    def test_mock_rejects_old_automatic_zero_payload_and_invalid_masks_or_etags(self):
+        for scenario in ("old-zero", "missing-clear", "mask", "etag", "template", "manual-null"):
+            http = FakeHttp()
+            before = copy.deepcopy(http.services["core"])
+            body = {"name": before["name"], "etag": before["etag"], "scaling": {"scalingMode": "AUTOMATIC", "manualInstanceCount": None}}
+            mask = "scaling.scalingMode%2Cscaling.manualInstanceCount"
+            if scenario == "old-zero":
+                body["scaling"]["manualInstanceCount"] = 0
+            elif scenario == "missing-clear":
+                body["scaling"].pop("manualInstanceCount")
+            elif scenario == "mask":
+                mask = "scaling"
+            elif scenario == "etag":
+                body["etag"] = "stale"
+            elif scenario == "template":
+                body["template"] = before["template"]
+            else:
+                body["scaling"]["scalingMode"] = "MANUAL"
+            with self.subTest(scenario=scenario), self.assertRaises(cloud.ApiFailure):
+                http.request("PATCH", self.controller(http).service_url("core") + "?updateMask=" + mask, body=body)
+            self.assertEqual(before, http.services["core"])
+
+    def test_scaling_rejection_failure_and_pending_reconciliation_fail_boundedly(self):
+        for scenario in ("rejected", "failed", "pending", "uncleared"):
+            for enabled in (False, True):
+                http = FakeHttp(active=not enabled)
+                if scenario == "rejected":
+                    http.failure = ("PATCH", "services/offertrack-stg-core")
+                elif scenario == "failed":
+                    http.run_patch_failed = True
+                elif scenario == "pending":
+                    http.run_patch_pending = True
+                else:
+                    if not enabled:
+                        continue
+                    original = http.request
+
+                    def uncleared(method, url, original=original, http=http, **kwargs):
+                        result = original(method, url, **kwargs)
+                        if method == "PATCH":
+                            http.services["core"]["scaling"]["manualInstanceCount"] = 0
+                        return result
+
+                    http.request = uncleared
+                start = self.clock.seconds
+                with self.subTest(scenario=scenario, enabled=enabled), self.assertRaises(lc.Failure):
+                    self.controller(http).scale("core", enabled)
+                self.assertLessEqual(self.clock.seconds - start, 300)
 
     def test_explicit_renewal_replaces_expiration_and_expiry_check_rereads_it(self):
         http = FakeHttp(True)
@@ -496,6 +609,11 @@ class TransportTest(unittest.TestCase):
 
 
 class LifecycleContractTest(unittest.TestCase):
+    def job(self, workflow, name):
+        match = re.search(rf"(?ms)^  {name}:\n.*?(?=^  [a-zA-Z_][a-zA-Z0-9_-]*:|\Z)", workflow.split("\njobs:\n", 1)[1])
+        self.assertIsNotNone(match, f"Missing workflow job: {name}")
+        return match.group()
+
     def test_terraform_ignores_only_temporary_activation_beside_existing_image_and_traffic(self):
         sql = read("infra/terraform/staging/cloud-sql.tf")
         self.assertIn('activation_policy           = "NEVER"', sql)
@@ -524,13 +642,109 @@ class LifecycleContractTest(unittest.TestCase):
             self.assertIn(required, terraform + read("scripts/staging/lifecycle.py"))
         self.assertIn("/objects/lifecycle.json'", terraform)
         self.assertIn('assertion.workflow_ref == "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main"', terraform)
-        self.assertIn('assertion.sub == "repo:Xandr1/offertrack:environment:staging"', terraform)
+        self.assertIn('assertion.sub == "repo:Xandr1/offertrack:ref:refs/heads/main"', terraform)
+
+    def test_bucket_bootstrap_grants_are_available_before_creation_without_storage_admin(self):
+        terraform = read("infra/terraform/staging/lifecycle.tf")
+        creation = resource_block(terraform, "google_project_iam_custom_role", "lifecycle_bucket_create")
+        management = resource_block(terraform, "google_project_iam_custom_role", "lifecycle_bucket_manage")
+        self.assertEqual({"storage.buckets.create"}, set(re.findall(r'"(storage\.[^"]+)"', creation)))
+        self.assertEqual({"storage.buckets.get", "storage.buckets.update", "storage.buckets.getIamPolicy", "storage.buckets.setIamPolicy"},
+                         set(re.findall(r'"(storage\.[^"]+)"', management)))
+        binding = resource_block(terraform, "google_project_iam_member", "infra_lifecycle_bucket_manage")
+        self.assertIn('google_service_account.staging["infra"].email', binding)
+        self.assertIn("google_project_iam_custom_role.lifecycle_bucket_manage.name", binding)
+        self.assertIn("resource.name == 'projects/_/buckets/offertrack-staging-lifecycle-${var.project_number}'", binding)
+        self.assertIn("resource.type == 'storage.googleapis.com/Bucket'", binding)
+        self.assertNotIn("google_storage_bucket.lifecycle", binding, "Pre-bucket binding must not depend on the bucket")
+        self.assertNotIn("startsWith", binding)
+        self.assertNotIn('staging["lifecycle"]', binding)
+        self.assertNotIn('staging["deployer"]', binding)
+        bucket = resource_block(terraform, "google_storage_bucket", "lifecycle")
+        for dependency in ("google_project_iam_member.infra_lifecycle_bucket_create", "google_project_iam_member.infra_lifecycle_bucket_manage",
+                           'google_project_service.required["storage.googleapis.com"]'):
+            self.assertIn(dependency, bucket)
+        self.assertIn("retention_duration_seconds = 604800", bucket)
+        self.assertNotIn('"roles/storage.admin"', terraform)
+        self.assertNotIn('resource "google_storage_bucket_iam_member" "infra_lifecycle_bucket"', terraform)
+        state_role = resource_block(terraform, "google_project_iam_custom_role", "lifecycle_state")
+        self.assertEqual({"storage.objects.get", "storage.objects.create", "storage.objects.delete"},
+                         set(re.findall(r'"(storage\.[^"]+)"', state_role)))
+        objects = resource_block(terraform, "google_storage_bucket_iam_member", "lifecycle_state")
+        self.assertIn('for_each = toset(["lifecycle", "deployer"])', objects)
+        self.assertIn("/objects/lifecycle.json'", objects)
+        runbook = read("docs/gcp-staging-infrastructure.md")
+        for prerequisite in ("-target=google_project_iam_member.infra_lifecycle_bucket_create",
+                             "-target=google_project_iam_member.infra_lifecycle_bucket_manage",
+                             "IAM propagation", "bootstrap operator"):
+            self.assertIn(prerequisite, runbook)
+
+    def test_scheduled_expiration_and_approval_waits_cannot_hold_the_operation_group(self):
+        workflow = read(".github/workflows/staging-lifecycle.yml")
+        deploy = read(".github/workflows/deploy-staging.yml")
+        for source, worker in ((workflow, "lifecycle"), (deploy, "deploy")):
+            self.assertNotRegex(source.split("\njobs:\n", 1)[0], r"(?m)^concurrency:")
+            gate = self.job(source, "authorize")
+            self.assertIn("environment: staging", gate)
+            self.assertIn("permissions: {}", gate)
+            self.assertNotIn("id-token: write", gate)
+            self.assertNotIn("concurrency:", gate)
+            self.assertNotIn("google-github-actions/auth", gate)
+            work = self.job(source, worker)
+            self.assertIn("needs: authorize", work)
+            self.assertNotIn("always()", work.split("    steps:", 1)[0])
+            self.assertNotRegex(work, r"(?m)^    environment:")
+            self.assertIn("      group: staging-operations\n      cancel-in-progress: false", work)
+            self.assertIn("github.ref == 'refs/heads/main'", work)
+        expiration = self.job(workflow, "expire")
+        self.assertNotRegex(expiration, r"(?m)^    (?:environment|needs):")
+        self.assertIn("github.event_name == 'schedule'", expiration)
+        self.assertIn("github.ref == 'refs/heads/main'", expiration)
+        self.assertIn("STAGING_LIFECYCLE_ENABLED == 'true'", expiration)
+        self.assertIn("      group: staging-operations\n      cancel-in-progress: false", expiration)
+        self.assertIn("run: python scripts/staging/lifecycle.py expire", expiration)
+        self.assertNotIn("inputs.", expiration)
+        self.assertNotIn("--renew", expiration)
+        self.assertIn("github.event_name == 'workflow_dispatch'", self.job(workflow, "authorize"))
+        self.assertIn("github.event_name == 'workflow_dispatch'", self.job(workflow, "lifecycle"))
+
+    def test_wif_allows_only_expected_environment_free_worker_subject_and_events(self):
+        terraform = read("infra/terraform/staging/lifecycle.tf")
+        provider = resource_block(terraform, "google_iam_workload_identity_pool_provider", "github_lifecycle")
+        condition = re.search(r"attribute_condition = <<-EOT\n(.*?)\n  EOT", provider, re.DOTALL).group(1)
+        expression = ast.parse(" ".join(condition.replace("&&", " and ").replace("||", " or ").split()), mode="eval").body
+
+        def evaluate(node, claims):
+            if isinstance(node, ast.BoolOp):
+                values = [evaluate(value, claims) for value in node.values]
+                return all(values) if isinstance(node.op, ast.And) else any(values)
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+                return evaluate(node.left, claims) == evaluate(node.comparators[0], claims)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "assertion":
+                return claims.get(node.attr)
+            if isinstance(node, ast.Constant):
+                return node.value
+            raise AssertionError("Unexpected WIF CEL expression")
+
+        claims = {"repository_id": "1252789489", "repository_owner_id": "15733165", "repository": "Xandr1/offertrack",
+                  "ref": "refs/heads/main", "ref_type": "branch", "sub": "repo:Xandr1/offertrack:ref:refs/heads/main",
+                  "workflow_ref": "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main", "event_name": "schedule"}
+        for event in ("schedule", "workflow_dispatch"):
+            self.assertTrue(evaluate(expression, dict(claims, event_name=event)))
+            for replacement in ({"repository_id": "other"}, {"repository_owner_id": "other"}, {"repository": "fork/offertrack"},
+                                {"ref": "refs/heads/feature"}, {"ref_type": "tag"},
+                                {"sub": "repo:Xandr1/offertrack:environment:staging"},
+                                {"sub": "repo:Xandr1/offertrack:environment:unrelated"},
+                                {"workflow_ref": "Xandr1/offertrack/.github/workflows/unrelated.yml@refs/heads/main"},
+                                {"event_name": "push"}, {"event_name": "pull_request"}, {"event_name": "workflow_run"}, {"event_name": None}):
+                with self.subTest(event=event, replacement=replacement):
+                    self.assertFalse(evaluate(expression, dict(claims, event_name=event) | replacement))
 
     def test_workflow_coordination_and_release_gate_precedes_cloud_authentication(self):
         deploy = read(".github/workflows/deploy-staging.yml")
         workflow = read(".github/workflows/staging-lifecycle.yml")
         for text in (workflow, deploy):
-            self.assertIn("group: staging-operations\n  cancel-in-progress: false", text)
+            self.assertIn("group: staging-operations\n      cancel-in-progress: false", text)
             self.assertIn("environment: staging", text)
             self.assertIn("id-token: write", text)
             self.assertNotIn("credentials_json:", text)
