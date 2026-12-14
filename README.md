@@ -27,7 +27,7 @@ docs/           Production, security, deployment, and architecture documentation
 
 - Docker with Docker Compose
 - Node.js 24
-- pnpm 12.3.4
+- pnpm 12.29.0
 - Java 25
 - Python 3.11
 - Git Bash when running repository scripts on Windows
