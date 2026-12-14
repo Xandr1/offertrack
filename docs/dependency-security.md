@@ -5,24 +5,52 @@ production-image Trivy policy, including the non-blocking accepted residual
 risk for HIGH/CRITICAL findings without an upstream fix, is documented in
 [Production container images](container-images.md#container-vulnerability-policy).
 
-OfferTrack runs the pinned OSV-Scanner 2.3.8 on every push to `main` without path
-filters, on pull requests that change dependency inputs, weekly, and on demand.
-Only Critical findings block the job.
-High, Medium, and Low findings remain visible in the GitHub Actions summary and
-the retained OSV JSON artifact, but do not block CI. Missing, malformed, or
-unparsable scanner output fails the job closed.
+**OSV dependency scan (advisory)** runs pinned OSV-Scanner 2.3.8 on every pull
+request, including source-only changes. Use `workflow_dispatch` for diagnostics.
+There is no scheduled or push scan. Advisories published between PRs can go
+undetected until the next PR scan or an explicit diagnostic run.
 
-The evaluator uses OSV-Scanner's `packages[].groups[].max_severity` number,
-which the scanner calculates from advisory CVSS data. A score of at least 9.0
-is Critical; 7.0--8.9 is High; 4.0--6.9 is Medium; and 0.0--3.9 is Low. A
-finding whose group lacks a usable numeric CVSS score is reported separately as
-non-blocking rather than being silently treated as Critical. The evaluator
-validates only the result structure needed to apply this policy.
+The evaluator counts `packages[].groups[]` once per package entry. It uses
+finite numeric or string `max_severity` scores in the CVSS range 0–10. Critical
+starts at 9.0, High at 7.0, Medium at 4.0, and Low at 0.0. Missing or unusable
+scores appear as Unknown.
 
-The workflow records the scanner's actual exit code. Only a clean `0` exit with
-no findings or a `1` exit with one or more findings can reach severity
-evaluation; every other code, result mismatch, pre-existing result file, or
-missing/malformed output fails closed.
+| Scan outcome | Evaluator exit | Advisory check |
+| --- | --- | --- |
+| Valid clean report, scanner exit 0 | 0 | Pass |
+| Valid findings, scanner exit 1, no Critical group with a confirmed applicable fix | 0 | Pass with findings |
+| Valid findings, scanner exit 1, at least one Critical group with a confirmed applicable fix | 1 | Fail |
+| Unexpected scanner exit, missing or malformed report, exit/report mismatch, or evaluator failure | 2 | Fail as a technical error |
+
+The workflow captures the scanner exit, refuses pre-existing reports, and runs
+evaluation and upload even if an earlier step fails. A green check can still
+contain vulnerabilities, and a red check requires reading the policy result or
+technical diagnostic. The summary shows severity counts, package, ecosystem,
+installed version, advisory IDs, score, fix status, and applicable fixed version
+when known. The raw report is retained for three days.
+
+Fix confirmation follows group IDs and aliases to the advisory records within
+that package entry. It matches the advisory's package and ecosystem and
+requires a newer `fixed` event closing the interval that contains the installed
+version. An earlier patch, another version line, `last_affected`, `limit`,
+or a versions list alone cannot confirm a fix. “No applicable fix” means applicable
+metadata yielded no confirmed fixed version. “Indeterminate” means the
+evaluator lacked comparable or applicable evidence. Fixability describes the
+published advisory's fixed version, independent of automatic resolution in
+OfferTrack's graph. The evaluator does not query registries or test whether the
+fixed release can be selected by the lockfile.
+
+Version ordering uses the same pinned `deps.dev/util/semver` version listed by
+OSV-Scanner 2.3.8, in a small standalone Go module with checked-in checksums.
+Use Go 1.26.2 to run the evaluator tests. The helper supplies ecosystem-specific
+ordering for npm, PyPI, and Maven without another parser or app dependency.
+Version comparisons support npm `SEMVER` and the three ecosystems'
+`ECOSYSTEM` ranges. Git ranges, wildcard package names, unsupported versions,
+ambiguous event sequences, and other ecosystems cannot establish a fix. Maven
+ordering follows the pinned library, which approximates Maven 3.x and can
+differ for unusual qualifiers. PyPI names use standard PyPI normalization.
+See the [OSV range specification](https://ossf.github.io/osv-schema/#affectedranges-field)
+and [pinned scanner dependencies](https://github.com/google/osv-scanner/blob/v2.3.8/go.mod).
 
 The scan covers:
 
@@ -36,7 +64,7 @@ The pnpm 12 lockfile is split into environment and project documents by
 `scripts/osv/split-pnpm-lockfile.sh`. Both documents are explicit scanner
 inputs; an unexpected lockfile layout fails before scanning.
 
-The baseline verified locally with OSV-Scanner 2.3.8 on 2026-11-15 is:
+The historical baseline verified locally with OSV-Scanner 2.3.8 on 2026-11-15 was:
 
 - blocking Critical findings: **0** (down from 6 before remediation);
 - non-blocking High findings: **11**;
@@ -45,18 +73,13 @@ The baseline verified locally with OSV-Scanner 2.3.8 on 2026-11-15 is:
 - ignored advisory IDs: **0**; and
 - raw findings: **19**, including repeated packages across the two Python locks.
 
-The scanner returned 1 because non-blocking findings remain; the unchanged
-Critical-only evaluator returned 0.
-
-The GitHub Actions job prints a Critical/High/Medium/Low breakdown and advisory
-IDs, reports findings with missing or unusable severity separately, and retains
-the raw JSON result for three days. A GitHub run is still required before
-treating the remote baseline as verified.
+The scanner returned 1 for the remaining findings and the then-current evaluator
+returned 0.
 
 ## Accepted risk
 
-No dependency vulnerabilities are currently accepted. `osv-scanner.toml`
-contains no ignored advisory IDs, but reviewed exceptions remain supported when
+The repository's `osv-scanner.toml` contains no ignored advisory IDs.
+Reviewed exceptions remain supported when
 they have an advisory ID and `ignoreUntil` expiry. Exceptions are still removed
 by OSV-Scanner before this evaluator runs; the evaluator does not reimplement
 ignore or expiry enforcement. Exceptions must not be extended merely to keep CI
@@ -64,7 +87,7 @@ green.
 
 ## Temporary JavaScript overrides
 
-The root `packageManager` pins pnpm 12.3.4. `pnpm-workspace.yaml` explicitly
+Use the pnpm version pinned in root `package.json`. `pnpm-workspace.yaml` explicitly
 requires registry releases to be at least 1440 minutes (24 hours) old, sets
 `minimumReleaseAgeStrict: true` to reject unsatisfied age constraints, and sets
 `minimumReleaseAgeIgnoreMissingTime: false` to reject undated releases. There
@@ -100,7 +123,7 @@ These security overrides are temporary:
 After regeneration, a frozen pnpm install resolved each fixed version. Frontend
 lint, typecheck, all 49 Jest suites (336 tests), and the Next production build
 passed in the CI Node/pnpm toolchain. Remove an override only after the same
-checks and the Critical-only OSV policy passes without it.
+checks and no Critical group with a confirmed applicable fix remains.
 
 Next.js and `eslint-config-next` are pinned together at 16.4.1. This fixes the
 Critical image-optimization and cache-function RCE advisories
@@ -221,36 +244,15 @@ python -m pip install --no-deps --no-build-isolation .
 This prevents local-project installation from re-resolving third-party
 dependencies.
 
-## Deployment freshness gate
+## Required checks and staging
 
-`scripts/staging/verify_workflow_run.py` is a reusable GitHub metadata gate;
-staging calls it before WIF authentication or publishing any images. It resolves
-the expected active `.github/workflows/osv-scan.yml` workflow ID, then paginates
-its runs for the exact selected full SHA and trusted `main`. Qualifying events
-are `push`, `schedule`, or `workflow_dispatch` in the same repository; PR/fork,
-wrong-branch, wrong-workflow, and wrong-SHA runs cannot qualify. Only a completed
-`success` qualifies. The newest relevant completed attempt, ordered by scan
-start time (including reruns), must succeed, so a
-newer failed, cancelled, skipped, timed-out, or otherwise unsuccessful attempt
-supersedes an older green result. In-progress runs are never successes.
+The default-branch ruleset requires **Frontend**, **AI service**, **Backend**,
+**Terraform**, and **Playwright E2E**. The advisory OSV workflow is independent of
+those checks and of staging deployment and lifecycle. Deployment still requires
+a successful trusted `main` push run of `ci.yml` for the exact selected SHA before
+Google authentication, and exact immutable deployment images must pass the
+[blocking Trivy policy](container-images.md#container-vulnerability-policy).
 
-The default maximum age is **24 hours**, measured conservatively from
-`run_started_at`, not an artifact timestamp, original run creation time, or CI
-success. Future/inconsistent timestamps, malformed/missing metadata, pagination
-overflow, and API errors fail closed. The helper permits a stricter age and
-parameterizes workflow/SHA/repository so the same gate can later serve production
-without production infrastructure changes here.
-
-If the gate fails, run OSV for that exact SHA and wait for success before retrying
-deployment. For the current `main` head, dispatch **OSV dependency scan** on
-`main`. For an older selected SHA with an existing push scan, rerun that specific
-Actions run (`gh run rerun RUN_ID`); ensure the new attempt's scan start is fresh.
-A manual scan of a later `main` SHA cannot approve an older target. The new
-unfiltered push trigger ensures every new main commit has a full-scan run.
-
-This gate supplements existing successful exact-SHA CI, the complete pnpm/Maven/
-Python OSV inventory, and the unchanged Critical-only source policy. Exact
-deployment image digests still pass the independent Trivy gate: fixable CRITICAL
-blocks; fixable HIGH and unfixed HIGH/CRITICAL are reported without blocking;
-scanner or malformed-report failure blocks. No severity threshold or advisory
-ignore was changed for lifecycle/freshness support.
+On a future authorized PR, verify the OSV job actually runs on an ordinary
+source-only change, shows its own conclusion and artifact, and remains outside
+the five required checks. Local contracts verify workflow definitions only.

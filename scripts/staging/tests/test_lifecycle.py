@@ -7,7 +7,11 @@ import copy
 import io
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -581,6 +585,79 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual([], http.resource_writes())
 
 
+    def run_controller(self, operation, controller, *, broken_summary=False):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.md"
+            if broken_summary:
+                path.mkdir()
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": lc.REPO, "GITHUB_REF": "refs/heads/main",
+                                         "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+                                         "GITHUB_STEP_SUMMARY": str(path)}), \
+                    patch("sys.argv", ["lifecycle.py", operation]), patch("lifecycle.Lifecycle", return_value=controller), \
+                    patch("lifecycle.Http"), patch("lifecycle.access_token", return_value=SENTINEL), \
+                    contextlib.redirect_stderr(output):
+                result = lc.main()
+            summary = path.read_text(encoding="utf-8") if path.is_file() else ""
+        for value in (SENTINEL, DOMAIN, lc.PROJECT, "https://", "activated_at", "run_id"):
+            self.assertNotIn(value, summary)
+        return result, summary, output.getvalue()
+
+    def test_on_summary_requires_successful_health_and_reports_observed_maintenance(self):
+        for maintenance in (True, False):
+            with self.subTest(maintenance=maintenance):
+                http = FakeHttp()
+                http.maintenance = maintenance
+                code, summary, _ = self.run_controller("on", self.controller(http))
+                self.assertEqual(0, code)
+                self.assertIn("Operation: on", summary)
+                self.assertIn("ON verified after health checks", summary)
+                self.assertIn("Lease expiry (UTC): " + lc.stamp(self.clock.now() + timedelta(hours=8)), summary)
+                self.assertIn(f"Observed maintenance: {'enabled' if maintenance else 'disabled'}", summary)
+
+    def test_scheduled_summary_distinguishes_unexpired_verified_off_and_automatic_off(self):
+        http = FakeHttp(True)
+        code, summary, _ = self.run_controller("expire", self.controller(http))
+        self.assertEqual(0, code)
+        self.assertIn("Unexpired lease verified; runtime unchanged", summary)
+        self.assertIn("Lease expiry (UTC)", summary)
+        self.assertNotIn("Observed maintenance", summary)
+        self.clock.pause(8 * 3600)
+        for operation in ("expire", "expire", "off"):
+            with self.subTest(operation=operation):
+                code, summary, _ = self.run_controller(operation, self.controller(http))
+                self.assertEqual(0, code)
+                self.assertIn(f"Operation: {operation}", summary)
+                self.assertIn("OFF verified", summary)
+                self.assertNotIn("Lease expiry", summary)
+                self.assertNotIn("Observed maintenance", summary)
+
+    def test_interrupted_health_reports_incomplete_operation_and_retained_lease(self):
+        http = FakeHttp()
+        controller = self.controller(http)
+        with patch.object(controller, "health", side_effect=KeyboardInterrupt(SENTINEL)):
+            code, summary, stderr = self.run_controller("on", controller)
+        self.assertEqual(130, code)
+        self.assertIn("Failure phase: health", summary)
+        self.assertIn("Lease expiry (UTC)", summary)
+        self.assertNotIn("ON verified", summary)
+        self.assertNotIn("Observed maintenance", summary)
+        self.assertNotIn(SENTINEL, stderr)
+        self.assertEqual("activating", http.state["state"])
+
+    def test_off_verification_failure_never_reports_off_and_summary_io_preserves_failure(self):
+        http = FakeHttp(True)
+        http.state = state()
+        code, summary, _ = self.run_controller("expire", self.controller(http))
+        self.assertEqual(1, code)
+        self.assertIn("Failure phase:", summary)
+        self.assertNotIn("OFF verified", summary)
+        code, summary, stderr = self.run_controller("expire", self.controller(http), broken_summary=True)
+        self.assertEqual(1, code)
+        self.assertEqual("", summary)
+        self.assertIn("could not write job summary", stderr)
+
+
 class TransportTest(unittest.TestCase):
     def test_error_output_excludes_raw_api_body_and_cli_diagnostics(self):
         http = cloud.Http()
@@ -599,7 +676,7 @@ class TransportTest(unittest.TestCase):
         http.operation_error = True
         output = io.StringIO()
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": lc.REPO, "GITHUB_REF": "refs/heads/main", "STAGING_BASE_DOMAIN": DOMAIN,
-                                     "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}), \
+                                     "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_STEP_SUMMARY": ""}), \
                 patch("sys.argv", ["lifecycle.py", "on"]), patch("lifecycle.Http", return_value=http), \
                 patch("lifecycle.access_token", return_value=SENTINEL), contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
             self.assertEqual(1, lc.main())
@@ -707,6 +784,56 @@ class LifecycleContractTest(unittest.TestCase):
         self.assertNotIn("--renew", expiration)
         self.assertIn("github.event_name == 'workflow_dispatch'", self.job(workflow, "authorize"))
         self.assertIn("github.event_name == 'workflow_dispatch'", self.job(workflow, "lifecycle"))
+        self.assertIn("needs: validate", self.job(workflow, "authorize"))
+        self.assertIn('cron: "13,43 * * * *"', workflow)
+        self.assertNotIn("STAGING_DEPLOY_ENABLED", workflow)
+        for worker in ("lifecycle", "expire"):
+            job = self.job(workflow, worker)
+            self.assertIn("id: reconcile", job)
+            self.assertIn("if: always() && steps.reconcile.outcome == 'skipped'", job)
+            self.assertIn("Outcome: skipped before reconciliation", job)
+
+    def test_manual_validation_uses_inputs_as_data_without_credentials_or_shared_concurrency(self):
+        validation = self.job(read(".github/workflows/staging-lifecycle.yml"), "validate")
+        self.assertIn("if: github.event_name == 'workflow_dispatch'", validation)
+        self.assertIn("permissions: {}", validation)
+        for forbidden in ("environment:", "concurrency:", "needs:", "uses:", "secrets.", "id-token:", "github.token"):
+            self.assertNotIn(forbidden, validation)
+        script = textwrap.dedent(validation.split("run: |\n", 1)[1])
+        self.assertNotIn("${{", script)
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "Bash is required to exercise the manual validation step")
+        valid = {"GITHUB_REF": "refs/heads/main", "LIFECYCLE_ENABLED": "true", "STAGING_BASE_DOMAIN": DOMAIN,
+                 "OPERATION": "on", "HOURS": "8", "RENEW": "false", "INITIALIZE": "false",
+                 "STAGING_DEPLOY_ENABLED": "false"}
+        cases = (
+            ({}, ""),
+            ({"HOURS": "1", "RENEW": "true"}, ""),
+            ({"HOURS": "20"}, ""),
+            ({"OPERATION": "off", "INITIALIZE": "true"}, ""),
+            ({"GITHUB_REF": f"refs/heads/{SENTINEL}"}, "from main"),
+            ({"LIFECYCLE_ENABLED": "false"}, "lifecycle is disabled"),
+            ({"LIFECYCLE_ENABLED": ""}, "lifecycle is disabled"),
+            ({"STAGING_BASE_DOMAIN": ""}, "repository STAGING_BASE_DOMAIN"),
+            ({"STAGING_BASE_DOMAIN": "  "}, "repository STAGING_BASE_DOMAIN"),
+            ({"OPERATION": "expire"}, "operation on or off"),
+            ({"HOURS": "1.5"}, "integer from 1 to 20"),
+            ({"HOURS": "0"}, "integer from 1 to 20"),
+            ({"HOURS": "21"}, "integer from 1 to 20"),
+            ({"HOURS": f"$(echo {SENTINEL})"}, "integer from 1 to 20"),
+            ({"OPERATION": "off", "RENEW": "true"}, "used with ON"),
+            ({"INITIALIZE": "true"}, "used with OFF"),
+            ({"INITIALIZE": SENTINEL}, "used with OFF"),
+        )
+        for override, error in cases:
+            with self.subTest(override=override):
+                result = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                                        env=os.environ | valid | override,
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(bool(error), result.returncode, result.stderr)
+                self.assertEqual("", result.stdout)
+                self.assertIn(error, result.stderr)
+                self.assertNotIn(SENTINEL, result.stderr)
 
     def test_wif_allows_only_expected_environment_free_worker_subject_and_events(self):
         terraform = read("infra/terraform/staging/lifecycle.tf")
@@ -740,7 +867,7 @@ class LifecycleContractTest(unittest.TestCase):
                 with self.subTest(event=event, replacement=replacement):
                     self.assertFalse(evaluate(expression, dict(claims, event_name=event) | replacement))
 
-    def test_workflow_coordination_and_release_gate_precedes_cloud_authentication(self):
+    def test_workflow_coordination_preserves_release_gate_and_lifecycle_lock_order(self):
         deploy = read(".github/workflows/deploy-staging.yml")
         workflow = read(".github/workflows/staging-lifecycle.yml")
         for text in (workflow, deploy):
@@ -748,16 +875,12 @@ class LifecycleContractTest(unittest.TestCase):
             self.assertIn("environment: staging", text)
             self.assertIn("id-token: write", text)
             self.assertNotIn("credentials_json:", text)
-        self.assertLess(deploy.index("verify_workflow_run.py"), deploy.index("Authenticate to Google Cloud"))
+        self.assertLess(deploy.index("Verify successful CI push run for the selected commit"),
+                        deploy.index("Authenticate to Google Cloud"))
         self.assertLess(deploy.index("lifecycle.py deploy-acquire"), deploy.index("Prepare immutable deployment images"))
         self.assertLess(deploy.index("lifecycle.py deploy-check"), deploy.index('gcloud run jobs update "$MIGRATION_JOB"'))
         self.assertIn("always() && steps.lifecycle_lock.outcome == 'success'", deploy)
         self.assertIn("lifecycle.py deploy-release", deploy)
-        self.assertIn('cron: "13,43 * * * *"', workflow)
-        osv = read(".github/workflows/osv-scan.yml")
-        trigger = osv[osv.index("on:"):osv.index("permissions:")]
-        self.assertIn("push:\n    branches:\n      - main", trigger)
-        self.assertNotIn("paths:", trigger[trigger.index("push:"):trigger.index("workflow_dispatch:")])
 
 
 if __name__ == "__main__":

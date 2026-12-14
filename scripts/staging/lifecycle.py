@@ -135,6 +135,8 @@ class Lifecycle:
         self.state, self.generation = None, None
         self.locked = False
         self.phase = "validate"
+        self.verified_expiry = None
+        self.maintenance = None
 
     def api(self, method, url, body=None):
         return self.http.request(method, url, token=self.token, body=body)
@@ -152,6 +154,7 @@ class Lifecycle:
     def save(self, **changes):
         self.state.update(changes, updated_at=stamp(self.now()))
         self.generation = self.store.write(self.state, self.generation)
+        self.verified_expiry = self.state["expires_at"]
 
     def phase_start(self, phase):
         self.phase = phase
@@ -160,6 +163,7 @@ class Lifecycle:
 
     def acquire(self, operation):
         self.state, self.generation = self.store.read()
+        self.verified_expiry = self.state["expires_at"]
         lock = self.state["lock"]
         if lock:
             # Even a rerun must prove its previous attempt stopped. Never steal a
@@ -426,6 +430,7 @@ class Lifecycle:
             maintenance_flags.append(bool(rules))
         require(len(set(maintenance_flags)) == 1, "Browser services disagree on maintenance; reconcile through Terraform")
         maintenance = maintenance_flags[0]
+        self.maintenance = maintenance
         print("staging-lifecycle: auth_maintenance_enabled=" + str(maintenance).lower())
         if maintenance:
             print("staging-lifecycle: operator action required: use the Terraform-controlled auth-security rollout before reopening application traffic")
@@ -437,7 +442,6 @@ class Lifecycle:
         self.poll(lambda: self.http.health(f"https://staging.{self.domain}/login", {}, None), 180, "Web readiness")
 
     def on(self, hours, renew):
-        require(type(hours) is int and 1 <= hours <= 20, "Activation duration must be an integer from 1 to 20 hours")
         services = self.preflight()
         require(not any(item.get("tag") for value in services.values() for key in ("traffic", "trafficStatuses")
                         for item in value.get(key, [])), "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
@@ -501,6 +505,7 @@ class Lifecycle:
         print("staging-lifecycle: state=off")
 
     def execute(self, operation, hours=8, renew=False, initialize=False):
+        require(type(hours) is int and 1 <= hours <= 20, "Activation duration must be an integer from 1 to 20 hours")
         require(not renew or operation == "on", "Explicit renewal is supported only for ON")
         if initialize:
             require(operation == "off", "Initialization is supported only for explicit OFF")
@@ -515,22 +520,29 @@ class Lifecycle:
                                   "updated_at": stamp(self.now()), "phase": "validate", "lock": None}, "0")
         if operation == "expire":
             self.state, self.generation = self.store.read()
+            self.verified_expiry = self.state["expires_at"]
             if self.state["state"] == "off" and self.state["lock"] is None:
+                self.phase = "verify-off"
                 self.verify_off()
                 print("staging-lifecycle: state=off; no changes")
-                return
+                return "off"
         self.acquire(operation)
         try:
             if operation == "on":
                 self.on(hours, renew)
+                return "on"
             elif operation == "off":
                 self.off()
+                return "off"
             elif operation == "expire":
                 if self.state["state"] == "off":
+                    self.phase = "verify-off"
                     self.verify_off()
                     print("staging-lifecycle: state=off; no changes")
+                    return "off"
                 elif self.state["state"] == "stopping" or instant(self.state["expires_at"]) <= self.now():
                     self.off()
+                    return "off"
                 else:
                     self.preflight()
                     if self.state["state"] == "on":
@@ -538,8 +550,37 @@ class Lifecycle:
                     else:
                         raise Failure("Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
                     print(f"staging-lifecycle: lease unexpired expires_at={self.state['expires_at']}; no resource changes")
+                    return "unexpired"
         finally:
-            self.release()
+            try:
+                self.release()
+            except Exception:
+                self.phase = "release-lock"
+                raise
+
+
+def write_summary(operation, result=None, lifecycle=None, *, failed=False):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path or operation not in {"on", "off", "expire"}:
+        return
+    outcomes = {"on": "ON verified after health checks", "off": "OFF verified",
+                "unexpired": "Unexpired lease verified; runtime unchanged"}
+    lines = ["## Staging lifecycle", "", f"- Operation: {operation}"]
+    if failed:
+        phase = lifecycle.phase if lifecycle else "validate"
+        phase = phase if phase in PHASES | {"release-lock"} else "unknown"
+        lines.append(f"- Failure phase: {phase}")
+    else:
+        lines.append(f"- Outcome: {outcomes.get(result, 'incomplete; no verified outcome')}")
+    if lifecycle and lifecycle.verified_expiry:
+        lines.append(f"- Lease expiry (UTC): {stamp(instant(lifecycle.verified_expiry))}")
+    if lifecycle and type(lifecycle.maintenance) is bool:
+        lines.append(f"- Observed maintenance: {'enabled' if lifecycle.maintenance else 'disabled'}")
+    try:
+        with open(path, "w", encoding="utf-8") as summary:
+            summary.write("\n".join(lines) + "\n")
+    except OSError:
+        print("staging-lifecycle: could not write job summary", file=sys.stderr)
 
 
 def main():
@@ -551,6 +592,8 @@ def main():
     args = parser.parse_args()
     owner = {"run_id": os.environ.get("GITHUB_RUN_ID", ""), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "")}
     lifecycle = None
+    result = None
+    write_summary(args.operation)
     try:
         require(os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("GITHUB_REF") == "refs/heads/main",
                 "Lifecycle automation requires the trusted repository and main branch")
@@ -575,13 +618,18 @@ def main():
             else:
                 lifecycle.active(minutes=20)
         else:
-            lifecycle.execute(args.operation, args.hours, args.renew, args.initialize)
+            result = lifecycle.execute(args.operation, args.hours, args.renew, args.initialize)
     except (Failure, KeyError, TypeError, ValueError):
         # Only application-owned Failure text is safe to log; never repr API data.
         error = sys.exception()
         detail = str(error) if isinstance(error, Failure) else "Malformed API/state response; inspect control-plane status and rerun to reconcile"
         print(f"staging-lifecycle: failed phase={lifecycle.phase if lifecycle else 'validate'}: {detail}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("staging-lifecycle: interrupted; verify state and retry after the attempt completes", file=sys.stderr)
+        return 130
+    finally:
+        write_summary(args.operation, result, lifecycle, failed=result is None)
     return 0
 
 
