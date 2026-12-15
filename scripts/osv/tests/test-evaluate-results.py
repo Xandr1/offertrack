@@ -7,10 +7,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
+from io import StringIO
 from pathlib import Path
+
+from ruamel.yaml import YAML
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 EVALUATOR = REPOSITORY_ROOT / "scripts" / "osv" / "evaluate-results.py"
+WORKFLOWS = REPOSITORY_ROOT / ".github" / "workflows"
 CROSS_SPAWN = {"ecosystem": "npm", "name": "cross-spawn", "version": "7.0.6"}
 GHSA = "GHSA-ghv9-86vm-4v8m"
 CVE = "CVE-2026-137199"
@@ -94,6 +99,30 @@ class OsvPolicyEvaluatorTest(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn("**Critical groups with a confirmed fix:** 1", summary)
         self.assertIn(f"`npm` `cross-spawn` `7.0.6` · `{GHSA}` · CVSS `9.2` · Confirmed (`7.1.0`)", summary)
+
+    def test_observed_guava_compound_versions_preserve_applicable_fix_evidence(self):
+        # Minimal excerpt from PR run 49622711738, artifact 16919370891.
+        package = {"ecosystem": "Maven", "name": "com.google.guava:guava", "version": "33.6.0-jre"}
+        ghsa, cve, fixed = "GHSA-xxph-c9ww-hj94", "CVE-2026-102554", "33.7.2-android"
+        entry = affected({"introduced": "4.0"}, {"fixed": fixed}, package=package, range_type="ECOSYSTEM",
+                         versions=("22.0-rc1-android", "23.0-rc1-android", "33.6.0-jre", "33.7.1-jre"))
+        finding_group = group("8.2", ids=(ghsa,), aliases=(cve, ghsa))
+        document = report(advisory(entry, advisory_id=ghsa, aliases=(cve,)), groups=[finding_group], package=package)
+        document["results"][0]["source"]["path"] = "/github/workspace/osv-maven-dependencies.json"
+        for score, expected_exit in (("8.2", 0), ("9.2", 1)):
+            with self.subTest(score=score):
+                finding_group["max_severity"] = score
+                result, summary = self.evaluate(document, 1)
+                self.assertEqual(expected_exit, result.returncode, result.stderr + summary)
+                self.assertIn(f"`{ghsa}` · CVSS `{score}` · Confirmed (`{fixed}`)", summary)
+
+        entry["versions"].append(fixed)
+        result, summary = self.evaluate(document, 1)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("Indeterminate", summary)
+        self.assertIn("still identify the proposed fixed version as affected", summary)
+        self.assertNotIn(f"Confirmed (`{fixed}`)", summary)
+        self.assertIn("**Critical groups with a confirmed fix:** 0", summary)
 
     def test_earlier_version_line_alone_and_future_version_line_do_not_fail(self):
         later = affected({"introduced": "8.0.0"}, {"fixed": "8.0.1"})
@@ -251,6 +280,10 @@ class OsvPolicyEvaluatorTest(unittest.TestCase):
             ("Maven", "org.example:package", "2.0-SNAPSHOT", "2.0.RELEASE", "ECOSYSTEM"),
             ("Maven", "org.example:package", "2.0-ga", "2.0-sp1", "ECOSYSTEM"),
             ("Maven", "org.example:package", "2.0-b9", "2.0-m1", "ECOSYSTEM"),
+            ("Maven", "org.example:package", "2.0-rc-1", "2.0", "ECOSYSTEM"),
+            ("Maven", "org.example:package", "2.0-rc-2", "2.0-rc-10", "ECOSYSTEM"),
+            ("Maven", "com.google.guava:guava", "22.0-rc1-android", "23.0-rc1-android", "ECOSYSTEM"),
+            ("Maven", "com.google.guava:guava", "33.7.1-jre", "33.7.2-android", "ECOSYSTEM"),
         ):
             with self.subTest(ecosystem=ecosystem, installed=installed, fixed=fixed):
                 package = {"ecosystem": ecosystem, "name": name, "version": installed}
@@ -270,12 +303,27 @@ class OsvPolicyEvaluatorTest(unittest.TestCase):
         result, _ = self.evaluate(report(advisory(entry), package=package))
         self.assertEqual(0, result.returncode, result.stderr)
 
-    def test_unsupported_maven_form_is_indeterminate(self):
-        package = {"ecosystem": "Maven", "name": "org.example:package", "version": "2.0-rc-1"}
-        entry = affected({"introduced": "0"}, {"fixed": "2.0"}, package=package, range_type="ECOSYSTEM")
-        result, summary = self.evaluate(report(advisory(entry), package=package))
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn("Indeterminate", summary)
+    def test_maven_equivalent_rc_versions_conflict_with_listed_evidence(self):
+        package = {"ecosystem": "Maven", "name": "org.example:package", "version": "2.0-beta2"}
+        for fixed, listed in (("2.0-rc-1", "2.0-rc1"), ("2.0-rc1", "2.0-rc-1")):
+            with self.subTest(fixed=fixed, listed=listed):
+                entry = affected({"introduced": "0"}, {"fixed": fixed}, package=package,
+                                 range_type="ECOSYSTEM", versions=[listed])
+                result, summary = self.evaluate(report(advisory(entry), package=package))
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn("Indeterminate", summary)
+                self.assertIn("still identify the proposed fixed version as affected", summary)
+
+    def test_unsupported_maven_evidence_is_indeterminate(self):
+        package = {"ecosystem": "Maven", "name": "org.example:package", "version": "2.0-rc1"}
+        for unsupported in ("[1.0,2.0)", "2.0.*", "${project.version}", "1" * 513, "2.0-a-1", "2.0-rc1-jre-vendor"):
+            with self.subTest(unsupported=unsupported):
+                entry = affected({"introduced": "0"}, {"fixed": "2.0"}, package=package,
+                                 range_type="ECOSYSTEM", versions=[unsupported])
+                result, summary = self.evaluate(report(advisory(entry), package=package))
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn("Indeterminate", summary)
+                self.assertIn("unsupported listed version", summary)
 
     def test_malformed_ranges_are_technical_errors_before_fixability(self):
         untrusted = "advisory-payload\n::warning::unsafe"
@@ -362,34 +410,221 @@ class OsvPolicyEvaluatorTest(unittest.TestCase):
             self.assertNotIn(unsafe, summary + result.stdout + result.stderr)
 
 
+def load_workflow(source):
+    return YAML(typ="safe", pure=True).load(source)
+
+
+def command_lines(step):
+    lines = (line.strip() for line in step.get("run", "").splitlines())
+    script = "\n".join(line for line in lines if line and not line.startswith("#"))
+    return script.replace("\\\n", " ").splitlines()
+
+
+def action(step):
+    return step.get("uses", "").split("@", 1)[0].lower()
+
+
+def workflow_nodes(workflow):
+    yield workflow
+    for job in workflow["jobs"].values():
+        yield job
+        yield from job.get("steps", [])
+
+
+def execution_fields(node):
+    return (*node.get("env", {}).values(), *node.get("with", {}).values(),
+            node.get("if", ""), node.get("uses", ""))
+
+
+def expression(value):
+    return str(value).strip().removeprefix("${{").removesuffix("}}").strip()
+
+
 class OsvWorkflowContractTest(unittest.TestCase):
-    def test_advisory_scan_runs_on_every_pr_and_preserves_a_real_failure(self):
-        workflows = REPOSITORY_ROOT / ".github" / "workflows"
-        scan = (workflows / "osv-scan.yml").read_text(encoding="utf-8")
-        self.assertEqual("  pull_request:\n  workflow_dispatch:", scan.split("\non:\n")[1].split("\n\n")[0])
-        self.assertIn("name: OSV dependency scan (advisory)", scan)
-        self.assertIn("permissions:\n  contents: read", scan)
-        self.assertIn("persist-credentials: false", scan)
-        for forbidden in ("pull_request_target", "continue-on-error", "|| true", "secrets.", "id-token:", "google-github-actions"):
-            self.assertNotIn(forbidden, scan)
-        self.assertIn("ghcr.io/google/osv-scanner-action:v2.3.8", scan)
-        for candidate in (".osv-pnpm-lockfiles/environment/pnpm-lock.yaml", ".osv-pnpm-lockfiles/project/pnpm-lock.yaml",
-                          "osv-scanner:osv-maven-dependencies.json", "apps/ai-service/pylock.toml",
-                          "apps/ai-service/pylock.test.toml"):
-            self.assertIn(candidate, scan)
-        self.assertIn("scanner_exit_code=$?", scan)
-        self.assertRegex(scan, re.compile(r'name: Validate and summarize dependency results\s+if: always\(\).*?bin/python" scripts/osv/evaluate-results.py', re.S))
-        self.assertIn('--only-binary=:all: --require-hashes -r scripts/osv/requirements.txt', scan)
-        self.assertIn('"$RUNNER_TEMP/osv-evaluator/bin/python" scripts/osv/tests/test-evaluate-results.py', scan)
-        self.assertLess(scan.index("Install isolated OSV policy dependencies"), scan.index("Verify OSV policy"))
-        self.assertIn('--scanner-exit-code "$SCANNER_EXIT_CODE"', scan)
-        self.assertIn("name: Upload OSV results\n        if: always()", scan)
-        self.assertIn("retention-days: 3", scan)
-        for workflow in ("ci.yml", "deploy-staging.yml", "staging-lifecycle.yml"):
-            with self.subTest(workflow=workflow):
-                text = (workflows / workflow).read_text(encoding="utf-8").lower()
-                for forbidden in ("osv", "verify_workflow_run", "workflow_run:"):
-                    self.assertNotIn(forbidden, text)
+    def find_step(self, steps, predicate, description):
+        matching = [step for step in steps if predicate(step)]
+        self.assertEqual(1, len(matching), f"Expected one {description} step")
+        return matching[0]
+
+    def run_step(self, steps, marker):
+        return self.find_step(steps, lambda step: any(marker in line for line in command_lines(step)), marker)
+
+    def assert_advisory_workflow(self, workflow):
+        triggers = workflow["on"]
+        self.assertCountEqual(triggers, ("pull_request", "workflow_dispatch"))
+        if isinstance(triggers, dict):
+            for event, filters in triggers.items():
+                self.assertIn(filters, (None, {}), f"Unexpected filters for {event}")
+
+        permissions = {"contents": "read"}
+        self.assertEqual(permissions, workflow["permissions"])
+        for job in workflow["jobs"].values():
+            self.assertEqual(permissions, job.get("permissions", workflow["permissions"]))
+        for node in workflow_nodes(workflow):
+            self.assertIs(False, node.get("continue-on-error", False))
+            self.assertNotIn("secrets", node)
+            self.assertNotIn(action(node), {"google-github-actions/auth", "aws-actions/configure-aws-credentials", "azure/login"})
+            for value in (*execution_fields(node), *command_lines(node)):
+                self.assertNotRegex(str(value), r"(?i)\$\{\{[^}]*\bsecrets\b")
+            for line in command_lines(node):
+                self.assertNotRegex(line, r"^(?:gcloud auth|aws (?:configure|sts)|az login)\b")
+
+        scan = workflow["jobs"]["scan"]
+        self.assertEqual("OSV dependency scan (advisory)", scan["name"])
+        steps = scan["steps"]
+        checkout = self.find_step(steps, lambda step: action(step) == "actions/checkout", "checkout")
+        self.assertEqual("false", str(checkout["with"]["persist-credentials"]).lower())
+        isolate = self.run_step(steps, "-m pip")
+        policy_tests = self.run_step(steps, "scripts/osv/tests/test-evaluate-results.py")
+        split = self.run_step(steps, "scripts/osv/split-pnpm-lockfile.sh")
+        maven = self.run_step(steps, "./mvnw")
+        inventory = self.run_step(steps, "target/osv-dependency-tree.json > osv-maven-dependencies.json")
+        scanner = self.find_step(steps, lambda step: step.get("id") == "osv", "OSV scanner")
+        evaluate = self.run_step(steps, "scripts/osv/evaluate-results.py")
+        upload = self.find_step(steps, lambda step: action(step) == "actions/upload-artifact", "artifact upload")
+        for earlier, later in ((checkout, isolate), (isolate, policy_tests), (policy_tests, scanner),
+                               (split, scanner), (maven, inventory), (inventory, scanner),
+                               (scanner, evaluate), (evaluate, upload)):
+            self.assertLess(steps.index(earlier), steps.index(later))
+
+        python = '"$RUNNER_TEMP/osv-evaluator/bin/python"'
+        self.assertIn('python -m venv "$RUNNER_TEMP/osv-evaluator"', command_lines(isolate))
+        pip = next(line for line in command_lines(isolate) if "-m pip" in line)
+        self.assertTrue(pip.startswith(python + " -m pip "))
+        for required in ("install", "--only-binary=:all:", "--require-hashes", "-r scripts/osv/requirements.txt"):
+            self.assertIn(required, pip)
+        self.assertIn(f"{python} scripts/osv/tests/test-evaluate-results.py", command_lines(policy_tests))
+        self.assertEqual("apps/core-api", maven["working-directory"])
+        tree = " ".join(command_lines(maven))
+        for required in ("dependency:tree", "-DoutputType=json", "-DoutputFile=target/osv-dependency-tree.json"):
+            self.assertIn(required, tree)
+        self.assertIn('ecosystem: "Maven"', command_lines(inventory))
+
+        self.assertEqual("bash", scanner["shell"])
+        scanner_lines = command_lines(scanner)
+        docker_line = next(line for line in scanner_lines if line.startswith("docker run "))
+        docker_args = docker_line.split()
+        for required in (
+            "ghcr.io/google/osv-scanner-action:v2.3.8", "--format=json", "--output-file=osv-results.json",
+            "--config=osv-scanner.toml", "--lockfile=pnpm-lock.yaml:.osv-pnpm-lockfiles/environment/pnpm-lock.yaml",
+            "--lockfile=pnpm-lock.yaml:.osv-pnpm-lockfiles/project/pnpm-lock.yaml",
+            "--lockfile=osv-scanner:osv-maven-dependencies.json", "--lockfile=apps/ai-service/pylock.toml",
+            "--lockfile=pylock.toml:apps/ai-service/pylock.test.toml",
+        ):
+            self.assertIn(required, docker_args)
+        index = scanner_lines.index(docker_line)
+        self.assertEqual("set +e", scanner_lines[index - 1])
+        self.assertEqual(["scanner_exit_code=$?", "set -e"], scanner_lines[index + 1:index + 3])
+        self.assertIn('echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"', scanner_lines[index + 3:])
+
+        self.assertEqual("bash", evaluate["shell"])
+        self.assertEqual("always()", expression(evaluate.get("if")))
+        self.assertEqual("steps.osv.outputs.exit_code", expression(evaluate["env"]["SCANNER_EXIT_CODE"]))
+        evaluate_cli = command_lines(evaluate)[-1]
+        self.assertTrue(evaluate_cli.startswith(f"{python} scripts/osv/evaluate-results.py "))
+        for required in ("--results osv-results.json", '--scanner-exit-code "$SCANNER_EXIT_CODE"',
+                         '--summary "$GITHUB_STEP_SUMMARY"'):
+            self.assertIn(required, evaluate_cli)
+        for step in (isolate, policy_tests, scanner, evaluate):
+            for line in command_lines(step):
+                self.assertNotRegex(line, r"\|\|\s*(?:true\b|:\s*$)|(?:^|;\s*)exit\s+0\b")
+                if step is not scanner:
+                    self.assertNotRegex(line, r"^set\s+\+e\b")
+        self.assertEqual("always()", expression(upload.get("if")))
+        self.assertEqual("osv-results", upload["with"]["name"])
+        self.assertEqual("osv-results.json", upload["with"]["path"])
+        self.assertEqual("3", str(upload["with"]["retention-days"]))
+
+    def assert_independent_workflow(self, workflow):
+        triggers = workflow.get("on", {})
+        if "workflow_run" in triggers:
+            producers = (triggers.get("workflow_run") or {}).get("workflows", []) if isinstance(triggers, dict) else []
+            self.assertTrue(producers, "An unrestricted workflow_run could receive the advisory result")
+            self.assertTrue({"source dependency security", "osv dependency scan (advisory)"}
+                            .isdisjoint(producer.lower() for producer in producers))
+        osv_ids = {"osv", "osv_scan", "osv-scan"}
+        for job in workflow["jobs"].values():
+            needs = job.get("needs", [])
+            self.assertTrue(osv_ids.isdisjoint([needs] if isinstance(needs, str) else needs))
+        reference = re.compile(r"(?i)osv-scan\.yml\b|scripts/osv/|verify_workflow_run\.py\b|\bosv-scanner-action\b|"
+                               r"\bosv-results(?:\.json)?\b|\b(?:needs|steps)\.(?:osv|osv_scan|osv-scan)\b")
+        for node in workflow_nodes(workflow):
+            if action(node).endswith("/download-artifact"):
+                self.assertNotEqual("osv-results", node.get("with", {}).get("name"))
+            for value in execution_fields(node):
+                self.assertNotRegex(str(value), reference)
+            for line in command_lines(node):
+                if not line.startswith(("echo ", "printf ")):
+                    self.assertNotRegex(re.split(r"\s+#", line, maxsplit=1)[0], reference)
+
+    def test_repository_workflow_contracts(self):
+        self.assert_advisory_workflow(load_workflow((WORKFLOWS / "osv-scan.yml").read_text(encoding="utf-8")))
+        for name in ("ci.yml", "deploy-staging.yml", "staging-lifecycle.yml"):
+            with self.subTest(workflow=name):
+                self.assert_independent_workflow(load_workflow((WORKFLOWS / name).read_text(encoding="utf-8")))
+
+    def test_equivalent_yaml_layout_and_step_names_pass(self):
+        workflow = load_workflow((WORKFLOWS / "osv-scan.yml").read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["scan"]["steps"]
+        for index, step in enumerate(steps, start=1):
+            step["name"] = f"Advisory operation {index}"
+            steps[index - 1] = dict(reversed(list(step.items())))
+        checkout = self.find_step(steps, lambda step: action(step) == "actions/checkout", "checkout")
+        checkout["continue-on-error"] = False
+        checkout["with"]["persist-credentials"] = "false"
+        emitter = YAML(typ="safe", pure=True)
+        emitter.default_flow_style = False
+        emitter.default_style = '"'
+        emitter.sort_base_mapping_type_on_output = False
+        emitter.indent(mapping=4, sequence=6, offset=4)
+        stream = StringIO()
+        emitter.dump(dict(reversed(list(workflow.items()))), stream)
+        self.assert_advisory_workflow(load_workflow("# Equivalent workflow formatting\n" + stream.getvalue()))
+
+    def test_advisory_contract_rejects_changed_behavior(self):
+        original = load_workflow((WORKFLOWS / "osv-scan.yml").read_text(encoding="utf-8"))
+        for change in ("schedule", "PR filter", "continue-on-error", "scan input", "evaluation guard", "upload guard"):
+            with self.subTest(change=change):
+                workflow = deepcopy(original)
+                job = workflow["jobs"]["scan"]
+                steps = job["steps"]
+                if change == "schedule":
+                    workflow["on"]["schedule"] = [{"cron": "0 0 * * *"}]
+                elif change == "PR filter":
+                    workflow["on"]["pull_request"] = {"paths": ["scripts/osv/**"]}
+                elif change == "continue-on-error":
+                    job["continue-on-error"] = True
+                elif change == "scan input":
+                    scanner = next(step for step in steps if step.get("id") == "osv")
+                    scanner["run"] = scanner["run"].replace("--lockfile=apps/ai-service/pylock.toml", "")
+                elif change == "evaluation guard":
+                    self.run_step(steps, "scripts/osv/evaluate-results.py").pop("if")
+                else:
+                    next(step for step in steps if action(step) == "actions/upload-artifact").pop("if")
+                with self.assertRaises(AssertionError):
+                    self.assert_advisory_workflow(workflow)
+
+    def test_independence_ignores_labels_and_comments_but_rejects_the_freshness_gate(self):
+        workflow = load_workflow("""
+# Historical references to osv-scan.yml and verify_workflow_run.py.
+name: CI
+on: pull_request
+jobs:
+  backend:
+    name: OSV notes
+    steps:
+      - name: Historical osv-scan.yml label
+        run: |
+          # The old workflow used verify_workflow_run.py.
+          python scripts/test_backend.py
+""")
+        self.assert_independent_workflow(workflow)
+        workflow["jobs"]["backend"]["steps"].append({
+            "name": "Check release readiness",
+            "run": "python scripts/staging/verify_workflow_run.py --workflow osv-scan.yml",
+        })
+        with self.assertRaises(AssertionError):
+            self.assert_independent_workflow(workflow)
 
 
 if __name__ == "__main__":

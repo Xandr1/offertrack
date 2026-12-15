@@ -33,7 +33,7 @@ Fix confirmation follows transitive aliases within each package entry and
 ignores withdrawn records. It requires a newer `fixed` event closing the
 interval that contains the installed version. Matching advisory ranges and
 version lists can disqualify a candidate if they still mark it as affected.
-The evaluator recommends the earliest remaining candidate in ecosystem order.
+The evaluator reports the earliest remaining advisory boundary in ecosystem order.
 An earlier patch, another version line, `last_affected`, `limit`, or a versions
 list alone cannot confirm a fix.
 
@@ -48,14 +48,16 @@ See the [OSV range specification](https://ossf.github.io/osv-schema/#affectedran
 ### Local evaluator setup
 
 From the repository root, create a dedicated Python 3.11 environment and install
-the wheel pins and hashes from `scripts/osv/requirements.txt`.
+the wheel pins and hashes from `scripts/osv/requirements.txt`. The workflow
+contract tests use `ruamel.yaml` in safe YAML 1.2 mode. The evaluator itself uses
+the comparator wheels.
 
 ```bash
-evaluator_env="${TMPDIR:-/tmp}/offertrack-osv-evaluator"
+evaluator_env="$(mktemp -d)"
 python3.11 -m venv "$evaluator_env"
 "$evaluator_env/bin/python" -m pip --disable-pip-version-check install \
   --only-binary=:all: --require-hashes -r scripts/osv/requirements.txt
-"$evaluator_env/bin/python" scripts/osv/tests/test-evaluate-results.py
+PATH="" "$evaluator_env/bin/python" scripts/osv/tests/test-evaluate-results.py
 ```
 
 In PowerShell with Python 3.11 on PATH, use the same commands with
@@ -68,10 +70,14 @@ original scanner exit code, and a summary path.
 The evaluator uses `semver` for npm, including prerelease precedence and
 build metadata equivalence, and `packaging` for PyPI PEP 440 versions and project
 name normalization. It uses `univers.maven.Version` for Maven's dotted numeric
-releases with an optional alphabetic qualifier, which may end in digits. This
-subset was checked against Maven 3.9.15 `ComparableVersion`, including
-dot-separated qualifiers and the `RELEASE` alias. Compound Maven qualifiers
-and constraint expressions are indeterminate. Comparison supports npm
+releases with an optional alphabetic qualifier and ordinal. A multi-letter
+qualifier can use a hyphen before its ordinal, as in `2.0-rc-1`. An
+ordinal can be followed by one alphabetic suffix, as in `22.0-rc1-android`. These
+forms, dotted qualifiers, and the `RELEASE` alias were checked against Maven
+3.9.15 `ComparableVersion`. Maven strings over 512 characters, constraints,
+wildcards, placeholders, and qualifier forms outside this subset are
+indeterminate. An unsupported listed version in a matching advisory leaves
+the group indeterminate. Comparison supports npm
 `SEMVER` ranges and `ECOSYSTEM` ranges for these three ecosystems, including
 the OSV `introduced: "0"` sentinel. Git ranges, wildcard package names,
 ambiguous event sequences, unsupported versions, and other ecosystems cannot

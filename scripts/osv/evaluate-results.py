@@ -24,7 +24,10 @@ CUTOFFS = ((9, "Critical"), (7, "High"), (4, "Medium"), (0, "Low"))
 RANGE_TYPES = {"npm": {"SEMVER", "ECOSYSTEM"}, "PyPI": {"ECOSYSTEM"}, "Maven": {"ECOSYSTEM"}}
 EVENTS = {"introduced", "fixed", "last_affected", "limit"}
 BOUNDARY_ORDER = {"fixed": 0, "introduced": 1, "last_affected": 2}
-MAVEN_CONCRETE = re.compile(r"([0-9]+(?:\.[0-9]+)*)(?:[.-]?([a-zA-Z]+)([0-9]*))?")
+MAVEN_CONCRETE = re.compile(
+    r"([0-9]+(?:\.[0-9]+)*)"
+    r"(?:[.-]?([a-zA-Z]+)(?:(-?[0-9]+)(?:-([a-zA-Z]+))?)?)?"
+)
 Version = NpmVersion | PyPIVersion | MavenVersion
 
 
@@ -228,13 +231,19 @@ def parse_version(ecosystem: str, raw: str) -> Version | None:
     if ecosystem == "Maven" and len(raw) <= 512:
         match = MAVEN_CONCRETE.fullmatch(raw)
         if match:
-            release, qualifier, number = match.groups()
+            release, qualifier, ordinal, suffix = match.groups()
             if qualifier is None:
                 return MavenVersion(release)
-            # Maven 3.9.15 equates dot/bare qualifiers with hyphen qualifiers
-            # and treats RELEASE as a final-release alias in these forms.
+            # Maven treats single-letter shorthands differently across an ordinal separator.
+            if ordinal and ordinal.startswith("-") and len(qualifier) == 1:
+                return None
+            # Normalize verified spellings before comparing with univers.
             qualifier = "final" if qualifier.lower() == "release" else qualifier
-            return MavenVersion(f"{release}-{qualifier}{number}")
+            ordinal = (ordinal or "").removeprefix("-")
+            normalized = f"{release}-{qualifier}{ordinal}"
+            if suffix:
+                normalized += "-final" if suffix.lower() == "release" else f"-{suffix}"
+            return MavenVersion(normalized)
     return None
 
 
