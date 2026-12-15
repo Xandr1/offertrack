@@ -589,7 +589,7 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual([], http.resource_writes())
 
 
-    def run_controller(self, operation, controller, *, broken_summary=False):
+    def run_controller(self, operation, controller, *, arguments=(), broken_summary=False):
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.md"
@@ -598,7 +598,7 @@ class LifecycleTest(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_REPOSITORY": lc.REPO, "GITHUB_REF": "refs/heads/main",
                                          "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
                                          "GITHUB_STEP_SUMMARY": str(path)}), \
-                    patch("sys.argv", ["lifecycle.py", operation]), patch("lifecycle.Lifecycle", return_value=controller), \
+                    patch("sys.argv", ["lifecycle.py", operation, *arguments]), patch("lifecycle.Lifecycle", return_value=controller), \
                     patch("lifecycle.Http"), patch("lifecycle.access_token", return_value=SENTINEL), \
                     contextlib.redirect_stderr(output):
                 result = lc.main()
@@ -635,6 +635,119 @@ class LifecycleTest(unittest.TestCase):
                 self.assertIn("OFF verified", summary)
                 self.assertNotIn("Lease expiry", summary)
                 self.assertNotIn("Observed maintenance", summary)
+
+    def test_active_result_requires_time_remaining_after_ready_write_and_unlock(self):
+        for operation, delay_at in (("expire", "unlock"), ("on", "ready write"), ("on", "unlock")):
+            for delay in (4, 10, 3):
+                with self.subTest(operation=operation, delay_at=delay_at, delay=delay):
+                    self.clock = Clock()
+                    self.output.seek(0)
+                    self.output.truncate()
+                    http = FakeHttp(True)
+                    expiry = lc.stamp(NOW + timedelta(seconds=4))
+                    http.state["expires_at"] = expiry
+                    controller = self.controller(http)
+                    request = http.request
+
+                    def delayed_write(method, url, *, body=None, **kwargs):
+                        if method == "POST" and urlsplit(url).netloc == "storage.googleapis.com":
+                            if delay_at == "unlock" and body["lock"] is None:
+                                self.clock.pause(delay)
+                            elif delay_at == "ready write" and http.state["phase"] == "health" and body["state"] == "on":
+                                self.clock.pause(delay)
+                        return request(method, url, body=body, **kwargs)
+
+                    with patch.object(http, "request", side_effect=delayed_write), \
+                            patch.object(controller, "release", wraps=controller.release) as release:
+                        code, summary, stderr = self.run_controller(operation, controller)
+                    release.assert_called_once_with()
+                    self.assertEqual(delay, self.clock.seconds)
+                    self.assertEqual([], http.resource_writes())
+                    self.assertEqual(1, http.lock_writes().count(None))
+                    method, url, payload = http.calls[-1]
+                    self.assertEqual(("POST", "storage.googleapis.com", None),
+                                     (method, urlsplit(url).netloc, payload["lock"]))
+                    self.assertIsNone(http.state["lock"])
+                    self.assertEqual("on", http.state["state"])
+                    self.assertEqual("ready", http.state["phase"])
+                    self.assertEqual(expiry, http.state["expires_at"])
+                    self.assertNotIn(SENTINEL, stderr + self.output.getvalue())
+                    self.assertNotIn("OFF verified", summary)
+                    if delay < 4:
+                        self.assertEqual(0, code, stderr)
+                        self.assertIn("Unexpired lease verified" if operation == "expire" else "ON verified", summary)
+                    else:
+                        self.assertEqual(1, code, f"{stderr}\n{summary}")
+                        self.assertIn("failed phase=publish-result", stderr)
+                        self.assertIn("Observed lease deadline passed", stderr)
+                        self.assertIn("Failure phase: publish-result", summary)
+                        self.assertIn(f"Last confirmed lease expiry (UTC): {expiry}", summary)
+                        self.assertNotIn("Unexpired lease verified", summary)
+                        self.assertNotIn("ON verified", summary)
+                        self.assertNotIn("lease unexpired", self.output.getvalue())
+                        self.assertNotIn("state=on", self.output.getvalue())
+
+    def test_failed_renewal_write_cannot_be_replayed_by_unlock(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                self.clock = Clock()
+                self.clock.pause(60)
+                http = FakeHttp(True)
+                original_expiry = http.state["expires_at"]
+                attempted_expiry = lc.stamp(self.clock.now() + timedelta(hours=15))
+                controller = self.controller(http)
+                request = http.request
+                attempted_generation = None
+
+                def failed_renewal(method, url, *, body=None, **kwargs):
+                    nonlocal attempted_generation
+                    if (method == "POST" and urlsplit(url).netloc == "storage.googleapis.com"
+                            and body["state"] == "activating" and attempted_generation is None):
+                        attempted_generation = http.generation
+                        self.clock.pause(1)
+                        if committed:
+                            request(method, url, body=body, **kwargs)
+                        raise cloud.ApiFailure(503)
+                    return request(method, url, body=body, **kwargs)
+
+                with patch.object(http, "request", side_effect=failed_renewal), \
+                        patch.object(controller, "release", wraps=controller.release) as release:
+                    code, summary, stderr = self.run_controller("on", controller, arguments=("--hours", "15", "--renew"))
+                release.assert_called_once_with()
+                self.assertEqual(1, code)
+                self.assertIn("Failure phase: lease", summary)
+                self.assertIn("failed phase=lease", stderr)
+                self.assertIn("HTTP 503", stderr)
+                self.assertNotIn(SENTINEL, stderr)
+                self.assertNotIn("ON verified", summary)
+                self.assertEqual([], http.resource_writes())
+                self.assertEqual(1, http.lock_writes().count(None))
+                self.assertIsNotNone(attempted_generation)
+                method, url, payload = http.calls[-1]
+                self.assertEqual("POST", method)
+                self.assertEqual([str(attempted_generation)], parse_qs(urlsplit(url).query)["ifGenerationMatch"])
+                self.assertEqual(("on", "lease", None, original_expiry, lc.stamp(self.clock.now())),
+                                 (payload["state"], payload["phase"], payload["lock"], payload["expires_at"], payload["updated_at"]))
+                self.assertEqual("on", controller.state["state"])
+                self.assertEqual(original_expiry, controller.verified_expiry)
+                self.assertEqual(original_expiry, controller.state["expires_at"])
+                self.assertIn(f"Last confirmed lease expiry (UTC): {original_expiry}", summary)
+                self.assertNotIn(attempted_expiry, summary + stderr)
+                self.assertEqual(attempted_generation + 1, http.generation)
+                if committed:
+                    self.assertEqual(str(attempted_generation), controller.generation)
+                    self.assertEqual("activating", http.state["state"])
+                    self.assertEqual(attempted_expiry, http.state["expires_at"])
+                    self.assertEqual(dict(OWNER, operation="on"), http.state["lock"])
+                    self.assertIn(lc.LOCK_RELEASE_WARNING, summary)
+                    self.assertIn("warning: " + lc.LOCK_RELEASE_WARNING, stderr)
+                else:
+                    self.assertEqual(str(http.generation), controller.generation)
+                    self.assertEqual("on", http.state["state"])
+                    self.assertEqual(original_expiry, http.state["expires_at"])
+                    self.assertEqual(lc.stamp(NOW), http.state["activated_at"])
+                    self.assertIsNone(http.state["lock"])
+                    self.assertNotIn(lc.LOCK_RELEASE_WARNING, summary + stderr)
 
     def test_expiry_during_reconciliation_uses_off_under_the_same_lock(self):
         for scenario in ("preflight", "runtime verification", "exact deadline", "still valid"):
@@ -787,7 +900,7 @@ class LifecycleTest(unittest.TestCase):
             code, summary, stderr = self.run_controller("on", controller)
         self.assertEqual(130, code)
         self.assertIn("Failure phase: health", summary)
-        self.assertIn("Lease expiry (UTC)", summary)
+        self.assertIn(f"Last confirmed lease expiry (UTC): {lc.stamp(NOW + timedelta(hours=8))}", summary)
         self.assertNotIn("ON verified", summary)
         self.assertNotIn("Observed maintenance", summary)
         self.assertNotIn(SENTINEL, stderr)

@@ -154,9 +154,10 @@ class Lifecycle:
             self.pause(min(5, remaining))
 
     def save(self, **changes):
-        self.state.update(changes, updated_at=stamp(self.now()))
-        self.generation = self.store.write(self.state, self.generation)
-        self.verified_expiry = self.state["expires_at"]
+        candidate = {**self.state, **changes, "updated_at": stamp(self.now())}
+        # Cleanup must use the last acknowledged snapshot after an uncertain write.
+        generation = self.store.write(candidate, self.generation)
+        self.state, self.generation, self.verified_expiry = candidate, generation, candidate["expires_at"]
 
     def phase_start(self, phase):
         self.phase = phase
@@ -576,6 +577,10 @@ class Lifecycle:
             operation_failed = False
         finally:
             self.cleanup_lock(operation_failed=operation_failed)
+        if result in {"on", "unexpired"} and instant(self.verified_expiry) <= self.now():
+            # Another attempt may already own the lock. Only report the deadline we observed.
+            self.phase = "publish-result"
+            raise Failure("Observed lease deadline passed before publishing the result. Reconcile staging through the lifecycle workflow.")
         if result == "on":
             print(f"staging-lifecycle: state=on expires_at={self.state['expires_at']}")
         elif result == "off":
@@ -587,7 +592,7 @@ class Lifecycle:
 
 def failure_phase(lifecycle):
     phase = lifecycle.phase if lifecycle else "validate"
-    return phase if phase in PHASES | {"release-lock"} else "unknown"
+    return phase if phase in PHASES | {"release-lock", "publish-result"} else "unknown"
 
 
 def write_summary(operation, result=None, lifecycle=None, *, failed=False):
@@ -604,7 +609,8 @@ def write_summary(operation, result=None, lifecycle=None, *, failed=False):
     if lifecycle and lifecycle.lock_release_failed:
         lines.append(f"- Warning: {LOCK_RELEASE_WARNING}")
     if lifecycle and lifecycle.verified_expiry:
-        lines.append(f"- Lease expiry (UTC): {stamp(instant(lifecycle.verified_expiry))}")
+        label = "Last confirmed lease expiry (UTC)" if failed else "Lease expiry (UTC)"
+        lines.append(f"- {label}: {stamp(instant(lifecycle.verified_expiry))}")
     if lifecycle and type(lifecycle.maintenance) is bool:
         lines.append(f"- Observed maintenance: {'enabled' if lifecycle.maintenance else 'disabled'}")
     try:

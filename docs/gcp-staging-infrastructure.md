@@ -978,27 +978,30 @@ and resource state, and run manual OFF when a check does not complete. A renewal
 is effective only when its workflow has written the durable new expiration.
 Neither pending renewal nor ON execution implicitly extends it.
 
-Use the GitHub job summary to verify the operation's outcome. ON is verified
-after health checks; OFF is verified after checking Cloud Run and SQL. The
-summary shows the UTC lease expiry if present and maintenance only when the
-controller observed it. An unexpired scheduled check records an unchanged
-runtime. A failed, incomplete, or skipped result calls for checking Actions and
-reconciling through the documented procedure. A runner outage can leave the
-summary unavailable. When expiration is delayed or fails, use approved manual
-OFF on `main` and verify the outcome before assuming shutdown.
+Use the GitHub job summary to verify the operation's outcome. ON requires
+successful health checks and a lease that is still valid after lock release.
+An unexpired scheduled result requires the same final deadline check. OFF
+requires verification of Cloud Run and SQL. The summary shows the UTC lease
+expiry if present and maintenance only when the controller observed it.
+Failed results label any lease timestamp as last confirmed. A runner outage can
+leave the summary unavailable.
 
 Errors report the bounded phase without API bodies, credentials, or protected
 configuration. Calls have a 30-second network timeout; reconciliation
 polls every at most five seconds with explicit operation/health deadlines.
-Mutations are not blindly retried after uncertain API results. The next attempt
-waits for outstanding SQL/Run reconciliation and compares actual state before
-issuing a new field-masked write. Workflow timeouts are also bounded.
+After an uncertain metadata write, cleanup attempts to clear the lock using
+the last acknowledged state and generation. If storage committed the write
+without returning an acknowledgement, the newer generation blocks cleanup.
+The next attempt verifies the previous owner is terminal before recovering its
+lock. It waits for outstanding SQL/Run reconciliation and compares actual state
+before issuing a new field-masked write. Workflow timeouts are also bounded.
 
 | Situation | Recovery |
 | --- | --- |
 | SQL startup failure/timeout | Lease remains `activating`; services stay disabled until SQL is ready. Rerun ON under the same lease, explicitly renew if expired, or OFF. |
 | Partial Run shutdown/tag propagation failure | Phase remains `stopping`; SQL stays running. Rerun OFF; it reconciles already-disabled services and waits for pending operations. |
 | Workflow/runner interruption | Wait for/cancel the previous GitHub attempt and confirm it is terminal; the next workflow verifies that status before taking its lock. Do not manually clear a live lock. |
+| `publish-result` failure | The observed deadline passed before the worker could report ON or an unexpired lease. Check the latest lifecycle outcome because another attempt may have renewed the lease. Verify OFF from a subsequent scheduled reconciliation, or use approved manual OFF on `main` and verify its outcome if shutdown is needed. |
 | Expired lease during deployment | Running deployment keeps the lock; scheduled OFF waits. After completion it shuts down, unless an explicit renewal actually completed first. |
 | Failed candidate left tags | OFF clears them while preserving stable traffic; then ON and deployment can proceed. |
 | Wrong Terraform-managed configuration | Reconcile through the existing infra process while lifecycle/deployment is idle, review the plan, then ON/OFF again. Never patch secrets/security through lifecycle. |
