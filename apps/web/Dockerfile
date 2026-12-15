@@ -6,8 +6,8 @@ ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 ENV NEXT_TELEMETRY_DISABLED=1
 
-RUN npm install --global pnpm@12.3.4 \
-    && pnpm --version | grep -Fx '12.3.4'
+RUN npm install --global pnpm@12.29.0 \
+    && pnpm --version | grep -Fx '12.29.0'
 
 WORKDIR /workspace
 

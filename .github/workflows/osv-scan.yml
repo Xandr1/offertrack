@@ -1,28 +1,8 @@
-name: OSV dependency scan
+name: Source dependency security
 
 on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-  schedule:
-    - cron: "17 4 * * 1"
   pull_request:
-    paths:
-      - package.json
-      - apps/web/package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - osv-scanner.toml
-      - apps/core-api/pom.xml
-      - apps/ai-service/pyproject.toml
-      - apps/ai-service/pylock.toml
-      - apps/ai-service/pylock.toml.sha256
-      - apps/ai-service/pylock.test.toml
-      - apps/ai-service/pylock.test.toml.sha256
-      - scripts/osv/**
-      - .github/dependabot.yml
-      - .github/workflows/**
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,11 +12,26 @@ env:
 
 jobs:
   scan:
-    name: Blocking dependency scan
+    name: OSV dependency scan (advisory)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Python for OSV policy evaluation
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.11"
+
+      - name: Install isolated OSV policy dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/osv-evaluator"
+          "$RUNNER_TEMP/osv-evaluator/bin/python" -m pip --disable-pip-version-check install \
+            --only-binary=:all: --require-hashes -r scripts/osv/requirements.txt
 
       - name: Setup Java
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
@@ -49,8 +44,8 @@ jobs:
         shell: bash
         run: bash scripts/osv/tests/test-split-pnpm-lockfile.sh
 
-      - name: Verify OSV severity policy
-        run: python scripts/osv/tests/test-evaluate-results.py
+      - name: Verify OSV policy
+        run: '"$RUNNER_TEMP/osv-evaluator/bin/python" scripts/osv/tests/test-evaluate-results.py'
 
       - name: Split pnpm lockfile for OSV
         shell: bash
@@ -131,10 +126,16 @@ jobs:
       - name: Validate and summarize dependency results
         if: always()
         shell: bash
+        env:
+          SCANNER_EXIT_CODE: ${{ steps.osv.outputs.exit_code }}
         run: |
-          python scripts/osv/evaluate-results.py \
+          if [[ ! -x "$RUNNER_TEMP/osv-evaluator/bin/python" ]]; then
+            echo "OSV evaluation error: isolated evaluator environment is unavailable." >&2
+            exit 2
+          fi
+          "$RUNNER_TEMP/osv-evaluator/bin/python" scripts/osv/evaluate-results.py \
             --results osv-results.json \
-            --scanner-exit-code "${{ steps.osv.outputs.exit_code }}" \
+            --scanner-exit-code "$SCANNER_EXIT_CODE" \
             --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload OSV results

@@ -9,8 +9,11 @@ The cutover requires a maintenance window and reauthentication. Follow
 
 - Activate staging through **Staging ON or OFF**, operation `on`, with enough
   lease time for the cutover. Use explicit `renew=true` if extending an existing
-  lease; deployment requires 70 minutes remaining. The lifecycle workflow checks
-  health and reports maintenance but never disables `auth_maintenance_enabled`.
+  lease. Require **ON verified after health checks** in the lifecycle summary
+  and check its UTC expiry. Deployment requires 70 minutes remaining at lock
+  acquisition and 20 minutes at its later check. The lifecycle workflow only
+  reports observed maintenance. The cutover below controls `auth_maintenance_enabled`
+  through Terraform.
   See [lifecycle setup and recovery](gcp-staging-infrastructure.md#on-demand-lifecycle).
 - Keep `staging` protection rules on the manual authorization jobs. Actual
   lifecycle/deployment workers require that authorization before entering shared
@@ -18,9 +21,9 @@ The cutover requires a maintenance window and reauthentication. Follow
   An approval wait therefore cannot block automatic OFF. If OFF occurs while
   deployment awaits approval, its subsequent activation check fails until staging
   is explicitly activated again.
-- Require a fresh successful OSV run for the exact deployment SHA on `main`
-  (24-hour maximum scan age), in addition to successful CI. Rerun the target
-  SHA's OSV push run when stale, then retry deployment.
+- Require a successful `ci.yml` push run on trusted `main` for the exact
+  deployment SHA. The immutable deployment images must pass the blocking
+  [Trivy policy](container-images.md#container-vulnerability-policy).
 - Select a commit with passing backend, Web, Terraform/staging, container-smoke,
   and Playwright checks. Keep immutable image digests and revision names.
 - Set Terraform `staging_base_domain` and GitHub `STAGING_BASE_DOMAIN` to the

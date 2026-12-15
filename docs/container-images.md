@@ -259,7 +259,8 @@ Fixable HIGH findings are reported separately and do not block. HIGH and CRITICA
 findings without a `FixedVersion` are also reported separately without blocking.
 These are explicit accepted residual security risks and remain visible for review.
 Unfixed CRITICAL findings become blocking when Trivy reports a fixed version.
-This policy is independent of the repository's blocking OSV dependency scan.
+This blocking image policy is independent of the repository's
+[advisory OSV source dependency scan](dependency-security.md).
 
 The same evaluator is the local and CI policy entrypoint. After producing the
 three Trivy JSON reports with the options above, run the exact `web`,

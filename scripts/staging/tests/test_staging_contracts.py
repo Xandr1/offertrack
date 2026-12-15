@@ -476,6 +476,9 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
         self.assertNotIn("secrets.", self.workflow)
 
     def test_exact_selected_commit_requires_a_successful_ci_push_run(self) -> None:
+        scope = self.step("Verify trusted deployment scope")
+        self.assertIn('[[ "$(git rev-parse HEAD)" == "$APPROVED_SHA" ]]', scope)
+        self.assertIn("APPROVED_SHA: ${{ github.sha }}", scope)
         verification_start = self.workflow.index("Verify successful CI push run")
         verification_end = self.workflow.index("      - name: Setup Node")
         verification = self.workflow[verification_start:verification_end]
@@ -490,6 +493,11 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
             verification,
         )
         self.assertIn("jq -e '.total_count > 0'", verification)
+        self.assertIn("github.ref == 'refs/heads/main'", self.workflow)
+        ci = read(".github/workflows/ci.yml")
+        self.assertIn("push:\n    branches:\n      - main", ci)
+        self.assertIn("name: CI", ci)
+        self.assertNotRegex(verification, r"(?m)^        (?:if|continue-on-error):")
         self.assertLess(
             self.workflow.index("Verify successful CI push run for the selected commit"),
             self.workflow.index("Authenticate to Google Cloud with WIF"),

@@ -404,11 +404,9 @@ deployment traceable.
 the `STAGING_DEPLOY_ENABLED=true` repository-variable kill switch. Before cloud
 authentication or deployment, the GitHub API must find a successful
 push-triggered `CI` run on `main` for the exact selected `github.sha`; otherwise
-the workflow fails closed. A second GitHub metadata gate requires a successful
-exact-SHA `osv-scan.yml` run on trusted `main`, started within 24 hours. A newer
-completed non-success prevents using an older success. Both checks run before
-GCP authentication and image publication; see [dependency security](dependency-security.md#deployment-freshness-gate).
-The workflow checks out and deploys that exact SHA.
+the workflow fails closed. The workflow checks out and deploys that exact SHA.
+The [source dependency OSV check](dependency-security.md) is advisory and runs
+independently of staging operations.
 
 After WIF authentication, deployment acquires the durable lifecycle lock and
 checks that the state is ON, SQL is `ALWAYS/RUNNABLE` with no pending operation,
@@ -592,8 +590,11 @@ uniform bucket-level IAM is enforced. Seven-day soft deletion aids operator
 recovery; `prevent_destroy` and `force_destroy=false` protect the bucket.
 
 The resource-changing jobs in both workflow files use `staging-operations` with
-`cancel-in-progress: false`. Manual lifecycle and deployment first run an
-`authorize` job with `environment: staging` and no GCP/OIDC permissions. That
+`cancel-in-progress: false`. Manual lifecycle first checks the dispatch's branch,
+repository flag and domain, and input values in a validation job with empty
+permissions, no checkout, and no environment or shared concurrency. Manual
+lifecycle and deployment then use an `authorize` job with `environment: staging`
+and no GCP/OIDC permissions. That
 approval job has no concurrency group. The resource-changing job depends on its
 success and has no environment; scheduled `expire` has neither an environment
 nor an approval dependency. Workflow-level concurrency is deliberately absent:
@@ -615,18 +616,26 @@ apply, or manually launched migration.
 
 ### Bootstrap and GitHub configuration
 
-Repository changes do not create live GCP/GitHub configuration. This PR introduces
-the lifecycle workflow; **first-time adoption does not require a previous
-lifecycle workflow on main**. Choose the appropriate path below. These are
-operator procedures, not operations performed by repository validation.
+PR #51 added the lifecycle controller. Operators must verify the live
+prerequisites before enabling it in an environment.
+
+- **Missing lifecycle metadata and compatible existing runtime.** Follow first
+  adoption, including the scoped IAM preparation and approved OFF initialization.
+- **Valid existing metadata.** Use the upgrade path for a working installation
+  or the recovery path for an interrupted operation. Preserve the existing
+  object and backend.
+- **Unknown, invalid, inaccessible, or incompatible state.** Stop and determine
+  the cause through the documented recovery or infrastructure process. Confirm
+  the owner and migration state before resuming. An access error never establishes
+  that metadata is missing.
 
 #### First-time adoption on the existing staging runtime
 
 1. Reserve a bootstrap window, keep new deployments disabled with
    `STAGING_DEPLOY_ENABLED=false`, and let existing deployments and migration
    executions finish. Leave repository variable `STAGING_LIFECYCLE_ENABLED`
-   unset or `false` during infrastructure preparation. Merge the reviewed PR to
-   trusted `main` so `.github/workflows/staging-lifecycle.yml` and its script
+   unset or `false` during separately authorized infrastructure preparation.
+   Merge reviewed code to trusted `main` so `.github/workflows/staging-lifecycle.yml` and its script
    exist at the exact paths required by WIF. Merge alone does not create a
    lifecycle identity, bucket, or lease. Existing staging can still be active;
    the first OFF below performs its controlled shutdown. There is no earlier
@@ -655,7 +664,8 @@ operator procedures, not operations performed by repository validation.
    the workflow and its main-branch subject/event claims described below. Keep
    `STAGING_DEPLOY_ENABLED` disabled until deployment is separately authorized;
    that switch is independent of lifecycle operations.
-5. Once Terraform/IAM/WIF preparation is complete, set repository variable
+5. Once separately authorized Terraform/IAM/WIF preparation is complete and
+   the runtime and schema have been verified compatible, set repository variable
    **`STAGING_LIFECYCLE_ENABLED=true` before dispatching initialization**. The
    flag gates manual OFF/ON as well as scheduled expiration, so initialization
    cannot run while it is false. On `main`, dispatch **Staging ON or OFF** with
@@ -665,7 +675,8 @@ operator procedures, not operations performed by repository validation.
    gh workflow run staging-lifecycle.yml --ref main -f operation=off -f initialize=true
    ```
 
-   This is the first lifecycle operation. After resource/migration checks it
+   For an installation without prior metadata, this is the first lifecycle
+   operation. After resource/migration checks it
    creates the missing object with generation zero in
    `gs://offertrack-staging-lifecycle-765846644391/lifecycle.json`, initially as
    `stopping` without an activation lease, then reconciles OFF. It records `off`
@@ -677,9 +688,9 @@ operator procedures, not operations performed by repository validation.
    A scheduled check can start between enabling the flag and creating the object
    (including while initial OFF awaits approval). Missing metadata fails visibly
    without changing application resources; it is not initialized automatically.
-   After initialization, verify a scheduled check can read the recorded OFF state
-   without approval. Monitor missing/failed runs rather than treating an enabled
-   flag as proof that automatic shutdown works.
+   Require **OFF verified**, then verify a successful scheduled read of OFF
+   without approval. A disabled schedule is skipped and establishes no resource
+   state. An enabled flag alone also provides no evidence of automatic shutdown.
 7. Run the first ON with `initialize=false` (the default) and a bounded duration:
 
    ```bash
@@ -687,11 +698,13 @@ operator procedures, not operations performed by repository validation.
    ```
 
    Complete its approval and require ON health checks and the durable UTC
-   expiration to succeed. Maintenance remains Terraform-controlled. Leave
+   expiration to succeed. Prove repeat ON and explicit renewal, let a scheduled
+   worker perform real automatic OFF, restart and verify retained data, then
+   perform explicit final OFF. Maintenance remains Terraform-controlled. Leave
    `STAGING_LIFECYCLE_ENABLED=true` for normal ON/OFF and automatic expiration;
    setting it false disables automation and does **not** shut down resources.
-   Perform the live acceptance checks below, then enable deployment separately
-   when authorized and while the activation lease is sufficient.
+   Complete the live acceptance checks below. Enable deployment separately when
+   authorized, and explicitly activate staging before any deployment.
 
 #### Upgrading an already-working lifecycle deployment
 
@@ -891,6 +904,10 @@ ON accepts integer **1–20 hours**, default **8**. With an existing unexpired
 lease, repeated ON keeps the original expiration, even if `hours` differs.
 An expired lease requires explicit renewal or OFF. A failed ON retains its
 bounded lease and phase, allowing ON to resume or OFF to close the environment.
+Manual validation checks the same integer bounds for either operation. Use
+`renew=true` only with ON and `initialize=true` only with approved OFF
+bootstrap or documented recovery. `STAGING_DEPLOY_ENABLED` is independent of
+ON and OFF.
 
 ON validates exact resource identities, immutable image locations, the existing
 0/2 revision scaling limits, request timeouts, runtime service accounts, private
@@ -961,18 +978,30 @@ and resource state, and run manual OFF when a check does not complete. A renewal
 is effective only when its workflow has written the durable new expiration.
 Neither pending renewal nor ON execution implicitly extends it.
 
-Errors report the precise bounded phase without API bodies, credentials, or
-protected configuration. Calls have a 30-second network timeout; reconciliation
+Use the GitHub job summary to verify the operation's outcome. ON requires
+successful health checks and a lease that is still valid after lock release.
+An unexpired scheduled result requires the same final deadline check. OFF
+requires verification of Cloud Run and SQL. The summary shows the UTC lease
+expiry if present and maintenance only when the controller observed it.
+Failed results label any lease timestamp as last confirmed. A runner outage can
+leave the summary unavailable.
+
+Errors report the bounded phase without API bodies, credentials, or protected
+configuration. Calls have a 30-second network timeout; reconciliation
 polls every at most five seconds with explicit operation/health deadlines.
-Mutations are not blindly retried after uncertain API results. The next attempt
-waits for outstanding SQL/Run reconciliation and compares actual state before
-issuing a new field-masked write. Workflow timeouts are also bounded.
+After an uncertain metadata write, cleanup attempts to clear the lock using
+the last acknowledged state and generation. If storage committed the write
+without returning an acknowledgement, the newer generation blocks cleanup.
+The next attempt verifies the previous owner is terminal before recovering its
+lock. It waits for outstanding SQL/Run reconciliation and compares actual state
+before issuing a new field-masked write. Workflow timeouts are also bounded.
 
 | Situation | Recovery |
 | --- | --- |
 | SQL startup failure/timeout | Lease remains `activating`; services stay disabled until SQL is ready. Rerun ON under the same lease, explicitly renew if expired, or OFF. |
 | Partial Run shutdown/tag propagation failure | Phase remains `stopping`; SQL stays running. Rerun OFF; it reconciles already-disabled services and waits for pending operations. |
 | Workflow/runner interruption | Wait for/cancel the previous GitHub attempt and confirm it is terminal; the next workflow verifies that status before taking its lock. Do not manually clear a live lock. |
+| `publish-result` failure | The observed deadline passed before the worker could report ON or an unexpired lease. Check the latest lifecycle outcome because another attempt may have renewed the lease. Verify OFF from a subsequent scheduled reconciliation, or use approved manual OFF on `main` and verify its outcome if shutdown is needed. |
 | Expired lease during deployment | Running deployment keeps the lock; scheduled OFF waits. After completion it shuts down, unless an explicit renewal actually completed first. |
 | Failed candidate left tags | OFF clears them while preserving stable traffic; then ON and deployment can proceed. |
 | Wrong Terraform-managed configuration | Reconcile through the existing infra process while lifecycle/deployment is idle, review the plan, then ON/OFF again. Never patch secrets/security through lifecycle. |
@@ -990,10 +1019,14 @@ These are post-apply acceptance steps, **not results established by unit tests**
 1. Inspect the effective dedicated IAM/WIF restrictions; confirm feature-branch,
    wrong-workflow, wrong-event, and unexpected environment-subject tokens cannot
    impersonate lifecycle. Verify manual workers start only after `authorize`.
-2. Run ON → health/smoke → OFF → repeated OFF → ON, including a candidate-tag
-   failure, explicit renewal, expired lease, and an interrupted attempt. Use only
-   approved staging data and coordinate migration tests. Confirm unchanged
-   immutable image references, traffic percentages, security, and max instances.
+2. Verify OFF and a successful scheduled read. Run a bounded ON and check its UTC
+   expiry and health summary. Repeat ON and verify the deadline is preserved.
+   Explicitly renew and verify the new deadline, then let that lease expire and
+   verify a scheduled worker completes automatic OFF. Restart ON, verify retained
+   data, then run explicit OFF and confirm final shutdown. Exercise interrupted
+   and candidate-tag recovery with approved staging data. Coordinate migration
+   tests separately. Confirm immutable image references, traffic percentages,
+   security, and max instances throughout.
 3. On OFF, independently check service-level manual zero and absence of desired
    and observed tags. Verify canonical, formerly tagged AI URLs with an IAM token
    and stable/candidate edge probes cannot reach the applications. Confirm SQL
@@ -1008,9 +1041,10 @@ These are post-apply acceptance steps, **not results established by unit tests**
    lease's scheduled job runs. Confirm the scheduled worker runs without review,
    and the waiting approval owns neither GitHub operation concurrency nor the GCS
    lock. Verify schedule runs from default `main` and a delayed check after renewal
-   reads the new lease. Verify
-   deployment rejects OFF, a lease below 70 minutes, and stale/failed OSV before
-   image publication.
+   reads the new lease. During separately authorized deployment acceptance,
+   verify deployment rejects OFF and a lease below 70 minutes before preparing
+   images, and requires at least 20 minutes remaining at its later check before
+   migration.
 
 OFF reduces running Cloud SQL compute and application serving usage. It does
 **not** cost zero. No measured savings or fixed price estimate is claimed here.

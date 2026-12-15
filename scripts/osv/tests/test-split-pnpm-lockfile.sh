@@ -23,11 +23,11 @@ printf '%s\n' \
   '    configDependencies: {}' \
   '    packageManagerDependencies:' \
   '      pnpm:' \
-  '        specifier: 12.3.4' \
-  '        version: 12.3.4' \
+  '        specifier: 12.29.0' \
+  '        version: 12.29.0' \
   '' \
   'packages:' \
-  '  pnpm@12.3.4: {}' \
+  '  pnpm@12.29.0: {}' \
   '---' \
   "lockfileVersion: '9.0'" \
   '' \

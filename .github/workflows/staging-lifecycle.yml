@@ -28,8 +28,35 @@ env:
   STAGING_BASE_DOMAIN: ${{ vars.STAGING_BASE_DOMAIN }}
 
 jobs:
+  validate:
+    name: Validate manual staging dispatch
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check dispatch prerequisites
+        env:
+          LIFECYCLE_ENABLED: ${{ vars.STAGING_LIFECYCLE_ENABLED }}
+          OPERATION: ${{ inputs.operation }}
+          HOURS: ${{ inputs.hours }}
+          RENEW: ${{ inputs.renew }}
+          INITIALIZE: ${{ inputs.initialize }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reject() { printf '%s\n' "$1" >&2; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/main ]] || reject "Dispatch Staging ON or OFF from main."
+          [[ "$LIFECYCLE_ENABLED" == true ]] || reject "Staging lifecycle is disabled. A repository operator must enable it after preparation."
+          [[ "$STAGING_BASE_DOMAIN" =~ [^[:space:]] ]] || reject "Set the repository STAGING_BASE_DOMAIN variable to the Terraform staging base domain."
+          [[ "$OPERATION" == on || "$OPERATION" == off ]] || reject "Choose operation on or off."
+          [[ "$HOURS" =~ ^([1-9]|1[0-9]|20)$ ]] || reject "Set hours to an integer from 1 to 20."
+          [[ "$RENEW" == false || ( "$RENEW" == true && "$OPERATION" == on ) ]] || reject "Renew must be false or used with ON."
+          [[ "$INITIALIZE" == false || ( "$INITIALIZE" == true && "$OPERATION" == off ) ]] || reject "Initialize must be false or used with OFF."
+
   authorize:
     name: Authorize manual staging lifecycle
+    needs: validate
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.STAGING_LIFECYCLE_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -88,6 +115,7 @@ jobs:
           export_environment_variables: false
 
       - name: Reconcile staging lifecycle
+        id: reconcile
         env:
           GITHUB_TOKEN: ${{ github.token }}
           AI_ID_TOKEN: ${{ steps.ai_health.outputs.id_token }}
@@ -103,6 +131,16 @@ jobs:
           if [[ "$RENEW" == true ]]; then args+=(--renew); fi
           if [[ "$INITIALIZE" == true ]]; then args+=(--initialize); fi
           python scripts/staging/lifecycle.py "${args[@]}"
+
+      - name: Summarize skipped reconciliation
+        if: always() && steps.reconcile.outcome == 'skipped'
+        env:
+          OPERATION: ${{ inputs.operation }}
+        shell: bash
+        run: |
+          case "$OPERATION" in on|off) ;; *) OPERATION=unknown ;; esac
+          printf '## Staging lifecycle\n\n- Operation: %s\n- Outcome: skipped before reconciliation\n' "$OPERATION" >> "$GITHUB_STEP_SUMMARY" ||
+            echo "Could not write lifecycle summary." >&2
 
   expire:
     name: Check staging expiration without deployment approval
@@ -138,6 +176,14 @@ jobs:
           version: ">= 516.0.0"
 
       - name: Reconcile persisted expiration
+        id: reconcile
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/staging/lifecycle.py expire
+
+      - name: Summarize skipped reconciliation
+        if: always() && steps.reconcile.outcome == 'skipped'
+        shell: bash
+        run: |
+          printf '## Staging lifecycle\n\n- Operation: expire\n- Outcome: skipped before reconciliation\n' >> "$GITHUB_STEP_SUMMARY" ||
+            echo "Could not write lifecycle summary." >&2
