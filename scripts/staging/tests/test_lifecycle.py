@@ -195,6 +195,10 @@ class FakeHttp(cloud.Http):
     def resource_writes(self):
         return [(m, u, b) for m, u, b in self.calls if m == "PATCH"]
 
+    def lock_writes(self):
+        return [body["lock"] for method, url, body in self.calls
+                if method == "POST" and urlsplit(url).netloc == "storage.googleapis.com"]
+
 
 class LifecycleTest(unittest.TestCase):
     def setUp(self):
@@ -631,6 +635,150 @@ class LifecycleTest(unittest.TestCase):
                 self.assertIn("OFF verified", summary)
                 self.assertNotIn("Lease expiry", summary)
                 self.assertNotIn("Observed maintenance", summary)
+
+    def test_expiry_during_reconciliation_uses_off_under_the_same_lock(self):
+        for scenario in ("preflight", "runtime verification", "exact deadline", "still valid"):
+            with self.subTest(scenario=scenario):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                remaining = {"preflight": 4, "runtime verification": 4, "exact deadline": 10, "still valid": 11}[scenario]
+                expiry = lc.stamp(NOW + timedelta(seconds=remaining))
+                http.state["expires_at"] = expiry
+                if scenario == "preflight":
+                    http.busy = 2  # Two Cloud Run reconciliation polls at five seconds each.
+                else:
+                    http.pending_operations = 2  # Preflight reads SQL but does not wait on its operations.
+                controller = self.controller(http)
+                with patch.object(controller, "verify_active_runtime", wraps=controller.verify_active_runtime) as verify, \
+                        patch.object(controller, "release", wraps=controller.release) as release:
+                    code, summary, stderr = self.run_controller("expire", controller)
+                self.assertEqual(0, code, stderr)
+                release.assert_called_once_with()
+                self.assertEqual(1, sum(lock is None for lock in http.lock_writes()))
+                self.assertTrue(all(lock == dict(OWNER, operation="expire") for lock in http.lock_writes()[:-1]))
+                self.assertEqual(scenario != "preflight", verify.called)
+                if scenario == "still valid":
+                    self.assertIn("Unexpired lease verified", summary)
+                    self.assertIn(expiry, summary)
+                    self.assertEqual("on", http.state["state"])
+                    self.assertEqual([], http.resource_writes())
+                else:
+                    self.assertIn("OFF verified", summary)
+                    self.assertNotIn("Unexpired lease", summary)
+                    self.assertEqual("off", http.state["state"])
+                    self.assertEqual(["web", "core", "ai", lc.SQL],
+                                     [urlsplit(url).path.rsplit("-", 1)[-1] if "run.googleapis.com" in url
+                                      else urlsplit(url).path.rsplit("/", 1)[-1]
+                                      for _, url, _ in http.resource_writes()])
+                self.assertIsNone(http.state["lock"])
+
+    def test_late_expiry_retains_migration_and_shutdown_failure_guards(self):
+        for scenario in ("active migration", "partial shutdown", "failed verification"):
+            with self.subTest(scenario=scenario):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.state["expires_at"] = lc.stamp(NOW + timedelta(seconds=4))
+                http.pending_operations = 2
+                if scenario == "active migration":
+                    http.executions = [{"name": f"{lc.PARENT}/jobs/{lc.JOB}/executions/active", "runningCount": 1}]
+                elif scenario == "partial shutdown":
+                    http.failure = ("PATCH", "offertrack-stg-core")
+                else:
+                    http.services["web"]["terminalCondition"]["state"] = "CONDITION_FAILED"
+                controller = self.controller(http)
+                with patch.object(controller, "release", wraps=controller.release) as release:
+                    code, summary, stderr = self.run_controller("expire", controller)
+                self.assertEqual(1, code)
+                release.assert_called_once_with()
+                self.assertIsNone(http.state["lock"])
+                self.assertNotIn("OFF verified", summary)
+                self.assertNotIn("Unexpired lease", summary)
+                self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+                if scenario == "partial shutdown":
+                    self.assertIn("Failure phase: disable-core", summary)
+                    self.assertEqual("stopping", http.state["state"])
+                    self.assertTrue(lc.Lifecycle.disabled(http.services["web"]))
+                else:
+                    self.assertEqual([], http.resource_writes())
+                    self.assertEqual("on", http.state["state"])
+                    self.assertIn("migration" if scenario == "active migration" else "failed", stderr)
+
+    def test_scheduled_expiry_uses_renewal_observed_when_acquiring_lock(self):
+        http = FakeHttp(True)
+        http.state["expires_at"] = lc.stamp(NOW + timedelta(seconds=4))
+        controller = self.controller(http)
+        read_state = controller.store.read
+        expiry = lc.stamp(NOW + timedelta(hours=8))
+
+        def renewed_after_peek():
+            saved = read_state()
+            if http.generation == 1:
+                http.state["expires_at"] = expiry
+                http.generation += 1
+                self.clock.pause(10)
+            return saved
+
+        with patch.object(controller.store, "read", side_effect=renewed_after_peek) as read, \
+                patch.object(controller, "release", wraps=controller.release) as release:
+            code, summary, stderr = self.run_controller("expire", controller)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(2, read.call_count)
+        release.assert_called_once_with()
+        self.assertEqual([dict(OWNER, operation="expire"), None], http.lock_writes())
+        self.assertEqual([], http.resource_writes())
+        self.assertEqual("on", http.state["state"])
+        self.assertEqual(expiry, http.state["expires_at"])
+        self.assertIn("Unexpired lease verified", summary)
+        self.assertIn(expiry, summary)
+
+    def test_lock_release_preserves_primary_failure_and_interruption(self):
+        for scenario, operation_error, release_error, expected_code, phase in (
+            ("success", None, None, 0, None),
+            ("health only", cloud.ApiFailure(503), None, 1, "health"),
+            ("release only", None, RuntimeError(SENTINEL), 1, "release-lock"),
+            ("both", cloud.ApiFailure(503), RuntimeError(SENTINEL), 1, "health"),
+            ("interrupted and release failed", KeyboardInterrupt(SENTINEL), RuntimeError(SENTINEL), 130, "health"),
+        ):
+            with self.subTest(scenario=scenario):
+                http = FakeHttp()
+                controller = self.controller(http)
+                self.output.seek(0)
+                self.output.truncate()
+                with patch.object(controller, "health", wraps=controller.health, side_effect=operation_error), \
+                        patch.object(controller, "release", wraps=controller.release, side_effect=release_error) as release:
+                    code, summary, stderr = self.run_controller("on", controller)
+                self.assertEqual(expected_code, code)
+                release.assert_called_once_with()
+                self.assertEqual(release_error is None, http.state["lock"] is None)
+                if phase:
+                    self.assertIn(f"Failure phase: {phase}", summary)
+                    self.assertIn(f"phase={phase}", stderr)
+                    self.assertNotIn("ON verified", summary)
+                    self.assertNotIn("state=on", self.output.getvalue())
+                else:
+                    self.assertIn("ON verified", summary)
+                both_failed = operation_error is not None and release_error is not None
+                self.assertEqual(both_failed, "- Warning: " + lc.LOCK_RELEASE_WARNING in summary)
+                self.assertEqual(both_failed, "warning: " + lc.LOCK_RELEASE_WARNING in stderr)
+                if isinstance(operation_error, cloud.ApiFailure):
+                    self.assertIn("HTTP 503", stderr)
+                elif isinstance(operation_error, KeyboardInterrupt):
+                    self.assertIn("interrupted phase=health", stderr)
+                self.assertNotIn(SENTINEL, stderr)
+                self.assertNotIn("Traceback", stderr)
+
+    def test_unwritable_summary_preserves_primary_error_and_release_warning(self):
+        controller = self.controller(FakeHttp())
+        with patch.object(controller, "health", side_effect=KeyboardInterrupt(SENTINEL)), \
+                patch.object(controller, "release", side_effect=RuntimeError(SENTINEL)) as release:
+            code, summary, stderr = self.run_controller("on", controller, broken_summary=True)
+        self.assertEqual(130, code)
+        release.assert_called_once_with()
+        self.assertEqual("", summary)
+        self.assertIn("interrupted phase=health", stderr)
+        self.assertIn(lc.LOCK_RELEASE_WARNING, stderr)
+        self.assertIn("could not write job summary", stderr)
+        self.assertNotIn(SENTINEL, stderr)
 
     def test_interrupted_health_reports_incomplete_operation_and_retained_lease(self):
         http = FakeHttp()

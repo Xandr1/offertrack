@@ -20,7 +20,7 @@ scores appear as Unknown.
 | Valid clean report, scanner exit 0 | 0 | Pass |
 | Valid findings, scanner exit 1, no Critical group with a confirmed applicable fix | 0 | Pass with findings |
 | Valid findings, scanner exit 1, at least one Critical group with a confirmed applicable fix | 1 | Fail |
-| Unexpected scanner exit, missing or malformed report, exit/report mismatch, or evaluator failure | 2 | Fail as a technical error |
+| Unexpected scanner exit, missing or malformed report, exit/report mismatch, or evaluator failure such as a missing or broken comparator | 2 | Fail as a technical error |
 
 The workflow captures the scanner exit, refuses pre-existing reports, and runs
 evaluation and upload even if an earlier step fails. A green check can still
@@ -29,28 +29,53 @@ technical diagnostic. The summary shows severity counts, package, ecosystem,
 installed version, advisory IDs, score, fix status, and applicable fixed version
 when known. The raw report is retained for three days.
 
-Fix confirmation follows group IDs and aliases to the advisory records within
-that package entry. It matches the advisory's package and ecosystem and
-requires a newer `fixed` event closing the interval that contains the installed
-version. An earlier patch, another version line, `last_affected`, `limit`,
-or a versions list alone cannot confirm a fix. “No applicable fix” means applicable
-metadata yielded no confirmed fixed version. “Indeterminate” means the
-evaluator lacked comparable or applicable evidence. Fixability describes the
-published advisory's fixed version, independent of automatic resolution in
-OfferTrack's graph. The evaluator does not query registries or test whether the
-fixed release can be selected by the lockfile.
+Fix confirmation follows transitive aliases within each package entry and
+ignores withdrawn records. It requires a newer `fixed` event closing the
+interval that contains the installed version. Matching advisory ranges and
+version lists can disqualify a candidate if they still mark it as affected.
+The evaluator recommends the earliest remaining candidate in ecosystem order.
+An earlier patch, another version line, `last_affected`, `limit`, or a versions
+list alone cannot confirm a fix.
 
-Version ordering uses the same pinned `deps.dev/util/semver` version listed by
-OSV-Scanner 2.3.8, in a small standalone Go module with checked-in checksums.
-Use Go 1.26.2 to run the evaluator tests. The helper supplies ecosystem-specific
-ordering for npm, PyPI, and Maven without another parser or app dependency.
-Version comparisons support npm `SEMVER` and the three ecosystems'
-`ECOSYSTEM` ranges. Git ranges, wildcard package names, unsupported versions,
-ambiguous event sequences, and other ecosystems cannot establish a fix. Maven
-ordering follows the pinned library, which approximates Maven 3.x and can
-differ for unusual qualifiers. PyPI names use standard PyPI normalization.
-See the [OSV range specification](https://ossf.github.io/osv-schema/#affectedranges-field)
-and [pinned scanner dependencies](https://github.com/google/osv-scanner/blob/v2.3.8/go.mod).
+“No applicable fix” means the evidence identifies the installed release as
+affected without a published patch for its interval. “Indeterminate” covers
+unresolved conflicts and missing, unsupported, or non-applicable evidence.
+Malformed event structure fails the scan with exit 2, even if another advisory
+contains a confirmed fix. Fixability describes published advisory evidence
+independently of automatic resolution in OfferTrack's dependency graph.
+See the [OSV range specification](https://ossf.github.io/osv-schema/#affectedranges-field).
+
+### Local evaluator setup
+
+From the repository root, create a dedicated Python 3.11 environment and install
+the wheel pins and hashes from `scripts/osv/requirements.txt`.
+
+```bash
+evaluator_env="${TMPDIR:-/tmp}/offertrack-osv-evaluator"
+python3.11 -m venv "$evaluator_env"
+"$evaluator_env/bin/python" -m pip --disable-pip-version-check install \
+  --only-binary=:all: --require-hashes -r scripts/osv/requirements.txt
+"$evaluator_env/bin/python" scripts/osv/tests/test-evaluate-results.py
+```
+
+In PowerShell with Python 3.11 on PATH, use the same commands with
+`$evaluatorEnv = Join-Path $env:TEMP 'offertrack-osv-evaluator'`, `python -m venv
+$evaluatorEnv`, and `& "$evaluatorEnv/Scripts/python.exe"` as the environment's
+Python command. Tests and evaluation run offline after setup. Run
+`scripts/osv/evaluate-results.py` with that Python, the saved JSON report, the
+original scanner exit code, and a summary path.
+
+The evaluator uses `semver` for npm, including prerelease precedence and
+build metadata equivalence, and `packaging` for PyPI PEP 440 versions and project
+name normalization. It uses `univers.maven.Version` for Maven's dotted numeric
+releases with an optional alphabetic qualifier, which may end in digits. This
+subset was checked against Maven 3.9.15 `ComparableVersion`, including
+dot-separated qualifiers and the `RELEASE` alias. Compound Maven qualifiers
+and constraint expressions are indeterminate. Comparison supports npm
+`SEMVER` ranges and `ECOSYSTEM` ranges for these three ecosystems, including
+the OSV `introduced: "0"` sentinel. Git ranges, wildcard package names,
+ambiguous event sequences, unsupported versions, and other ecosystems cannot
+establish a fix.
 
 The scan covers:
 
@@ -125,10 +150,12 @@ lint, typecheck, all 49 Jest suites (336 tests), and the Next production build
 passed in the CI Node/pnpm toolchain. Remove an override only after the same
 checks and no Critical group with a confirmed applicable fix remains.
 
-Next.js and `eslint-config-next` are pinned together at 16.4.1. This fixes the
-Critical image-optimization and cache-function RCE advisories
+On 2026-11-15, the Next.js upgrade to 16.4.1 addressed the Critical
+image-optimization and cache-function RCE advisories
 [`GHSA-2464-fhr4-w9xw`](https://github.com/vercel/next.js/security/advisories/GHSA-2464-fhr4-w9xw)
 and [`GHSA-673q-mjm6-r5xr`](https://github.com/vercel/next.js/security/advisories/GHSA-673q-mjm6-r5xr).
+See the [Web manifest](../apps/web/package.json) for the current Next.js and
+`eslint-config-next` versions.
 The Handlebars override fixes the two Critical JavaScript-injection advisories
 in the test dependency graph. The OSV threshold, scan coverage, fail-closed
 checks, and advisory-ignore configuration are unchanged.

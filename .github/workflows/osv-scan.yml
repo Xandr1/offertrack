@@ -20,11 +20,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Go for ecosystem version comparisons
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - name: Setup Python for OSV policy evaluation
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          go-version: '1.26.2'
-          cache: false
+          python-version: "3.11"
+
+      - name: Install isolated OSV policy dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/osv-evaluator"
+          "$RUNNER_TEMP/osv-evaluator/bin/python" -m pip --disable-pip-version-check install \
+            --only-binary=:all: --require-hashes -r scripts/osv/requirements.txt
 
       - name: Setup Java
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
@@ -38,7 +45,7 @@ jobs:
         run: bash scripts/osv/tests/test-split-pnpm-lockfile.sh
 
       - name: Verify OSV policy
-        run: python scripts/osv/tests/test-evaluate-results.py
+        run: '"$RUNNER_TEMP/osv-evaluator/bin/python" scripts/osv/tests/test-evaluate-results.py'
 
       - name: Split pnpm lockfile for OSV
         shell: bash
@@ -122,7 +129,11 @@ jobs:
         env:
           SCANNER_EXIT_CODE: ${{ steps.osv.outputs.exit_code }}
         run: |
-          python scripts/osv/evaluate-results.py \
+          if [[ ! -x "$RUNNER_TEMP/osv-evaluator/bin/python" ]]; then
+            echo "OSV evaluation error: isolated evaluator environment is unavailable." >&2
+            exit 2
+          fi
+          "$RUNNER_TEMP/osv-evaluator/bin/python" scripts/osv/evaluate-results.py \
             --results osv-results.json \
             --scanner-exit-code "$SCANNER_EXIT_CODE" \
             --summary "$GITHUB_STEP_SUMMARY"

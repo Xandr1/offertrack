@@ -35,6 +35,7 @@ STATES = {"off", "on", "activating", "stopping"}
 PHASES = {"validate", "lease", "sql-start", "enable-ai", "enable-core", "enable-web",
           "health", "disable-web", "disable-core", "disable-ai", "drain", "sql-stop",
           "verify-off", "ready", "deploy"}
+LOCK_RELEASE_WARNING = "Could not release lifecycle lock. Check the owning attempt before retrying."
 
 
 def utcnow():
@@ -137,6 +138,7 @@ class Lifecycle:
         self.phase = "validate"
         self.verified_expiry = None
         self.maintenance = None
+        self.lock_release_failed = False
 
     def api(self, method, url, body=None):
         return self.http.request(method, url, token=self.token, body=body)
@@ -183,6 +185,20 @@ class Lifecycle:
         if self.locked:
             self.save(lock=None)
             self.locked = False
+
+    def cleanup_lock(self, *, operation_failed):
+        operation_phase = self.phase
+        try:
+            self.release()
+        except (Exception, KeyboardInterrupt) as error:
+            if not operation_failed:
+                self.phase = "release-lock"
+                if isinstance(error, KeyboardInterrupt):
+                    raise
+                raise Failure(LOCK_RELEASE_WARNING) from None
+            self.phase = operation_phase
+            self.lock_release_failed = True
+            print(f"staging-lifecycle: warning: {LOCK_RELEASE_WARNING}", file=sys.stderr)
 
     def service_url(self, service):
         require(service in SERVICES, "Unexpected Cloud Run service")
@@ -375,6 +391,9 @@ class Lifecycle:
         require(self.state["state"] == "on", "Staging is OFF or incomplete; run Staging ON, then retry deployment")
         require(instant(self.state["expires_at"]) - self.now() >= timedelta(minutes=minutes),
                 f"Activation lease has less than {minutes} minutes remaining; explicitly renew with Staging ON before deployment")
+        self.verify_active_runtime()
+
+    def verify_active_runtime(self):
         sql = self.sql()
         require(sql["state"] == "RUNNABLE" and sql["settings"]["activationPolicy"] == "ALWAYS", "Cloud SQL is not running; run Staging ON to reconcile")
         self.wait_sql_operations()
@@ -462,7 +481,6 @@ class Lifecycle:
         self.health()
         require(instant(self.state["expires_at"]) > self.now(), "Lease expired during activation; run Staging OFF")
         self.save(state="on", phase="ready")
-        print(f"staging-lifecycle: state=on expires_at={self.state['expires_at']}")
 
     def off(self):
         services = self.preflight()
@@ -502,9 +520,27 @@ class Lifecycle:
         self.phase_start("verify-off")
         self.verify_off()
         self.save(state="off", activated_at=None, expires_at=None, phase="ready")
-        print("staging-lifecycle: state=off")
+
+    def expire_locked(self):
+        state = self.state["state"]
+        if state == "off":
+            self.phase = "verify-off"
+            self.verify_off()
+            return "off"
+        if state != "stopping":
+            expiry = instant(self.state["expires_at"])
+            if expiry > self.now():
+                self.preflight()
+                if expiry > self.now():
+                    require(state == "on", "Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
+                    self.verify_active_runtime()
+                    if expiry > self.now():
+                        return "unexpired"
+        self.off()
+        return "off"
 
     def execute(self, operation, hours=8, renew=False, initialize=False):
+        require(operation in {"on", "off", "expire"}, "Unsupported lifecycle operation")
         require(type(hours) is int and 1 <= hours <= 20, "Activation duration must be an integer from 1 to 20 hours")
         require(not renew or operation == "on", "Explicit renewal is supported only for ON")
         if initialize:
@@ -527,36 +563,31 @@ class Lifecycle:
                 print("staging-lifecycle: state=off; no changes")
                 return "off"
         self.acquire(operation)
+        operation_failed = True
         try:
             if operation == "on":
                 self.on(hours, renew)
-                return "on"
+                result = "on"
             elif operation == "off":
                 self.off()
-                return "off"
-            elif operation == "expire":
-                if self.state["state"] == "off":
-                    self.phase = "verify-off"
-                    self.verify_off()
-                    print("staging-lifecycle: state=off; no changes")
-                    return "off"
-                elif self.state["state"] == "stopping" or instant(self.state["expires_at"]) <= self.now():
-                    self.off()
-                    return "off"
-                else:
-                    self.preflight()
-                    if self.state["state"] == "on":
-                        self.active()
-                    else:
-                        raise Failure("Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
-                    print(f"staging-lifecycle: lease unexpired expires_at={self.state['expires_at']}; no resource changes")
-                    return "unexpired"
+                result = "off"
+            else:
+                result = self.expire_locked()
+            operation_failed = False
         finally:
-            try:
-                self.release()
-            except Exception:
-                self.phase = "release-lock"
-                raise
+            self.cleanup_lock(operation_failed=operation_failed)
+        if result == "on":
+            print(f"staging-lifecycle: state=on expires_at={self.state['expires_at']}")
+        elif result == "off":
+            print("staging-lifecycle: state=off")
+        else:
+            print(f"staging-lifecycle: lease unexpired expires_at={self.state['expires_at']}; no resource changes")
+        return result
+
+
+def failure_phase(lifecycle):
+    phase = lifecycle.phase if lifecycle else "validate"
+    return phase if phase in PHASES | {"release-lock"} else "unknown"
 
 
 def write_summary(operation, result=None, lifecycle=None, *, failed=False):
@@ -567,11 +598,11 @@ def write_summary(operation, result=None, lifecycle=None, *, failed=False):
                 "unexpired": "Unexpired lease verified; runtime unchanged"}
     lines = ["## Staging lifecycle", "", f"- Operation: {operation}"]
     if failed:
-        phase = lifecycle.phase if lifecycle else "validate"
-        phase = phase if phase in PHASES | {"release-lock"} else "unknown"
-        lines.append(f"- Failure phase: {phase}")
+        lines.append(f"- Failure phase: {failure_phase(lifecycle)}")
     else:
         lines.append(f"- Outcome: {outcomes.get(result, 'incomplete; no verified outcome')}")
+    if lifecycle and lifecycle.lock_release_failed:
+        lines.append(f"- Warning: {LOCK_RELEASE_WARNING}")
     if lifecycle and lifecycle.verified_expiry:
         lines.append(f"- Lease expiry (UTC): {stamp(instant(lifecycle.verified_expiry))}")
     if lifecycle and type(lifecycle.maintenance) is bool:
@@ -579,7 +610,7 @@ def write_summary(operation, result=None, lifecycle=None, *, failed=False):
     try:
         with open(path, "w", encoding="utf-8") as summary:
             summary.write("\n".join(lines) + "\n")
-    except OSError:
+    except (OSError, ValueError):
         print("staging-lifecycle: could not write job summary", file=sys.stderr)
 
 
@@ -606,27 +637,26 @@ def main():
                 lifecycle.active(minutes=70)
                 lifecycle.no_migrations()
                 lifecycle.phase_start("deploy")
-            except Failure:
-                lifecycle.release()
+            except BaseException:
+                lifecycle.cleanup_lock(operation_failed=True)
                 raise
         elif args.operation in {"deploy-release", "deploy-check"}:
             lifecycle.state, lifecycle.generation = lifecycle.store.read()
             require(lifecycle.state["lock"] == dict(owner, operation="deploy"), "Deployment does not own the lifecycle lock")
             lifecycle.locked = True
             if args.operation == "deploy-release":
-                lifecycle.release()
+                lifecycle.cleanup_lock(operation_failed=False)
             else:
                 lifecycle.active(minutes=20)
         else:
             result = lifecycle.execute(args.operation, args.hours, args.renew, args.initialize)
-    except (Failure, KeyError, TypeError, ValueError):
+    except Exception as error:
         # Only application-owned Failure text is safe to log; never repr API data.
-        error = sys.exception()
         detail = str(error) if isinstance(error, Failure) else "Malformed API/state response; inspect control-plane status and rerun to reconcile"
-        print(f"staging-lifecycle: failed phase={lifecycle.phase if lifecycle else 'validate'}: {detail}", file=sys.stderr)
+        print(f"staging-lifecycle: failed phase={failure_phase(lifecycle)}: {detail}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("staging-lifecycle: interrupted; verify state and retry after the attempt completes", file=sys.stderr)
+        print(f"staging-lifecycle: interrupted phase={failure_phase(lifecycle)}; verify state and retry after the attempt completes", file=sys.stderr)
         return 130
     finally:
         write_summary(args.operation, result, lifecycle, failed=result is None)

@@ -6,15 +6,26 @@ import json
 import math
 import os
 import re
-import subprocess
 import sys
-from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    from packaging.utils import canonicalize_name
+    from packaging.version import InvalidVersion, Version as PyPIVersion
+    from semver import Version as NpmVersion
+    from univers.maven import Version as MavenVersion
+except Exception:
+    print("OSV evaluation error: comparator dependencies are unavailable; install scripts/osv/requirements.txt.",
+          file=sys.stderr)
+    raise SystemExit(2) from None
 
 CUTOFFS = ((9, "Critical"), (7, "High"), (4, "Medium"), (0, "Low"))
 RANGE_TYPES = {"npm": {"SEMVER", "ECOSYSTEM"}, "PyPI": {"ECOSYSTEM"}, "Maven": {"ECOSYSTEM"}}
 EVENTS = {"introduced", "fixed", "last_affected", "limit"}
+BOUNDARY_ORDER = {"fixed": 0, "introduced": 1, "last_affected": 2}
+MAVEN_CONCRETE = re.compile(r"([0-9]+(?:\.[0-9]+)*)(?:[.-]?([a-zA-Z]+)([0-9]*))?")
+Version = NpmVersion | PyPIVersion | MavenVersion
 
 
 class PolicyError(Exception):
@@ -68,18 +79,62 @@ def identity(package):
     package = object_value(package)
     ecosystem, name = string(package.get("ecosystem")), string(package.get("name"))
     if ecosystem == "PyPI":
-        name = re.sub(r"[-_.]+", "-", name).lower()
+        name = canonicalize_name(name)
     return ecosystem, name
 
 
-@dataclass
+@dataclass(frozen=True)
+class Event:
+    kind: str
+    version: str
+
+
+@dataclass(frozen=True)
+class Range:
+    kind: str
+    events: list[Event]
+
+
+@dataclass(frozen=True)
+class Affected:
+    package: tuple[str, str] | None
+    ranges: list[Range]
+    versions: list[str]
+
+
+@dataclass(frozen=True)
+class Advisory:
+    ids: set[str]
+    affected: list[Affected]
+
+
+@dataclass(frozen=True)
 class Finding:
     ecosystem: str
     package: str
     installed: str
     ids: list[str]
     score: float | None
-    advisories: list
+    advisories: list[Advisory]
+
+
+def load_range(entry):
+    entry = object_value(entry)
+    events = []
+    for event in array(entry.get("events")):
+        event = object_value(event)
+        if len(event) != 1 or not EVENTS.intersection(event):
+            raise PolicyError("Invalid OSV range event.")
+        kind, version = next(iter(event.items()))
+        events.append(Event(kind, string(version)))
+    if not events:
+        raise PolicyError("OSV range events must not be empty.")
+    kinds = {event.kind for event in events}
+    if "introduced" not in kinds:
+        raise PolicyError("OSV range must contain an introduced event.")
+    if {"fixed", "last_affected"} <= kinds:
+        raise PolicyError("OSV range cannot contain both fixed and last_affected events.")
+    return Range(string(entry.get("type")), events)
 
 
 def load_advisories(package):
@@ -90,21 +145,13 @@ def load_advisories(package):
         affected = []
         for item in array(record.get("affected", [])):
             item = object_value(item)
-            ranges = []
-            for entry in array(item.get("ranges", [])):
-                entry = object_value(entry)
-                events = []
-                for event in array(entry.get("events")):
-                    event = object_value(event)
-                    if len(event) != 1 or not EVENTS.intersection(event):
-                        raise PolicyError("Invalid OSV range event.")
-                    kind, version = next(iter(event.items()))
-                    events.append((kind, string(version)))
-                if not events:
-                    raise PolicyError("OSV range events must not be empty.")
-                ranges.append((string(entry.get("type")), events))
-            affected.append((identity(item.get("package")), ranges, strings(item.get("versions", []))))
-        advisories.append((ids, affected if "withdrawn" not in record else []))
+            ranges = [load_range(entry) for entry in array(item.get("ranges", []))]
+            key = identity(item["package"]) if "package" in item else None
+            affected.append(Affected(key, ranges, strings(item.get("versions", []))))
+        if "withdrawn" in record:
+            string(record["withdrawn"])
+        else:
+            advisories.append(Advisory(ids, affected))
     return advisories
 
 
@@ -114,12 +161,12 @@ def group_advisories(ids, advisories):
     remaining = list(advisories)
     while True:
         unmatched = []
-        for record_ids, affected in remaining:
-            if ids.intersection(record_ids):
-                matches.append(affected)
-                ids.update(record_ids)
+        for advisory in remaining:
+            if ids.intersection(advisory.ids):
+                matches.append(advisory)
+                ids.update(advisory.ids)
             else:
-                unmatched.append((record_ids, affected))
+                unmatched.append(advisory)
         if len(unmatched) == len(remaining):
             return matches
         remaining = unmatched
@@ -163,115 +210,125 @@ def load_findings(path: Path):
 
 def applicable_entries(finding):
     for advisory in finding.advisories:
-        yield [(ranges, versions) for package, ranges, versions in advisory
-               if package == (finding.ecosystem, finding.package)]
+        yield from (entry for entry in advisory.affected
+                    if entry.package == (finding.ecosystem, finding.package))
 
 
-def version_ranks(findings):
-    versions = defaultdict(set)
-    for finding in findings:
-        if finding.ecosystem not in RANGE_TYPES:
-            continue
-        for entries in applicable_entries(finding):
-            for ranges, listed in entries:
-                versions[finding.ecosystem].update([finding.installed, *listed])
-                for kind, events in ranges:
-                    if kind in RANGE_TYPES[finding.ecosystem]:
-                        versions[finding.ecosystem].update(version for _, version in events)
-    if not versions:
-        return {}
-    try:
-        result = subprocess.run(
-            ["go", "run", "-mod=readonly", "."],
-            cwd=Path(__file__).resolve().with_name("version-order"),
-            input=json.dumps({key: sorted(values) for key, values in versions.items()}),
-            capture_output=True, encoding="utf-8", check=True, timeout=120,
-        )
-        return json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        raise PolicyError("Ecosystem version ordering failed; check the pinned Go tool and module.") from error
+def parse_version(ecosystem: str, raw: str) -> Version | None:
+    if ecosystem == "npm":
+        try:
+            return NpmVersion.parse(raw.removeprefix("v"))
+        except ValueError:
+            return None
+    if ecosystem == "PyPI":
+        try:
+            return PyPIVersion(raw)
+        except InvalidVersion:
+            return None
+    if ecosystem == "Maven" and len(raw) <= 512:
+        match = MAVEN_CONCRETE.fullmatch(raw)
+        if match:
+            release, qualifier, number = match.groups()
+            if qualifier is None:
+                return MavenVersion(release)
+            # Maven 3.9.15 equates dot/bare qualifiers with hyphen qualifiers
+            # and treats RELEASE as a final-release alias in these forms.
+            qualifier = "final" if qualifier.lower() == "release" else qualifier
+            return MavenVersion(f"{release}-{qualifier}{number}")
+    return None
 
 
-@dataclass
+@dataclass(frozen=True)
 class Interval:
-    start: int
-    end: int | float
-    inclusive_end: bool = False
-    fixed: str | None = None
+    start: Version | None
+    end: Version | None
+    inclusive_end: bool
+    fixed: str | None
 
-    def contains(self, rank):
-        return self.start <= rank and (rank < self.end or self.inclusive_end and rank == self.end)
+    def contains(self, version: Version) -> bool:
+        return (self.start is None or self.start <= version) and (
+            self.end is None or version < self.end or self.inclusive_end and version == self.end)
 
 
-def intervals(events, ranks):
-    ordered = []
+def intervals(version_range: Range, ecosystem: str) -> list[Interval] | None:
+    boundaries = []
     limits = []
-    kinds = {kind for kind, _ in events}
-    if "introduced" not in kinds or {"fixed", "last_affected"} <= kinds:
-        return None
-    for kind, version in events:
-        if kind == "introduced" and version == "0":
-            rank = 0  # OSV beginning-of-time sentinel, before any real version.
-        elif kind == "limit" and version == "*":
-            rank = math.inf
+    unlimited = False
+    for event in version_range.events:
+        if event.kind == "introduced" and event.version == "0":
+            boundaries.append((None, event))
+        elif event.kind == "limit" and event.version == "*":
+            unlimited = True
         else:
-            rank = ranks.get(version)
-            if rank is None:
+            version = parse_version(ecosystem, event.version)
+            if version is None:
                 return None
-        if kind == "limit":
-            limits.append(rank)
-        else:
-            ordered.append((rank, kind, version))
-    limit = max(limits, default=math.inf)
+            if event.kind == "limit":
+                limits.append(version)
+            else:
+                boundaries.append((version, event))
+    limit = None if unlimited else max(limits, default=None)
+    boundaries.sort(key=lambda pair: (pair[0] is not None, pair[0], BOUNDARY_ORDER[pair[1].kind]))
     start = None
+    opened = False
     result = []
-    for rank, kind, version in sorted(ordered):
-        if kind == "introduced":
-            if start is not None:
+    for version, event in boundaries:
+        if event.kind == "introduced":
+            if opened:
                 return None
-            start = rank
+            start, opened = version, True
         else:
-            if start is None or rank < start or (rank == start and kind == "fixed"):
+            if not opened or (version == start and event.kind == "fixed"):
                 return None
-            result.append(Interval(start, min(rank, limit), kind == "last_affected" and rank < limit,
-                                   version if kind == "fixed" and rank <= limit else None))
-            start = None
-    if start is not None:
-        result.append(Interval(start, limit))
+            truncated = limit is not None and version >= limit
+            result.append(Interval(start, limit if truncated else version,
+                                   event.kind == "last_affected" and not truncated,
+                                   event.version if event.kind == "fixed" and (limit is None or version <= limit) else None))
+            opened = False
+    if opened:
+        result.append(Interval(start, limit, False, None))
     return result or None
 
 
-def fix_status(finding, ordering):
-    ranks = ordering.get(finding.ecosystem, {})
-    installed = ranks.get(finding.installed)
+def fix_status(finding: Finding):
+    installed = parse_version(finding.ecosystem, finding.installed)
     if installed is None:
-        return "Indeterminate", None, "No comparable matching advisory versions"
+        return "Indeterminate", None, "Installed version or ecosystem is unsupported"
 
+    known = []
+    listed = []
+    for entry in applicable_entries(finding):
+        for raw in entry.versions:
+            version = parse_version(finding.ecosystem, raw)
+            if version is None:
+                return "Indeterminate", None, "Matching advisory has an unsupported listed version"
+            listed.append(version)
+        for version_range in entry.ranges:
+            parsed = (intervals(version_range, finding.ecosystem)
+                      if version_range.kind in RANGE_TYPES[finding.ecosystem] else None)
+            if parsed is None:
+                return "Indeterminate", None, "Matching advisory has an unsupported or ambiguous range"
+            known.extend(parsed)
+
+    applicable = [interval for interval in known if interval.contains(installed)]
     candidates = []
-    found_applicable = False
-    unsupported = False
-    for entries in applicable_entries(finding):
-        known = []
-        listed = set()
-        for ranges, versions in entries:
-            listed.update(ranks.get(version) for version in versions)
-            for kind, events in ranges:
-                parsed = (intervals(events, ranks) if kind in RANGE_TYPES[finding.ecosystem] else None)
-                if parsed is None:
-                    unsupported = True
-                else:
-                    known.extend(parsed)
-        applicable = [interval for interval in known if interval.contains(installed)]
-        found_applicable |= bool(applicable) or installed in listed
-        for interval in applicable:
-            fixed = interval.fixed
-            if fixed and ranks[fixed] not in listed and not any(other.contains(ranks[fixed]) for other in known):
-                candidates.append(fixed)
+    conflict = False
+    for interval in applicable:
+        if interval.fixed is None or interval.end is None:
+            continue
+        version = interval.end
+        if version in listed or any(other.contains(version) for other in known):
+            conflict = True
+        else:
+            candidates.append((version, interval.fixed))
     if candidates:
-        return "Confirmed", min(candidates, key=lambda version: (ranks[version], version)), "Advisory fixed event closes the installed version's affected interval"
-    if found_applicable and not unsupported:
-        return "No applicable fix", None, "Applicable metadata has no confirmed newer fixed version"
-    return "Indeterminate", None, "Missing, unsupported, or non-applicable advisory metadata"
+        _, fixed = min(candidates, key=lambda candidate: candidate[0])
+        return "Confirmed", fixed, "Advisory fixed event closes the installed version's affected interval"
+    if conflict:
+        return "Indeterminate", None, "Matching advisories still identify the proposed fixed version as affected"
+    if applicable or installed in listed:
+        return "No applicable fix", None, "Applicable metadata has no published fixed version for this interval"
+    return "Indeterminate", None, "Missing or non-applicable advisory metadata"
 
 
 def severity(score):
@@ -286,12 +343,12 @@ def safe(value):
     return re.sub(r"[^a-zA-Z0-9._+!@:/-]", "?", value[:160])
 
 
-def write_summary(path: Path, findings, ordering):
+def write_summary(path: Path, findings):
     buckets = {name: [] for name in ("Critical", "High", "Medium", "Low", "Unknown")}
     blocking = 0
     for finding in findings:
         level = severity(finding.score)
-        status, fixed, reason = fix_status(finding, ordering)
+        status, fixed, reason = fix_status(finding)
         blocking += level == "Critical" and fixed is not None
         buckets[level].append((finding, status, fixed, reason))
 
@@ -331,7 +388,7 @@ def main():
     findings = load_findings(args.results)
     if bool(findings) != (args.scanner_exit_code == 1):
         raise PolicyError("OSV-Scanner exit code and findings disagree.")
-    blocking = write_summary(args.summary, findings, version_ranks(findings))
+    blocking = write_summary(args.summary, findings)
     print(f"OSV groups: {len(findings)}. Critical groups with a confirmed fix: {blocking}.")
     return int(blocking > 0)
 
