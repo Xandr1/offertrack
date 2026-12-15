@@ -277,6 +277,7 @@ class OsvPolicyEvaluatorTest(unittest.TestCase):
             ("Maven", "org.example:package", "2.0-rc2", "2.0-final", "ECOSYSTEM"),
             ("Maven", "org.example:package", "2.9", "2.10", "ECOSYSTEM"),
             ("Maven", "org.example:package", "2.0-rc2", "2.0.rc10", "ECOSYSTEM"),
+            ("Maven", "org.example:package", "2.0.rc1", "2.0-rc2", "ECOSYSTEM"),
             ("Maven", "org.example:package", "2.0-SNAPSHOT", "2.0.RELEASE", "ECOSYSTEM"),
             ("Maven", "org.example:package", "2.0-ga", "2.0-sp1", "ECOSYSTEM"),
             ("Maven", "org.example:package", "2.0-b9", "2.0-m1", "ECOSYSTEM"),
@@ -314,9 +315,24 @@ class OsvPolicyEvaluatorTest(unittest.TestCase):
                 self.assertIn("Indeterminate", summary)
                 self.assertIn("still identify the proposed fixed version as affected", summary)
 
+    def test_maven_mixed_separator_boundary_is_indeterminate_in_either_alias_order(self):
+        package = {"ecosystem": "Maven", "name": "org.example:package", "version": "2.0-beta1"}
+        first = advisory(affected({"introduced": "0"}, {"fixed": "2.0-rc2"}, package=package, range_type="ECOSYSTEM"))
+        for mixed in ("2.0.rc-1", "2.0.rc-1-android"):
+            second = advisory(affected({"introduced": "0"}, {"fixed": mixed}, package=package, range_type="ECOSYSTEM"),
+                              advisory_id=CVE, aliases=())
+            for records in ((first, second), (second, first)):
+                with self.subTest(boundary=mixed, first=records[0]["id"]):
+                    result, summary = self.evaluate(report(*records, groups=[group("9.2")], package=package), 1)
+                    self.assertEqual(0, result.returncode, result.stderr + summary)
+                    self.assertIn("Indeterminate", summary)
+                    self.assertIn("unsupported or ambiguous range", summary)
+                    self.assertNotIn("Confirmed (", summary)
+
     def test_unsupported_maven_evidence_is_indeterminate(self):
         package = {"ecosystem": "Maven", "name": "org.example:package", "version": "2.0-rc1"}
-        for unsupported in ("[1.0,2.0)", "2.0.*", "${project.version}", "1" * 513, "2.0-a-1", "2.0-rc1-jre-vendor"):
+        for unsupported in ("[1.0,2.0)", "2.0.*", "${project.version}", "1" * 513, "2.0-a-1",
+                            "2.0-rc1-jre-vendor", "2.0.rc-1", "2.0.rc-1-android"):
             with self.subTest(unsupported=unsupported):
                 entry = affected({"introduced": "0"}, {"fixed": "2.0"}, package=package,
                                  range_type="ECOSYSTEM", versions=[unsupported])
@@ -436,7 +452,7 @@ def execution_fields(node):
             node.get("if", ""), node.get("uses", ""))
 
 
-def expression(value):
+def condition_expression(value):
     return str(value).strip().removeprefix("${{").removesuffix("}}").strip()
 
 
@@ -471,6 +487,7 @@ class OsvWorkflowContractTest(unittest.TestCase):
 
         scan = workflow["jobs"]["scan"]
         self.assertEqual("OSV dependency scan (advisory)", scan["name"])
+        self.assertNotIn("if", scan)
         steps = scan["steps"]
         checkout = self.find_step(steps, lambda step: action(step) == "actions/checkout", "checkout")
         self.assertEqual("false", str(checkout["with"]["persist-credentials"]).lower())
@@ -518,8 +535,8 @@ class OsvWorkflowContractTest(unittest.TestCase):
         self.assertIn('echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"', scanner_lines[index + 3:])
 
         self.assertEqual("bash", evaluate["shell"])
-        self.assertEqual("always()", expression(evaluate.get("if")))
-        self.assertEqual("steps.osv.outputs.exit_code", expression(evaluate["env"]["SCANNER_EXIT_CODE"]))
+        self.assertEqual("always()", condition_expression(evaluate.get("if")))
+        self.assertRegex(evaluate["env"]["SCANNER_EXIT_CODE"], r"\A\s*\$\{\{\s*steps\.osv\.outputs\.exit_code\s*\}\}\s*\Z")
         evaluate_cli = command_lines(evaluate)[-1]
         self.assertTrue(evaluate_cli.startswith(f"{python} scripts/osv/evaluate-results.py "))
         for required in ("--results osv-results.json", '--scanner-exit-code "$SCANNER_EXIT_CODE"',
@@ -530,7 +547,7 @@ class OsvWorkflowContractTest(unittest.TestCase):
                 self.assertNotRegex(line, r"\|\|\s*(?:true\b|:\s*$)|(?:^|;\s*)exit\s+0\b")
                 if step is not scanner:
                     self.assertNotRegex(line, r"^set\s+\+e\b")
-        self.assertEqual("always()", expression(upload.get("if")))
+        self.assertEqual("always()", condition_expression(upload.get("if")))
         self.assertEqual("osv-results", upload["with"]["name"])
         self.assertEqual("osv-results.json", upload["with"]["path"])
         self.assertEqual("3", str(upload["with"]["retention-days"]))
@@ -572,6 +589,7 @@ class OsvWorkflowContractTest(unittest.TestCase):
         checkout = self.find_step(steps, lambda step: action(step) == "actions/checkout", "checkout")
         checkout["continue-on-error"] = False
         checkout["with"]["persist-credentials"] = "false"
+        self.run_step(steps, "scripts/osv/evaluate-results.py")["if"] = "${{ always() }}"
         emitter = YAML(typ="safe", pure=True)
         emitter.default_flow_style = False
         emitter.default_style = '"'
@@ -582,27 +600,39 @@ class OsvWorkflowContractTest(unittest.TestCase):
         self.assert_advisory_workflow(load_workflow("# Equivalent workflow formatting\n" + stream.getvalue()))
 
     def test_advisory_contract_rejects_changed_behavior(self):
-        original = load_workflow((WORKFLOWS / "osv-scan.yml").read_text(encoding="utf-8"))
-        for change in ("schedule", "PR filter", "continue-on-error", "scan input", "evaluation guard", "upload guard"):
-            with self.subTest(change=change):
-                workflow = deepcopy(original)
-                job = workflow["jobs"]["scan"]
-                steps = job["steps"]
-                if change == "schedule":
-                    workflow["on"]["schedule"] = [{"cron": "0 0 * * *"}]
-                elif change == "PR filter":
-                    workflow["on"]["pull_request"] = {"paths": ["scripts/osv/**"]}
-                elif change == "continue-on-error":
-                    job["continue-on-error"] = True
-                elif change == "scan input":
-                    scanner = next(step for step in steps if step.get("id") == "osv")
-                    scanner["run"] = scanner["run"].replace("--lockfile=apps/ai-service/pylock.toml", "")
-                elif change == "evaluation guard":
-                    self.run_step(steps, "scripts/osv/evaluate-results.py").pop("if")
-                else:
-                    next(step for step in steps if action(step) == "actions/upload-artifact").pop("if")
-                with self.assertRaises(AssertionError):
-                    self.assert_advisory_workflow(workflow)
+        mapping = load_workflow((WORKFLOWS / "osv-scan.yml").read_text(encoding="utf-8"))
+        sequence = {**mapping, **load_workflow("on: [pull_request, workflow_dispatch]")}
+        for trigger_form, original in (("mapping", mapping), ("sequence", sequence)):
+            with self.subTest(trigger_form=trigger_form):
+                self.assert_advisory_workflow(original)
+            for change in ("schedule", "PR filter", "scan guard", "literal exit code", "continue-on-error",
+                           "scan input", "evaluation guard", "upload guard"):
+                with self.subTest(trigger_form=trigger_form, change=change):
+                    workflow = deepcopy(original)
+                    job = workflow["jobs"]["scan"]
+                    steps = job["steps"]
+                    if change in {"schedule", "PR filter"} and isinstance(workflow["on"], list):
+                        workflow["on"] = dict.fromkeys(workflow["on"])
+                    if change == "schedule":
+                        workflow["on"]["schedule"] = [{"cron": "0 0 * * *"}]
+                    elif change == "PR filter":
+                        workflow["on"]["pull_request"] = {"paths": ["scripts/osv/**"]}
+                    elif change == "scan guard":
+                        job["if"] = "github.event_name == 'workflow_dispatch'"
+                    elif change == "literal exit code":
+                        evaluate = self.run_step(steps, "scripts/osv/evaluate-results.py")
+                        evaluate["env"]["SCANNER_EXIT_CODE"] = "steps.osv.outputs.exit_code"
+                    elif change == "continue-on-error":
+                        job["continue-on-error"] = True
+                    elif change == "scan input":
+                        scanner = next(step for step in steps if step.get("id") == "osv")
+                        scanner["run"] = scanner["run"].replace("--lockfile=apps/ai-service/pylock.toml", "")
+                    elif change == "evaluation guard":
+                        self.run_step(steps, "scripts/osv/evaluate-results.py").pop("if")
+                    else:
+                        next(step for step in steps if action(step) == "actions/upload-artifact").pop("if")
+                    with self.assertRaises(AssertionError):
+                        self.assert_advisory_workflow(workflow)
 
     def test_independence_ignores_labels_and_comments_but_rejects_the_freshness_gate(self):
         workflow = load_workflow("""

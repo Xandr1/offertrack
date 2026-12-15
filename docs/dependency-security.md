@@ -73,8 +73,11 @@ name normalization. It uses `univers.maven.Version` for Maven's dotted numeric
 releases with an optional alphabetic qualifier and ordinal. A multi-letter
 qualifier can use a hyphen before its ordinal, as in `2.0-rc-1`. An
 ordinal can be followed by one alphabetic suffix, as in `22.0-rc1-android`. These
-forms, dotted qualifiers, and the `RELEASE` alias were checked against Maven
-3.9.15 `ComparableVersion`. Maven strings over 512 characters, constraints,
+forms, dotted qualifiers with attached ordinals, and the `RELEASE` alias were
+checked against Maven 3.9.15 `ComparableVersion`. A dot before the qualifier
+combined with a hyphen before its ordinal, as in `2.0.rc-1`, is indeterminate
+even with a trailing suffix because normalization can change Maven's ordering.
+Maven strings over 512 characters, constraints,
 wildcards, placeholders, and qualifier forms outside this subset are
 indeterminate. An unsupported listed version in a matching advisory leaves
 the group indeterminate. Comparison supports npm
