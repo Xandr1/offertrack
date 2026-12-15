@@ -26,19 +26,6 @@ echo "Running frontend unit tests..."
 pnpm --filter web run test
 
 echo "Running AI service lint and tests..."
-(
-  cd apps/ai-service
-  python -m pip install --upgrade "pip==26.1.2"
-  if uname -s | grep -qiE '^(MINGW|MSYS|CYGWIN)'; then
-    python -m pip install --editable ".[test]"
-  else
-    sha256sum --check pylock.test.toml.sha256
-    python -m pip install --requirement pylock.test.toml
-  fi
-  python -m ruff check .
-  python -m ruff format --check .
-  python -m pyright
-  python -m pytest
-)
+bash scripts/test-ai-service.sh
 
 echo "All tests/checks passed."
