@@ -506,10 +506,14 @@ class OsvWorkflowContractTest(unittest.TestCase):
 
         python = '"$RUNNER_TEMP/osv-evaluator/bin/python"'
         self.assertIn('python -m venv "$RUNNER_TEMP/osv-evaluator"', command_lines(isolate))
-        pip = next(line for line in command_lines(isolate) if "-m pip" in line)
-        self.assertTrue(pip.startswith(python + " -m pip "))
-        for required in ("install", "--only-binary=:all:", "--require-hashes", "-r scripts/osv/requirements.txt"):
-            self.assertIn(required, pip)
+        pip_install, evaluator_install = (line for line in command_lines(isolate) if "-m pip" in line)
+        for command, requirements in (
+            (pip_install, "apps/ai-service/requirements-pip.txt"),
+            (evaluator_install, "scripts/osv/requirements.txt"),
+        ):
+            self.assertTrue(command.startswith(python + " -m pip "))
+            for required in ("install", "--only-binary=:all:", "--require-hashes", f"-r {requirements}"):
+                self.assertIn(required, command)
         self.assertIn(f"{python} scripts/osv/tests/test-evaluate-results.py", command_lines(policy_tests))
         self.assertEqual("apps/core-api", maven["working-directory"])
         tree = " ".join(command_lines(maven))

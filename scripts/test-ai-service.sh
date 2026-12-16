@@ -4,7 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../apps/ai-service"
 
-python -m pip install --upgrade "pip==26.1.2"
+python -m pip install --requirement requirements-pip.txt
 
 # The committed test lock targets Linux and Python 3.11.
 if uname -s | grep -qiE '^(MINGW|MSYS|CYGWIN)'; then

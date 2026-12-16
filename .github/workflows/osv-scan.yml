@@ -31,6 +31,8 @@ jobs:
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/osv-evaluator"
           "$RUNNER_TEMP/osv-evaluator/bin/python" -m pip --disable-pip-version-check install \
+            --only-binary=:all: --require-hashes -r apps/ai-service/requirements-pip.txt
+          "$RUNNER_TEMP/osv-evaluator/bin/python" -m pip --disable-pip-version-check install \
             --only-binary=:all: --require-hashes -r scripts/osv/requirements.txt
 
       - name: Setup Java

@@ -264,7 +264,7 @@ cd apps/core-api
 
 cd apps/ai-service
 sha256sum --check pylock.test.toml.sha256
-python -m pip install --upgrade "pip==26.1.2"
+python -m pip install --requirement requirements-pip.txt
 python -m pip install --requirement pylock.test.toml
 python -m ruff check .
 python -m ruff format --check .

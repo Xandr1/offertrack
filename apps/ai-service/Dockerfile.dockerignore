@@ -6,6 +6,7 @@
 !pyproject.toml
 !pylock.toml
 !pylock.toml.sha256
+!requirements-pip.txt
 !app/
 !app/**
 
