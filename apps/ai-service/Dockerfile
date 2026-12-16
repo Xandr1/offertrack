@@ -11,10 +11,10 @@ WORKDIR /build
 
 RUN python -m venv /opt/venv
 
-COPY pyproject.toml pylock.toml pylock.toml.sha256 ./
+COPY pyproject.toml pylock.toml pylock.toml.sha256 requirements-pip.txt ./
 
 RUN sha256sum --check pylock.toml.sha256 \
-    && /opt/venv/bin/python -m pip install --upgrade "pip==26.1.2" \
+    && /opt/venv/bin/python -m pip install --requirement requirements-pip.txt \
     && /opt/venv/bin/python -m pip install --requirement pylock.toml \
     && /opt/venv/bin/python -m pip uninstall --yes setuptools wheel \
     && /opt/venv/bin/python -m pip uninstall --yes pip

@@ -47,14 +47,16 @@ See the [OSV range specification](https://ossf.github.io/osv-schema/#affectedran
 
 ### Local evaluator setup
 
-From the repository root, create a dedicated Python 3.11 environment and install
-the wheel pins and hashes from `scripts/osv/requirements.txt`. The workflow
-contract tests use `ruamel.yaml` in safe YAML 1.2 mode. The evaluator itself uses
-the comparator wheels.
+From the repository root, create a dedicated Python 3.11 environment, install
+the shared pip pin, then install the wheel pins and hashes from
+`scripts/osv/requirements.txt`. The workflow contract tests use `ruamel.yaml`
+in safe YAML 1.2 mode. The evaluator itself uses the comparator wheels.
 
 ```bash
 evaluator_env="$(mktemp -d)"
 python3.11 -m venv "$evaluator_env"
+"$evaluator_env/bin/python" -m pip --disable-pip-version-check install \
+  --only-binary=:all: --require-hashes -r apps/ai-service/requirements-pip.txt
 "$evaluator_env/bin/python" -m pip --disable-pip-version-check install \
   --only-binary=:all: --require-hashes -r scripts/osv/requirements.txt
 PATH="" "$evaluator_env/bin/python" scripts/osv/tests/test-evaluate-results.py
@@ -237,8 +239,9 @@ ignore or severity-threshold change accompanies this migration.
 
 ## Python lock generation
 
-The Python locks target Linux and Python 3.11 and are generated with pinned
-`pip==26.1.2`:
+The Python locks target Linux and Python 3.11. The lock generator, local AI
+service scripts, CI, and Docker builds use the pip version and wheel hash in
+`apps/ai-service/requirements-pip.txt`.
 
 ```bash
 cd apps/ai-service
@@ -252,7 +255,7 @@ lock. A lock-regeneration change must commit both locks and both manifests.
 
 Ordinary pull-request CI does not regenerate locks or resolve a new graph
 against live PyPI. It verifies both committed manifests with `sha256sum
---check`, installs pinned `pip==26.1.2`, and installs third-party test
+--check`, installs the pinned pip version, and installs third-party test
 dependencies from the committed `pylock.test.toml`. Because each manifest also
 covers `pyproject.toml`, changing the project dependency inputs without
 regenerating the corresponding locks fails these checks. The production image

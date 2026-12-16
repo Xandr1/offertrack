@@ -30,9 +30,7 @@ def main() -> None:
     expected_project = {"name": LOCAL_PROJECT_NAME, "directory": {"path": "."}}
 
     if local_projects != [expected_project] or lock_text.count(LOCAL_PROJECT_STANZA) != 1:
-        raise SystemExit(
-            "Expected exactly one pip 26.1.2 local offertrack-ai-service directory stanza."
-        )
+        raise SystemExit("Expected exactly one local offertrack-ai-service directory stanza.")
 
     dependency_lock = lock_text.replace(LOCAL_PROJECT_STANZA, "")
     if any(

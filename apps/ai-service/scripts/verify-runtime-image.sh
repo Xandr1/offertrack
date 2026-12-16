@@ -32,6 +32,7 @@ cp -- \
   pyproject.toml \
   pylock.toml \
   pylock.toml.sha256 \
+  requirements-pip.txt \
   "$BUILD_CONTEXT/"
 mkdir -p "$BUILD_CONTEXT/app"
 tracked_app_file_count=0

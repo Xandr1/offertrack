@@ -798,7 +798,7 @@ class CIContractTest(unittest.TestCase):
 
         self.assertEqual(1, job.count("sha256sum --check pylock.toml.sha256"))
         self.assertEqual(1, job.count("sha256sum --check pylock.test.toml.sha256"))
-        self.assertIn('python -m pip install --upgrade "pip==26.1.2"', job)
+        self.assertIn("python -m pip install --requirement requirements-pip.txt", job)
         self.assertIn(
             "python -m pip install --requirement pylock.test.toml", job
         )
