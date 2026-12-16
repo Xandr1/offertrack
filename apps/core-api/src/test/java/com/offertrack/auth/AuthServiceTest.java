@@ -143,6 +143,25 @@ class AuthServiceTest {
   }
 
   @Test
+  void resetChecksLockedPasswordHashBeforeRevokingSessionsOrMutatingTokens() {
+    String token = "reset-token";
+    when(tokens.findUser(token, AuthTokenPurpose.PASSWORD_RESET)).thenReturn(USER_ID);
+    when(users.lockById(USER_ID))
+        .thenReturn(
+            Optional.of(new User(USER_ID, "user@example.com", null, "User", NOW, NOW, NOW)));
+
+    assertThatThrownBy(() -> service.resetPassword(new ResetPasswordRequest(token, "NewPassword1")))
+        .isInstanceOf(InvalidAuthTokenException.class);
+
+    var order = inOrder(tokens, passwords, users);
+    order.verify(tokens).findUser(token, AuthTokenPurpose.PASSWORD_RESET);
+    order.verify(passwords).hash("NewPassword1");
+    order.verify(users).lockById(USER_ID);
+    verifyNoMoreInteractions(tokens, users);
+    verifyNoInteractions(sessions, identities, mail);
+  }
+
+  @Test
   void subjectBoundRejectsRatherThanTruncates() {
     assertThat(new GoogleIdentity("a".repeat(255), null, null, false).subject()).hasSize(255);
     for (String value : new String[] {"", " ", "a".repeat(256), "ż", "\u0000"}) {

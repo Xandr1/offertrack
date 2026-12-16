@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -24,6 +25,7 @@ import com.offertrack.auth.AuthService;
 import com.offertrack.auth.AuthTokenPurpose;
 import com.offertrack.auth.AuthTokenService;
 import com.offertrack.auth.CookieService;
+import com.offertrack.auth.GoogleIdentity;
 import com.offertrack.auth.PasswordService;
 import com.offertrack.ratelimit.RateLimitExceededException;
 import com.offertrack.ratelimit.RateLimitGuard;
@@ -47,6 +49,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -57,7 +60,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 @SpringBootTest(properties = "management.health.mail.enabled=false")
-@AutoConfigureMockMvc
+@AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(TestcontainersConfiguration.class)
 class AuthFlowIntegrationTest {
   private static final String PASSWORD = "Password1";
@@ -504,27 +507,41 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
-  void forgotPasswordReturnsGenericResponseForUnknownEmail() throws Exception {
-    mockMvc
-        .perform(
-            post("/auth/password/forgot")
-                .with(csrf())
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(forgotPasswordJson("unknown@example.com")))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$.ok").value(true));
+  void forgotPasswordReturnsGenericResponseWithoutChangingTokensForUnknownOrPasswordlessAccounts()
+      throws Exception {
+    var googleUser =
+        authService
+            .loginWithGoogle(new GoogleIdentity("forgot-subject", "google@example.com", null, true))
+            .response()
+            .user();
+    var legacyUser =
+        userRepository
+            .insertVerifiedOAuthUserIfAbsent("legacy@example.com", "Legacy", OffsetDateTime.now())
+            .orElseThrow();
+    authTokenService.createPasswordResetToken(googleUser.id());
+    authTokenService.createPasswordResetToken(legacyUser.id());
 
-    assertThat(
-            dsl.fetchCount(
-                USER_AUTH_TOKENS,
-                USER_AUTH_TOKENS.PURPOSE.eq(AuthTokenPurpose.PASSWORD_RESET.value())))
-        .isZero();
+    for (String email : List.of("GOOGLE@example.com", legacyUser.email(), "unknown@example.com")) {
+      mockMvc
+          .perform(
+              post("/auth/password/forgot")
+                  .with(csrf())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(forgotPasswordJson(email)))
+          .andExpect(status().isOk())
+          .andExpect(content().string("{\"ok\":true}"));
+    }
+
+    assertThat(dsl.fetchCount(USER_AUTH_TOKENS)).isEqualTo(2);
+    assertThat(countActivePasswordResetTokens(googleUser.id())).isEqualTo(1);
+    assertThat(countActivePasswordResetTokens(legacyUser.id())).isEqualTo(1);
     verifyNoInteractions(mailSender);
   }
 
   @Test
-  void forgotPasswordConsumesExistingResetTokensCreatesNewTokenAndSendsEmail() throws Exception {
-    User user = createUnverifiedUser("forgot@example.com");
+  void forgotPasswordReplacesOutstandingTokenAndSendsEmailForMixedAccount() throws Exception {
+    User user = createVerifiedUser("forgot@example.com");
+    authService.loginWithGoogle(new GoogleIdentity("mixed-subject", user.email(), null, true));
     authTokenService.createPasswordResetToken(user.id());
 
     mockMvc
@@ -628,27 +645,22 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
-  void resetPasswordSetsHashForUserWithoutPasswordHashAndAllowsNewPasswordLogin() throws Exception {
-    User user = createVerifiedUser("reset-null-hash@example.com");
-    setPasswordHash(user.id(), null);
+  void resetPasswordRejectsOutstandingTokenForLegacyPasswordlessUser() throws Exception {
+    User user =
+        userRepository
+            .insertVerifiedOAuthUserIfAbsent(
+                "reset-null-hash@example.com", "Legacy", OffsetDateTime.now())
+            .orElseThrow();
     String token = authTokenService.createPasswordResetToken(user.id());
 
-    resetPasswordViaApi(token, NEW_PASSWORD);
+    expectInvalidPasswordResetToken(token);
 
-    User updatedUser = userRepository.findByEmail("reset-null-hash@example.com").orElseThrow();
-    assertThat(updatedUser.emailVerifiedAt()).isNotNull();
-    assertThat(updatedUser.passwordHash()).isNotNull();
-    assertThat(passwordService.matches(NEW_PASSWORD, updatedUser.passwordHash())).isTrue();
-
-    mockMvc
-        .perform(
-            post("/auth/login")
-                .with(csrf())
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("reset-null-hash@example.com", NEW_PASSWORD)))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$.user.email").value("reset-null-hash@example.com"))
-        .andExpect(cookie().exists(CookieService.ACCESS_TOKEN_COOKIE_NAME));
+    assertThat(userRepository.findById(user.id()).orElseThrow().equals(user))
+        .as("legacy user row is unchanged")
+        .isTrue();
+    assertThat(countPasswordResetTokens(user.id())).isEqualTo(1);
+    assertThat(countActivePasswordResetTokens(user.id())).isEqualTo(1);
+    verifyNoInteractions(mailSender);
   }
 
   @Test

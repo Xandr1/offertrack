@@ -104,6 +104,26 @@ PostgreSQL negative-path diagnostics for prohibited values. Static tests cannot
 prove deployed forwarding, TLS, Google configuration, or browser cookie policy.
 Record live results separately from local and CI evidence.
 
+## Password recovery
+
+Password recovery replaces an existing local credential. Core checks for a
+stored password hash under the user lock when issuing and consuming reset
+tokens. A verified account with both a password and a Google identity can
+still use either sign-in method. Existing local email verification requirements
+continue to apply.
+
+Forgot-password returns the same HTTP 200 response for unknown addresses and
+accounts without a local password. Neither receives reset mail. Eligible mail
+delivery is synchronous, so response times can differ. An outstanding reset
+link for an account without a password returns `INVALID_AUTH_TOKEN` and leaves
+the account and its sessions intact.
+
+A successful reset invalidates all outstanding reset links and revokes all
+existing sessions, including Google sessions. Users sign in again after reset.
+Google-only users must recover access through Google. An older passwordless
+account without a linked subject still depends on Google's verified email for
+its first link. Access to the mailbox alone cannot add an OfferTrack password.
+
 ## Staging recovery
 
 On failed rollout or acceptance, keep or restore maintenance. Preserve additive
