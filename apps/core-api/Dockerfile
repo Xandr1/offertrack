@@ -2,14 +2,14 @@
 
 FROM eclipse-temurin:25.0.4.1_1-jre-alpine-3.23@sha256:d14b5b3cb1464cdbf81e0b8a0a6f45f308dcf08d8aea97934569f1237a167ded
 
-RUN apk add --no-cache \
-        brotli-libs=1.2.1-r0 \
-        libcrypto3=3.5.9-r0 \
-        libexpat=2.8.5-r0 \
-        libssl3=3.5.9-r0 \
-        openssl=3.5.9-r0 \
-        p11-kit=0.26.2-r0 \
-        p11-kit-trust=0.26.2-r0 \
+RUN apk add --no-cache --upgrade \
+        'brotli-libs>=1.2.1-r0' \
+        'libcrypto3>=3.5.10-r0' \
+        'libexpat>=2.8.5-r0' \
+        'libssl3>=3.5.10-r0' \
+        'openssl>=3.5.10-r0' \
+        'p11-kit>=0.26.2-r0' \
+        'p11-kit-trust>=0.26.2-r0' \
     && addgroup -S -g 10001 offertrack \
     && adduser -S -D -H -u 10001 -G offertrack offertrack
 

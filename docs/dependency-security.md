@@ -222,15 +222,20 @@ document fixes in 11.0.25; 11.0.26 also addresses the subsequent HTTP/2 regressi
 `CVE-2026-86350`. Remove each override when a supported Boot 4.0 patch manages
 at least its fixed baseline and the Maven, smoke, and scan checks pass without it.
 
-The Core runtime image also pins Alpine's `libexpat=2.8.5-r0`, replacing
-2.8.4-r0 because Trivy reports the fixable HIGH `CVE-2026-93990`. This retains
-the current image policy: fixable CRITICAL blocks; fixable HIGH and unfixed
-HIGH/CRITICAL are reported without blocking. Scanner/report failures block.
-OpenSSL, libcrypto3, and libssl3 move together from 3.5.8-r0 to 3.5.9-r0,
-the available [Alpine 3.23 package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/openssl)
-and [upstream security patch](https://openssl-library.org/news/openssl-3.5-notes/);
-the repository no longer serves the previous exact package pin. All runtime
-package and base-image pins remain exact.
+The Core runtime image requires Alpine's `libexpat` at `2.8.5-r0` or later.
+The original update from `2.8.4-r0` addressed the fixable HIGH `CVE-2026-93990`
+reported by Trivy. OpenSSL, `libcrypto3`, and `libssl3` previously moved together
+from `3.5.8-r0` to `3.5.9-r0` after the Alpine 3.23 repository replaced the prior
+revision with the upstream security update. See the [Alpine package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/openssl)
+and [OpenSSL release notes](https://openssl-library.org/news/openssl-3.5-notes/).
+
+Those three packages now require `3.5.10-r0` or later. Core uses minimums for
+all seven [targeted Alpine packages](container-images.md#container-vulnerability-policy).
+Exact package pins can fail when the configured repositories replace older
+revisions. A fresh build of the same commit can resolve newer signed packages
+that satisfy the minimums while keeping the Temurin base digest fixed. Scan the
+resulting image. Fixable CRITICAL findings and scanner or report failures block.
+Fixable HIGH and unfixed HIGH/CRITICAL findings remain visible without blocking.
 
 JJWT 0.13.0 and Google Auth
 1.51.0 remain explicit application dependencies not managed by Boot. Source OSV
