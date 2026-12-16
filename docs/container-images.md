@@ -233,14 +233,29 @@ service continues to use `SERVER_PORT=18080`.
 
 ## Container vulnerability policy
 
-Core retains its digest-pinned Temurin/Alpine base and explicitly installs
-`brotli-libs=1.2.1-r0` from Alpine 3.23, replacing the inherited vulnerable
-1.2.0-r0 package for `CVE-2026-111497`. The exact package pin follows the existing
-runtime-package pattern; no base digest or severity policy is changed. See the
-[Alpine package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/brotli-libs)
+Core uses a digest-pinned Temurin 25 JRE on Alpine 3.23. The runtime build runs
+`apk add --no-cache --upgrade` with shell-quoted `>=` constraints for the
+packages below.
+
+| Packages | Minimum version |
+| --- | --- |
+| `brotli-libs` | `1.2.1-r0` |
+| `libcrypto3`, `libssl3`, `openssl` | `3.5.10-r0` |
+| `libexpat` | `2.8.5-r0` |
+| `p11-kit`, `p11-kit-trust` | `0.26.2-r0` |
+
+The Brotli minimum preserves the fix for `CVE-2026-111497`, which affected
+the inherited `1.2.0-r0` package. See the [Alpine package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/brotli-libs)
 and [security tracker](https://security.alpinelinux.org/vuln/CVE-2026-111497).
-Rebuild Core and scan the actual final image with the policy below; the Dockerfile
-pin alone is not evidence that a current scan has no fixable Critical findings.
+
+Alpine's package repositories can replace older revisions with newer ones.
+An exact pin can fail a build that needs to fetch a revision the repository
+no longer serves.
+The targeted install uses the base image's configured Alpine 3.23 repositories
+and package signature checks. It fails if any minimum cannot be satisfied.
+When the install layer runs on a fresh build of the same commit, it can resolve
+newer packages even though the base digest is fixed. Scan the actual final
+image with the policy below.
 
 CI independently scans each exact local image with Trivy 0.70.0. Scans cover OS
 and library vulnerabilities at HIGH and CRITICAL severity, include unfixed

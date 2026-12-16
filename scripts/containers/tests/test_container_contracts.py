@@ -177,20 +177,40 @@ class ImageContractTest(unittest.TestCase):
             dockerfile,
         )
         self.assertIn("ENV SERVER_PORT=8080", dockerfile)
-        for fixed_package in (
-            "brotli-libs=1.2.1-r0",
-            "libcrypto3=3.5.9-r0",
-            "libexpat=2.8.5-r0",
-            "libssl3=3.5.9-r0",
-            "openssl=3.5.9-r0",
-            "p11-kit=0.26.2-r0",
-            "p11-kit-trust=0.26.2-r0",
-        ):
-            self.assertIn(fixed_package, dockerfile)
         self.assertIn("USER 10001:10001", dockerfile)
         self.assertIn('ENTRYPOINT ["java", "-jar", "/app/app.jar"]', dockerfile)
         self.assertNotIn("mvn", dockerfile.lower())
         self.assertNotIn("jdk", dockerfile.lower())
+
+    def test_core_installs_quoted_alpine_package_minimums(self) -> None:
+        dockerfile = read("apps/core-api/Dockerfile")
+        # Docker skips full-line comments and joins continued lines before running the shell.
+        instructions = re.sub(r"(?m)^[ \t]*#[^\n]*\n", "", dockerfile)
+        instructions = re.sub(r"\\[ \t]*\n", "", instructions)
+        installs = re.findall(
+            r"(?m)^[ \t]*(?i:RUN)[ \t]+apk[ \t]+add[ \t]+([^&\n]+)&&", instructions
+        )
+        self.assertEqual(1, len(installs), "Expected one chained RUN starting with apk add")
+
+        # Keep the quotes so an unquoted > is rejected even when the version matches.
+        arguments = [
+            f"'{argument[1:-1]}'" if argument[0] == argument[-1] == '"' else argument
+            for argument in installs[0].split()
+        ]
+        self.assertCountEqual(
+            (
+                "--no-cache",
+                "--upgrade",
+                "'brotli-libs>=1.2.1-r0'",
+                "'libcrypto3>=3.5.10-r0'",
+                "'libexpat>=2.8.5-r0'",
+                "'libssl3>=3.5.10-r0'",
+                "'openssl>=3.5.10-r0'",
+                "'p11-kit>=0.26.2-r0'",
+                "'p11-kit-trust>=0.26.2-r0'",
+            ),
+            arguments,
+        )
 
     def test_core_uses_boot_4_managed_security_dependencies(self) -> None:
         pom = read("apps/core-api/pom.xml")
