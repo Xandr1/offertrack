@@ -117,6 +117,7 @@ public class AuthService {
   public GenericSuccessResponse forgotPassword(ForgotPasswordRequest request) {
     userRepository
         .lockByEmail(normalizeEmail(request.email()))
+        .filter(user -> user.passwordHash() != null)
         .ifPresent(this::sendPasswordResetEmail);
     return new GenericSuccessResponse(true);
   }
@@ -124,7 +125,10 @@ public class AuthService {
   public GenericSuccessResponse resetPassword(ResetPasswordRequest request) {
     UUID userId = authTokenService.findUser(request.token(), AuthTokenPurpose.PASSWORD_RESET);
     String passwordHash = passwordService.hash(request.newPassword());
-    userRepository.lockById(userId).orElseThrow(InvalidAuthTokenException::new);
+    userRepository
+        .lockById(userId)
+        .filter(user -> user.passwordHash() != null)
+        .orElseThrow(InvalidAuthTokenException::new);
     // Session locks precede recovery-token writes, consistently with Google claiming.
     sessions.revokeAllLocked(userId, SessionRevocationReason.PASSWORD_RESET);
     authTokenService.consumePasswordResetToken(request.token());

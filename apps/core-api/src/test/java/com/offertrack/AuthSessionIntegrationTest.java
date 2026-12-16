@@ -1,6 +1,7 @@
 package com.offertrack;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.doAnswer;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -8,6 +9,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.offertrack.auth.*;
 import com.offertrack.auth.dto.*;
 import com.offertrack.ratelimit.RateLimitGuard;
+import com.offertrack.users.User;
 import com.offertrack.users.UserRepository;
 import jakarta.servlet.http.Cookie;
 import java.time.OffsetDateTime;
@@ -15,23 +17,28 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.web.server.ResponseStatusException;
 
 @SpringBootTest(properties = "management.health.mail.enabled=false")
-@AutoConfigureMockMvc
+@AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(TestcontainersConfiguration.class)
 class AuthSessionIntegrationTest {
   @Autowired AuthService auth;
   @Autowired AuthSessionService sessions;
-  @Autowired UserRepository users;
+  @MockitoSpyBean UserRepository users;
   @Autowired AuthTokenService recovery;
   @Autowired PasswordService passwords;
   @Autowired JwtService jwt;
@@ -52,6 +59,12 @@ class AuthSessionIntegrationTest {
 
   private AuthService.AuthResult google(String subject, String email) {
     return auth.loginWithGoogle(new GoogleIdentity(subject, email, "User", true));
+  }
+
+  private User verifiedPasswordUser(String email) {
+    var user = users.createUser(email, passwords.hash("Password1"), "User");
+    users.markEmailVerified(user.id(), OffsetDateTime.now());
+    return users.findById(user.id()).orElseThrow();
   }
 
   private UUID sessionId(SessionTokens tokens) {
@@ -120,10 +133,10 @@ class AuthSessionIntegrationTest {
 
   @Test
   void passwordAndGoogleCreateSessionsAndOrdinaryRequestsDoNotWriteActivity() throws Exception {
-    var first = google("subject", "owner@example.com");
-    String reset = recovery.createPasswordResetToken(first.response().user().id());
-    auth.resetPassword(new ResetPasswordRequest(reset, "Password1"));
-    var login = auth.login(new LoginRequest("owner@example.com", "Password1"));
+    var user = verifiedPasswordUser("owner@example.com");
+    var first = google("subject", user.email());
+    mvc.perform(get("/api/me").cookie(access(first.tokens()))).andExpect(status().isOk());
+    var login = auth.login(new LoginRequest(user.email(), "Password1"));
     UUID id = sessionId(login.tokens());
     var before =
         dsl.fetchOne(
@@ -286,17 +299,142 @@ class AuthSessionIntegrationTest {
 
   @Test
   void resetImmediatelyRevokesEveryIssuedAccessToken() throws Exception {
-    var first = google("subject", "owner@example.com");
-    var second = google("subject", "owner@example.com");
-    String token = recovery.createPasswordResetToken(first.response().user().id());
-    auth.resetPassword(new ResetPasswordRequest(token, "NewPassword1"));
-    for (var login : List.of(first, second)) {
+    var user = verifiedPasswordUser("owner@example.com");
+    var passwordLogin = auth.login(new LoginRequest(user.email(), "Password1"));
+    var googleLogin = google("subject", user.email());
+    assertThat(googleLogin.response().user().id().equals(user.id()))
+        .as("Google and password login resolve to the same user")
+        .isTrue();
+    String token = recovery.createPasswordResetToken(user.id());
+
+    mvc.perform(resetPasswordRequest(token))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.ok").value(true))
+        .andExpect(header().doesNotExist("Set-Cookie"));
+
+    for (var login : List.of(passwordLogin, googleLogin)) {
       mvc.perform(get("/api/me").cookie(access(login.tokens())))
           .andExpect(status().isUnauthorized());
       assertThat(sessions.refresh(login.tokens().refreshToken())).isEmpty();
     }
-    assertThat(auth.login(new LoginRequest("owner@example.com", "NewPassword1")).tokens())
-        .isNotNull();
+    assertThatThrownBy(() -> auth.login(new LoginRequest(user.email(), "Password1")))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            rejection -> assertThat(rejection.getStatusCode().value()).isEqualTo(401));
+    var newLogin = auth.login(new LoginRequest(user.email(), "NewPassword1"));
+    mvc.perform(get("/api/me").cookie(access(newLogin.tokens()))).andExpect(status().isOk());
+    var linkedLogin = auth.loginWithGoogle(new GoogleIdentity("subject", null, null, false));
+    assertThat(linkedLogin.response().user().id().equals(user.id()))
+        .as("Google subject remains linked to the same user")
+        .isTrue();
+    mvc.perform(get("/api/me").cookie(access(linkedLogin.tokens()))).andExpect(status().isOk());
+  }
+
+  @Test
+  void staleResetLinkLeavesGoogleOnlySessionAndIdentityUsable() throws Exception {
+    var login = google("subject", "owner@example.com");
+    UUID userId = login.response().user().id();
+    var before = users.findById(userId).orElseThrow();
+    String staleToken = recovery.createPasswordResetToken(userId);
+
+    mvc.perform(
+            resetPasswordRequest(staleToken)
+                .cookie(access(login.tokens()), refresh(login.tokens())))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.code").value("INVALID_AUTH_TOKEN"))
+        .andExpect(header().doesNotExist("Set-Cookie"));
+
+    assertThat(users.findById(userId).orElseThrow().equals(before))
+        .as("Google-only user row is unchanged")
+        .isTrue();
+    mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
+    mvc.perform(post("/auth/refresh").with(csrf()).cookie(refresh(login.tokens())))
+        .andExpect(status().isNoContent());
+    var linkedLogin = auth.loginWithGoogle(new GoogleIdentity("subject", null, null, false));
+    assertThat(linkedLogin.response().user().id().equals(userId))
+        .as("Google subject remains linked to the same user")
+        .isTrue();
+  }
+
+  @Test
+  void concurrentPasswordResetsWithTheSameTokenHaveOneWinner() throws Exception {
+    var user = verifiedPasswordUser("concurrent-reset@example.com");
+    String token = recovery.createPasswordResetToken(user.id());
+    var beforeUserLock = new CyclicBarrier(2);
+    doAnswer(
+            invocation -> {
+              // Both requests have discovered the token before either can lock the user.
+              beforeUserLock.await(5, TimeUnit.SECONDS);
+              return invocation.callRealMethod();
+            })
+        .when(users)
+        .lockById(user.id());
+
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var attempts =
+          Stream.of("NewPassword1", "NewPassword2")
+              .map(
+                  replacement ->
+                      pool.submit(
+                          () -> {
+                            try {
+                              auth.resetPassword(new ResetPasswordRequest(token, replacement));
+                              return true;
+                            } catch (InvalidAuthTokenException rejected) {
+                              return false;
+                            }
+                          }))
+              .toList();
+      boolean firstWon = attempts.get(0).get(15, TimeUnit.SECONDS);
+      boolean secondWon = attempts.get(1).get(15, TimeUnit.SECONDS);
+      assertThat(firstWon).isNotEqualTo(secondWon);
+      String hash = users.findById(user.id()).orElseThrow().passwordHash();
+      assertThat(passwords.matches("NewPassword1", hash)).isEqualTo(firstWon);
+      assertThat(passwords.matches("NewPassword2", hash)).isEqualTo(secondWon);
+    }
+  }
+
+  @Test
+  void failedPasswordResetCommitPreservesPasswordTokenAndSessions() throws Exception {
+    var user = verifiedPasswordUser("rollback-reset@example.com");
+    var passwordLogin = auth.login(new LoginRequest(user.email(), "Password1"));
+    var googleLogin = google("rollback-subject", user.email());
+    String token = recovery.createPasswordResetToken(user.id());
+    dsl.execute(
+        """
+        create function auth_test_reject_reset() returns trigger language plpgsql as
+        $$ begin raise exception 'synthetic transaction rejection'; end $$
+        """);
+    dsl.execute(
+        """
+        create constraint trigger auth_test_reject_reset after update on users
+        deferrable initially deferred for each row execute function auth_test_reject_reset()
+        """);
+    try {
+      mvc.perform(resetPasswordRequest(token))
+          .andExpect(status().is5xxServerError())
+          .andExpect(header().doesNotExist("Set-Cookie"));
+    } finally {
+      dsl.execute("drop trigger auth_test_reject_reset on users");
+      dsl.execute("drop function auth_test_reject_reset()");
+    }
+
+    assertThat(users.findById(user.id()).orElseThrow().passwordHash().equals(user.passwordHash()))
+        .as("original password hash survived the failed commit")
+        .isTrue();
+    for (var login : List.of(passwordLogin, googleLogin)) {
+      mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
+      assertThat(sessions.refresh(login.tokens().refreshToken()).isPresent()).isTrue();
+    }
+    // The failed commit also rolled back consumption of the reset credential.
+    mvc.perform(resetPasswordRequest(token)).andExpect(status().isOk());
+  }
+
+  private static MockHttpServletRequestBuilder resetPasswordRequest(String token) {
+    return post("/auth/password/reset")
+        .with(csrf())
+        .contentType("application/json")
+        .content("{\"token\":\"" + token + "\",\"newPassword\":\"NewPassword1\"}");
   }
 
   @Test
