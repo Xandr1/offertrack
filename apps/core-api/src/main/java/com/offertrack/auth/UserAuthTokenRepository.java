@@ -35,23 +35,26 @@ public class UserAuthTokenRepository {
     if (inserted != 1) throw new AuthServiceUnavailableException();
   }
 
-  public Optional<UUID> consumeActiveToken(
-      AuthTokenPurpose purpose, String tokenHash, OffsetDateTime consumedAt) {
+  public boolean consumeActiveToken(
+      UUID userId, AuthTokenPurpose purpose, String tokenHash, OffsetDateTime consumedAt) {
     return dsl.update(USER_AUTH_TOKENS)
-        .set(USER_AUTH_TOKENS.CONSUMED_AT, consumedAt)
-        .where(USER_AUTH_TOKENS.PURPOSE.eq(purpose.value()))
-        .and(USER_AUTH_TOKENS.TOKEN_HASH.eq(tokenHash))
-        .and(USER_AUTH_TOKENS.CONSUMED_AT.isNull())
-        .and(USER_AUTH_TOKENS.EXPIRES_AT.gt(consumedAt))
-        .returning(USER_AUTH_TOKENS.USER_ID)
-        .fetchOptional(record -> record.get(USER_AUTH_TOKENS.USER_ID));
+            .set(USER_AUTH_TOKENS.CONSUMED_AT, consumedAt)
+            .where(USER_AUTH_TOKENS.USER_ID.eq(userId))
+            .and(USER_AUTH_TOKENS.PURPOSE.eq(purpose.value()))
+            .and(USER_AUTH_TOKENS.TOKEN_HASH.eq(tokenHash))
+            .and(USER_AUTH_TOKENS.CONSUMED_AT.isNull())
+            .and(USER_AUTH_TOKENS.EXPIRES_AT.gt(consumedAt))
+            .execute()
+        == 1;
   }
 
-  public Optional<UUID> findUser(AuthTokenPurpose purpose, String hash) {
+  public Optional<UUID> findActiveUser(AuthTokenPurpose purpose, String hash, OffsetDateTime now) {
     return dsl.select(USER_AUTH_TOKENS.USER_ID)
         .from(USER_AUTH_TOKENS)
         .where(USER_AUTH_TOKENS.PURPOSE.eq(purpose.value()))
         .and(USER_AUTH_TOKENS.TOKEN_HASH.eq(hash))
+        .and(USER_AUTH_TOKENS.CONSUMED_AT.isNull())
+        .and(USER_AUTH_TOKENS.EXPIRES_AT.gt(now))
         .fetchOptional(USER_AUTH_TOKENS.USER_ID);
   }
 

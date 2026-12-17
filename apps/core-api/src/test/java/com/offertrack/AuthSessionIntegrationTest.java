@@ -1,7 +1,13 @@
 package com.offertrack;
 
+import static com.offertrack.jooq.generated.tables.AuthSessions.AUTH_SESSIONS;
+import static com.offertrack.jooq.generated.tables.UserAuthTokens.USER_AUTH_TOKENS;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -12,15 +18,20 @@ import com.offertrack.ratelimit.RateLimitGuard;
 import com.offertrack.users.User;
 import com.offertrack.users.UserRepository;
 import jakarta.servlet.http.Cookie;
+import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.stubbing.Answer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -30,6 +41,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 @SpringBootTest(properties = "management.health.mail.enabled=false")
@@ -40,6 +52,7 @@ class AuthSessionIntegrationTest {
   @Autowired AuthSessionService sessions;
   @MockitoSpyBean UserRepository users;
   @Autowired AuthTokenService recovery;
+  @Autowired UserIdentityRepository identities;
   @Autowired PasswordService passwords;
   @Autowired JwtService jwt;
   @Autowired AuthSessionCleanup cleanup;
@@ -47,6 +60,7 @@ class AuthSessionIntegrationTest {
   @Autowired MockMvc mvc;
   @Autowired org.springframework.transaction.PlatformTransactionManager transactionManager;
   @MockitoBean RateLimitGuard rateLimits;
+  @MockitoBean AuthEmailService mail;
 
   @BeforeEach
   void clean() {
@@ -92,10 +106,270 @@ class AuthSessionIntegrationTest {
         .isInstanceOf(RuntimeException.class);
     assertThatThrownBy(() -> auth.resetPassword(new ResetPasswordRequest(oldReset, "Attacker2")))
         .isInstanceOf(InvalidAuthTokenException.class);
-    assertThatThrownBy(() -> auth.verifyEmail(new VerifyEmailRequest(oldVerification)))
+    assertThatThrownBy(
+            () -> auth.verifyEmail(new VerifyEmailRequest(oldVerification, "NewPassword1", null)))
         .isInstanceOf(InvalidAuthTokenException.class);
+    assertThat(users.findById(victim.id()).orElseThrow().name()).isEqualTo("User");
     mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
   }
+
+  @Test
+  void differentValidVerificationLinksHaveOneWinner() throws Exception {
+    var pending = users.createUser("concurrent-verify@example.com", null, null);
+    var first =
+        new VerifyEmailRequest(
+            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", "First");
+    var second =
+        new VerifyEmailRequest(
+            recovery.createEmailVerificationToken(pending.id()), "NewPassword2", "Second");
+    var beforeUserLock = new CyclicBarrier(2);
+    doAnswer(
+            invocation -> {
+              beforeUserLock.await(5, TimeUnit.SECONDS);
+              return invocation.callRealMethod();
+            })
+        .when(users)
+        .lockById(pending.id());
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var firstResult = pool.submit(() -> tryVerification(first));
+      var secondResult = pool.submit(() -> tryVerification(second));
+      boolean firstWon = firstResult.get(15, TimeUnit.SECONDS);
+      assertThat(secondResult.get(15, TimeUnit.SECONDS)).isEqualTo(!firstWon);
+      var winner = firstWon ? first : second;
+      var loser = firstWon ? second : first;
+      User completed = users.findById(pending.id()).orElseThrow();
+      assertThat(completed.name()).isEqualTo(winner.name());
+      assertThat(completed.emailVerifiedAt()).isNotNull();
+      assertThat(passwords.matches(winner.newPassword(), completed.passwordHash())).isTrue();
+      assertThat(passwords.matches(loser.newPassword(), completed.passwordHash())).isFalse();
+      assertThat(unconsumedRecoveryLinks(pending.id())).isZero();
+      assertThat(dsl.fetchCount(AUTH_SESSIONS, AUTH_SESSIONS.USER_ID.eq(pending.id()))).isZero();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void completionAndGoogleClaimFollowUserLockOrder(boolean verificationFirst) throws Exception {
+    var pending =
+        users.createUser(
+            "google-race@example.com", passwords.hash("LegacyPassword1"), "Legacy name");
+    var verification =
+        new VerifyEmailRequest(
+            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", "Verified name");
+    recovery.createPasswordResetToken(pending.id());
+    Callable<Boolean> complete = () -> tryVerification(verification);
+    Callable<AuthService.AuthResult> claim = () -> google("racing-owner", pending.email());
+    Boolean completed;
+    AuthService.AuthResult googleLogin;
+    if (verificationFirst) {
+      var results = raceInUserLockOrder(pending, complete, claim);
+      completed = results.first();
+      googleLogin = results.second();
+    } else {
+      var results = raceInUserLockOrder(pending, claim, complete);
+      completed = results.second();
+      googleLogin = results.first();
+    }
+
+    assertThat(completed).isEqualTo(verificationFirst);
+    User after = users.findById(pending.id()).orElseThrow();
+    assertThat(after.emailVerifiedAt()).isNotNull();
+    assertThat(after.name()).isEqualTo(verificationFirst ? "Verified name" : "User");
+    assertThat(unconsumedRecoveryLinks(pending.id())).isZero();
+    mvc.perform(get("/api/me").cookie(access(googleLogin.tokens()))).andExpect(status().isOk());
+    assertThat(identities.findGoogleUser("racing-owner")).contains(pending.id());
+    assertLoginRejected(pending.email(), "LegacyPassword1");
+    if (verificationFirst) {
+      var localLogin = auth.login(new LoginRequest(pending.email(), verification.newPassword()));
+      mvc.perform(get("/api/me").cookie(access(localLogin.tokens()))).andExpect(status().isOk());
+    } else {
+      assertThat(after.passwordHash()).isNull();
+      assertLoginRejected(pending.email(), verification.newPassword());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void completionAndResendFollowUserLockOrder(boolean verificationFirst) throws Exception {
+    var pending = users.createUser("resend-race@example.com", null, null);
+    var verification =
+        new VerifyEmailRequest(
+            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", null);
+    Callable<Boolean> complete = () -> tryVerification(verification);
+    Callable<GenericSuccessResponse> resend =
+        () -> auth.resendVerificationEmail(new ResendVerificationRequest(pending.email()));
+    if (verificationFirst) {
+      var results = raceInUserLockOrder(pending, complete, resend);
+      assertThat(results.first()).isTrue();
+      assertThat(results.second().ok()).isTrue();
+      verifyNoInteractions(mail);
+    } else {
+      var results = raceInUserLockOrder(pending, resend, complete);
+      assertThat(results.first().ok()).isTrue();
+      assertThat(results.second()).isTrue();
+      verify(mail).sendVerificationEmail(eq(pending), any());
+    }
+    assertThat(unconsumedRecoveryLinks(pending.id())).isZero();
+    var login = auth.login(new LoginRequest(pending.email(), verification.newPassword()));
+    mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void staleResetCannotTakeOverCompletionRegardlessOfLockOrder(boolean verificationFirst)
+      throws Exception {
+    var pending =
+        users.createUser(
+            "reset-race@example.com", passwords.hash("LegacyPassword1"), "Legacy name");
+    var verification =
+        new VerifyEmailRequest(
+            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", "New name");
+    String staleToken = recovery.createPasswordResetToken(pending.id());
+    Callable<Boolean> complete = () -> tryVerification(verification);
+    Callable<Boolean> reset =
+        () -> {
+          try {
+            auth.resetPassword(new ResetPasswordRequest(staleToken, "StalePassword1"));
+            return true;
+          } catch (InvalidAuthTokenException rejected) {
+            return false;
+          }
+        };
+    var results =
+        verificationFirst
+            ? raceInUserLockOrder(pending, complete, reset)
+            : raceInUserLockOrder(pending, reset, complete);
+    assertThat(results.first()).isEqualTo(verificationFirst);
+    assertThat(results.second()).isEqualTo(!verificationFirst);
+    assertThat(unconsumedRecoveryLinks(pending.id())).isZero();
+    assertThat(users.findById(pending.id()).orElseThrow().name()).isEqualTo("New name");
+    assertLoginRejected(pending.email(), "StalePassword1");
+    var login = auth.login(new LoginRequest(pending.email(), verification.newPassword()));
+    mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
+  }
+
+  @Test
+  void completionRejectsPendingRowsWithAnIdentityOrActiveSession() throws Exception {
+    var withIdentity = users.createUser("identity@example.com", null, null);
+    assertThat(identities.linkGoogle(withIdentity.id(), "linked", OffsetDateTime.now())).isTrue();
+    var withSession = users.createUser("session@example.com", null, null);
+    var session =
+        new TransactionTemplate(transactionManager)
+            .execute(
+                status -> {
+                  users.lockById(withSession.id()).orElseThrow();
+                  return sessions.create(withSession.id());
+                });
+
+    for (User pending : List.of(withIdentity, withSession)) {
+      String token = recovery.createEmailVerificationToken(pending.id());
+      mvc.perform(verifyEmailRequest(token))
+          .andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.code").value("INVALID_AUTH_TOKEN"));
+      assertThat(unconsumedRecoveryLinks(pending.id())).isEqualTo(1);
+      assertThat(users.findById(pending.id()).orElseThrow().equals(pending)).isTrue();
+    }
+    assertThat(identities.findGoogleUser("linked")).contains(withIdentity.id());
+    mvc.perform(get("/api/me").cookie(access(session))).andExpect(status().isOk());
+  }
+
+  @Test
+  void deferredCommitFailureRollsBackCompletionAndAllTokenUpdates() throws Exception {
+    var pending =
+        users.createUser(
+            "verify-rollback@example.com", passwords.hash("LegacyPassword1"), "Legacy name");
+    String token = recovery.createEmailVerificationToken(pending.id());
+    recovery.createEmailVerificationToken(pending.id());
+    recovery.createPasswordResetToken(pending.id());
+    dsl.execute(
+        """
+        create function auth_test_reject_completion() returns trigger language plpgsql as
+        $$ begin raise sqlstate 'P0123' using message = 'synthetic completion rejection'; end $$
+        """);
+    dsl.execute(
+        """
+        create constraint trigger auth_test_reject_completion after update on users
+        deferrable initially deferred for each row execute function auth_test_reject_completion()
+        """);
+    try {
+      var result =
+          mvc.perform(verifyEmailRequest(token))
+              .andExpect(status().is5xxServerError())
+              .andExpect(header().doesNotExist("Set-Cookie"))
+              .andReturn();
+      assertThat(result.getResolvedException()).hasRootCauseInstanceOf(SQLException.class);
+      var cause =
+          (SQLException)
+              org.springframework.core.NestedExceptionUtils.getMostSpecificCause(
+                  result.getResolvedException());
+      assertThat(cause.getSQLState()).isEqualTo("P0123");
+    } finally {
+      dsl.execute("drop trigger auth_test_reject_completion on users");
+      dsl.execute("drop function auth_test_reject_completion()");
+    }
+    assertThat(users.findById(pending.id()).orElseThrow().equals(pending)).isTrue();
+    assertThat(unconsumedRecoveryLinks(pending.id())).isEqualTo(3);
+    mvc.perform(verifyEmailRequest(token)).andExpect(status().isOk());
+    assertThat(unconsumedRecoveryLinks(pending.id())).isZero();
+  }
+
+  private static MockHttpServletRequestBuilder verifyEmailRequest(String token) {
+    return post("/auth/email/verify")
+        .with(csrf())
+        .contentType("application/json")
+        .content("{\"token\":\"" + token + "\",\"newPassword\":\"NewPassword1\"}");
+  }
+
+  private int unconsumedRecoveryLinks(UUID userId) {
+    return dsl.fetchCount(
+        USER_AUTH_TOKENS,
+        USER_AUTH_TOKENS.USER_ID.eq(userId),
+        USER_AUTH_TOKENS.CONSUMED_AT.isNull());
+  }
+
+  private boolean tryVerification(VerifyEmailRequest request) {
+    try {
+      return auth.verifyEmail(request).verified();
+    } catch (InvalidAuthTokenException rejected) {
+      return false;
+    }
+  }
+
+  private void assertLoginRejected(String email, String password) {
+    assertThatThrownBy(() -> auth.login(new LoginRequest(email, password)))
+        .isInstanceOfSatisfying(
+            ResponseStatusException.class,
+            rejection -> assertThat(rejection.getStatusCode().value()).isEqualTo(401));
+  }
+
+  private <T, U> LockOrderResults<T, U> raceInUserLockOrder(
+      User user, Callable<T> firstOperation, Callable<U> secondOperation) throws Exception {
+    var firstLock = new AtomicBoolean(true);
+    var firstHasLock = new CountDownLatch(1);
+    var secondAtLock = new CountDownLatch(1);
+    Answer<Object> coordinate =
+        invocation -> {
+          if (firstLock.getAndSet(false)) {
+            Object locked = invocation.callRealMethod();
+            firstHasLock.countDown();
+            assertThat(secondAtLock.await(5, TimeUnit.SECONDS)).isTrue();
+            return locked;
+          }
+          secondAtLock.countDown();
+          return invocation.callRealMethod();
+        };
+    doAnswer(coordinate).when(users).lockById(user.id());
+    doAnswer(coordinate).when(users).lockByEmail(user.email());
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      Future<T> first = pool.submit(firstOperation);
+      assertThat(firstHasLock.await(5, TimeUnit.SECONDS)).isTrue();
+      Future<U> second = pool.submit(secondOperation);
+      return new LockOrderResults<>(
+          first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+    }
+  }
+
+  private record LockOrderResults<T, U>(T first, U second) {}
 
   @Test
   void linkedSubjectNeverMovesWithChangedEmail() {

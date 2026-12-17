@@ -55,13 +55,13 @@ class AuthServiceTest {
   @Test
   void unverifiedClaimClearsPasswordInvalidatesTokensAndSessions() {
     when(users.lockByEmail("user@example.com")).thenReturn(Optional.of(user(false)));
-    when(users.claimUnverified(USER_ID, NOW))
-        .thenReturn(new User(USER_ID, "user@example.com", null, "User", NOW, NOW, NOW));
+    when(users.claimUnverified(USER_ID, "Google User", NOW))
+        .thenReturn(new User(USER_ID, "user@example.com", null, "Google User", NOW, NOW, NOW));
     when(identities.linkGoogle(USER_ID, "subject", NOW)).thenReturn(true);
     service.loginWithGoogle(
         new GoogleIdentity("subject", " USER@example.com ", "Google User", true));
     var order = inOrder(users, sessions, tokens, identities);
-    order.verify(users).claimUnverified(USER_ID, NOW);
+    order.verify(users).claimUnverified(USER_ID, "Google User", NOW);
     order.verify(sessions).revokeAllLocked(USER_ID, SessionRevocationReason.OAUTH_ACCOUNT_CLAIM);
     order.verify(tokens).consumeAllForUser(USER_ID);
     order.verify(identities).linkGoogle(USER_ID, "subject", NOW);
@@ -77,7 +77,7 @@ class AuthServiceTest {
                 service.loginWithGoogle(
                     new GoogleIdentity("other", "user@example.com", null, true)))
         .isInstanceOf(AuthenticationRequiredException.class);
-    verify(users, never()).claimUnverified(any(), any());
+    verify(users, never()).claimUnverified(any(), any(), any());
     verifyNoInteractions(sessions);
   }
 
@@ -159,6 +159,40 @@ class AuthServiceTest {
     order.verify(users).lockById(USER_ID);
     verifyNoMoreInteractions(tokens, users);
     verifyNoInteractions(sessions, identities, mail);
+  }
+
+  @Test
+  void verificationDiscoversOwnerThenHashesBeforeLockingAndWriting() {
+    String token = "verification-token";
+    when(tokens.findUser(token, AuthTokenPurpose.EMAIL_VERIFICATION)).thenReturn(USER_ID);
+    when(passwords.hash("NewPassword1")).thenReturn("replacement-hash");
+    when(users.lockById(USER_ID)).thenReturn(Optional.of(user(false)));
+
+    assertThat(service.verifyEmail(new VerifyEmailRequest(token, "NewPassword1", null)).verified())
+        .isTrue();
+
+    var order = inOrder(tokens, passwords, users, identities, sessions);
+    order.verify(tokens).findUser(token, AuthTokenPurpose.EMAIL_VERIFICATION);
+    order.verify(passwords).hash("NewPassword1");
+    order.verify(users).lockById(USER_ID);
+    order.verify(identities).hasGoogleIdentity(USER_ID);
+    order.verify(sessions).hasActiveSessionLocked(USER_ID);
+    order.verify(tokens).consumeToken(USER_ID, token, AuthTokenPurpose.EMAIL_VERIFICATION, NOW);
+    order.verify(users).completeRegistration(USER_ID, "replacement-hash", null, NOW);
+    order.verify(tokens).consumeAllForUser(USER_ID);
+    verifyNoMoreInteractions(sessions);
+  }
+
+  @Test
+  void verificationRejectsUnknownTokenBeforeHashing() {
+    String token = "unknown";
+    when(tokens.findUser(token, AuthTokenPurpose.EMAIL_VERIFICATION))
+        .thenThrow(new InvalidAuthTokenException());
+
+    assertThatThrownBy(
+            () -> service.verifyEmail(new VerifyEmailRequest(token, "NewPassword1", null)))
+        .isInstanceOf(InvalidAuthTokenException.class);
+    verifyNoInteractions(passwords, users, identities, sessions, mail);
   }
 
   @Test

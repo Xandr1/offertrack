@@ -133,7 +133,9 @@ public class AuthController {
   }
 
   @PostMapping("/auth/email/verify")
-  public VerifyEmailResponse verifyEmail(@Valid @RequestBody VerifyEmailRequest request) {
+  public VerifyEmailResponse verifyEmail(
+      @Valid @RequestBody VerifyEmailRequest request, HttpServletRequest httpRequest) {
+    rateLimitGuard.checkEmailVerification(request.token(), httpRequest.getRemoteAddr());
     VerifyEmailResponse result = authService.verifyEmail(request);
     tokenCleanup.afterAuthOperation();
     return result;

@@ -559,6 +559,8 @@ class ProtectedConfigurationRulesTest {
           "registration-ip",
           "verification-resend-email",
           "verification-resend-ip",
+          "email-verification-token",
+          "email-verification-ip",
           "forgot-password-email",
           "forgot-password-ip",
           "reset-password-token",

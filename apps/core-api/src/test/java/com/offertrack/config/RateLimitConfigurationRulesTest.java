@@ -27,4 +27,23 @@ class RateLimitConfigurationRulesTest {
                     ProtectedConfigurationSnapshot.from(environment)))
         .hasMessageContaining("app.rate-limit.login-ip.window");
   }
+
+  @Test
+  void rejectsInvalidEmailVerificationPolicies() {
+    MockEnvironment environment = ProtectedConfigurationRulesTest.validEnvironment();
+    environment.withProperty("app.rate-limit.email-verification-token.max-attempts", "0");
+    assertThatThrownBy(
+            () ->
+                RateLimitConfigurationRules.validate(
+                    ProtectedConfigurationSnapshot.from(environment)))
+        .hasMessageContaining("app.rate-limit.email-verification-token.max-attempts");
+
+    environment.withProperty("app.rate-limit.email-verification-token.max-attempts", "10");
+    environment.withProperty("app.rate-limit.email-verification-ip.window", "999ms");
+    assertThatThrownBy(
+            () ->
+                RateLimitConfigurationRules.validate(
+                    ProtectedConfigurationSnapshot.from(environment)))
+        .hasMessageContaining("app.rate-limit.email-verification-ip.window");
+  }
 }

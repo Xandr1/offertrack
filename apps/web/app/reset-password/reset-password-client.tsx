@@ -11,20 +11,21 @@ import { buttonStyles, formStyles, pageStyles, textStyles } from "@/lib/styles";
 
 type ResetPasswordFormProps = {
   token: string;
+  isCurrent: () => boolean;
 };
 
 export const ResetPasswordClient = () => {
-  const { ready, token } = useRecoveryToken();
-  if (!ready) return <main className={pageStyles.centered}>Checking your reset link.</main>;
+  const { link, isCurrent } = useRecoveryToken();
+  if (!link) return <main className={pageStyles.centered}>Checking your reset link.</main>;
 
   return (
     <main className={pageStyles.centered}>
-      <ResetPasswordForm token={token} />
+      <ResetPasswordForm key={link.revision} token={link.token} isCurrent={isCurrent} />
     </main>
   );
 };
 
-export const ResetPasswordForm = ({ token }: ResetPasswordFormProps) => {
+const ResetPasswordForm = ({ token, isCurrent }: ResetPasswordFormProps) => {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -33,6 +34,7 @@ export const ResetPasswordForm = ({ token }: ResetPasswordFormProps) => {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!isCurrent()) return;
     setError(null);
 
     if (!token) {
@@ -49,11 +51,13 @@ export const ResetPasswordForm = ({ token }: ResetPasswordFormProps) => {
 
     try {
       await resetPassword({ token, newPassword });
-      setIsReset(true);
+      if (isCurrent()) setIsReset(true);
     } catch (requestError) {
-      setError(getPasswordValidationMessage(requestError, newPassword.length) ?? getRequestErrorMessage(requestError));
+      if (isCurrent()) {
+        setError(getPasswordValidationMessage(requestError, newPassword.length) ?? getRequestErrorMessage(requestError));
+      }
     } finally {
-      setIsSubmitting(false);
+      if (isCurrent()) setIsSubmitting(false);
     }
   }
 

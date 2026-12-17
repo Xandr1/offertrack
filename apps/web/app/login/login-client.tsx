@@ -83,7 +83,7 @@ export const LoginClient = () => {
 
     try {
       await resendVerificationEmail({ email });
-      setResendMessage("Another verification email has been sent.");
+      setResendMessage("If this address needs verification, you’ll receive another link.");
     } catch (requestError) {
       setResendError(getRequestErrorMessage(requestError));
     } finally {

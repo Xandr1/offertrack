@@ -1,35 +1,196 @@
 /** @jest-environment jsdom */
 import React, { StrictMode } from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { VerifyEmailClient } from "./verify-email-client";
-import { verifyEmail } from "@/lib/api";
+import { NetworkError, verifyEmail } from "@/lib/api";
 
 jest.mock("@/lib/api", () => ({
   ...jest.requireActual("@/lib/api"), verifyEmail: jest.fn(),
 }));
 const verify = jest.mocked(verifyEmail);
 const token = "a".repeat(43);
+const nextToken = "b".repeat(43);
+
+async function changeFragment(fragment: string) {
+  await act(async () => {
+    const changed = new Promise<void>(resolve => {
+      window.addEventListener("hashchange", () => resolve(), { once: true });
+    });
+    window.location.hash = fragment;
+    await changed;
+  });
+  expect(window.location.hash === "").toBe(true);
+}
+
+function enterCredentials(password: string, confirmation: string, name: string) {
+  fireEvent.change(screen.getByLabelText("New password"), { target: { value: password } });
+  fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: confirmation } });
+  fireEvent.change(screen.getByLabelText("Name (optional)"), { target: { value: name } });
+}
+
+function expectEmptyForm() {
+  for (const label of ["New password", "Confirm password", "Name (optional)"]) {
+    expect((screen.getByLabelText(label) as HTMLInputElement).value === "").toBe(true);
+  }
+  expect(screen.queryByRole("alert")).toBeNull();
+}
 
 beforeEach(() => { verify.mockReset(); });
-it("consumes a fragment once under React effect replay and removes it from the URL", async () => {
+
+it("clears the fragment and requires an explicit submit under effect replay", async () => {
   history.replaceState(null, "", "/verify-email#token=" + token);
-  verify.mockResolvedValue({ verified: true });
+  let finish!: (result: { verified: boolean }) => void;
+  verify.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   render(<StrictMode><VerifyEmailClient /></StrictMode>);
-  await screen.findByText("Email verified");
+  await screen.findByRole("heading", { name: "Set your password" });
   expect(location.hash).toBe("");
-  expect(verify).toHaveBeenCalledTimes(1);
-  expect(verify).toHaveBeenCalledWith({ token });
+  expect(verify).not.toHaveBeenCalled();
   expect(document.body.textContent).not.toContain(token);
+
+  fireEvent.change(screen.getByLabelText("New password"), { target: { value: "Password1" } });
+  fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: "Password1" } });
+  fireEvent.change(screen.getByLabelText("Name (optional)"), { target: { value: "New User" } });
+  const form = screen.getByRole("button", { name: "Verify email and set password" }).closest("form")!;
+  fireEvent.submit(form);
+  fireEvent.submit(form);
+  expect(verify).toHaveBeenCalledTimes(1);
+  expect(verify).toHaveBeenCalledWith({ token, newPassword: "Password1", name: "New User" });
+  await act(async () => finish({ verified: true }));
+  expect(screen.getByRole("heading", { name: "Email verified" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Sign in" }).getAttribute("href")).toBe("/login");
 });
+
+it("loses the in-memory token when the page loads again without a fragment", async () => {
+  history.replaceState(null, "", "/verify-email#token=" + token);
+  const first = render(<VerifyEmailClient />);
+  await screen.findByRole("heading", { name: "Set your password" });
+  first.unmount();
+  render(<VerifyEmailClient />);
+  await screen.findByRole("heading", { name: "Verification link missing" });
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("checks confirmation and allows another submit after a network error", async () => {
+  history.replaceState(null, "", "/verify-email#token=" + token);
+  verify.mockRejectedValueOnce(new NetworkError()).mockResolvedValueOnce({ verified: true });
+  render(<VerifyEmailClient />);
+  await screen.findByRole("heading", { name: "Set your password" });
+  fireEvent.change(screen.getByLabelText("New password"), { target: { value: "Password1" } });
+  fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: "Different1" } });
+  const submit = screen.getByRole("button", { name: "Verify email and set password" });
+  fireEvent.click(submit);
+  expect(screen.getByRole("alert").textContent).toBe("Passwords must match.");
+  expect(verify).not.toHaveBeenCalled();
+
+  fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: "Password1" } });
+  fireEvent.click(submit);
+  expect((await screen.findByRole("alert")).textContent).toMatch(/connect to the server/i);
+  fireEvent.click(submit);
+  await screen.findByRole("heading", { name: "Email verified" });
+  expect(verify).toHaveBeenCalledTimes(2);
+});
+
 it("rejects old query-format links without submitting their tokens", async () => {
   history.replaceState(null, "", "/verify-email?token=" + token);
   render(<VerifyEmailClient />);
   await screen.findByText("Verification link missing");
+  expect(screen.getByRole("link", { name: "Request a new verification link" }).getAttribute("href")).toBe("/register");
   expect(verify).not.toHaveBeenCalled();
 });
 it("keeps the initial parsing state separate from a missing link", async () => {
   history.replaceState(null, "", "/verify-email");
   render(<VerifyEmailClient />);
-  expect(screen.getByText("Verifying email")).toBeTruthy();
-  await waitFor(() => expect(screen.getByText("Verification link missing")).toBeTruthy());
+  expect(screen.getByText("Opening verification link")).toBeTruthy();
+  await screen.findByText("Verification link missing");
+});
+
+it("opens a new link on the mounted page and clears the previous link's form and success", async () => {
+  history.replaceState(null, "", "/verify-email");
+  verify.mockResolvedValue({ verified: true });
+  const queryClient = new QueryClient();
+  render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}><VerifyEmailClient /></QueryClientProvider>
+    </StrictMode>,
+  );
+  await screen.findByRole("heading", { name: "Verification link missing" });
+  await changeFragment("token=" + token);
+  enterCredentials("OldPassword1", "Mismatch1", "Old Name");
+  fireEvent.click(screen.getByRole("button", { name: "Verify email and set password" }));
+  expect(screen.getByRole("alert")).toBeTruthy();
+
+  await changeFragment("token=" + nextToken);
+  expectEmptyForm();
+  expect(verify).not.toHaveBeenCalled();
+  enterCredentials("NewPassword1", "NewPassword1", "New Name");
+  fireEvent.click(screen.getByRole("button", { name: "Verify email and set password" }));
+  await screen.findByRole("heading", { name: "Email verified" });
+  expect(verify).toHaveBeenCalledTimes(1);
+  const submitted = verify.mock.calls[0][0];
+  expect(submitted.token === nextToken && submitted.newPassword === "NewPassword1" &&
+    submitted.name === "New Name").toBe(true);
+
+  await changeFragment("token=" + token);
+  expectEmptyForm();
+  expect(verify).toHaveBeenCalledTimes(1);
+  const observed = [location.href, JSON.stringify(localStorage), JSON.stringify(sessionStorage),
+    JSON.stringify(queryClient.getQueryCache().getAll().map(query => query.queryKey))];
+  const values = [token, nextToken, "OldPassword1", "NewPassword1", "Old Name", "New Name"];
+  expect(observed.every(value => !values.some(secret => value.includes(secret)))).toBe(true);
+});
+
+it.each(["token=malformed", "token=" + token + "&token=" + nextToken])(
+  "discards the previous link after an invalid replacement (%#)",
+  async (replacement) => {
+    history.replaceState(null, "", "/verify-email#token=" + token);
+    render(<VerifyEmailClient />);
+    await screen.findByRole("heading", { name: "Set your password" });
+    enterCredentials("OldPassword1", "OldPassword1", "Old Name");
+    const oldForm = screen.getByRole("button", { name: "Verify email and set password" }).closest("form")!;
+
+    await act(async () => {
+      const changed = new Promise<void>(resolve => {
+        window.addEventListener("hashchange", () => resolve(), { once: true });
+      });
+      window.location.hash = replacement;
+      // The old form can receive a submit before the browser delivers hashchange.
+      fireEvent.submit(oldForm);
+      await changed;
+    });
+    await screen.findByRole("heading", { name: "Verification link missing" });
+    expect(window.location.hash === "").toBe(true);
+    expect(verify).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["success", "failure"])("ignores a late %s from a previous link", async (outcome) => {
+  history.replaceState(null, "", "/verify-email#token=" + token);
+  let resolveFirst!: (result: { verified: boolean }) => void;
+  let rejectFirst!: (error: Error) => void;
+  verify.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    resolveFirst = resolve;
+    rejectFirst = reject;
+  })).mockResolvedValueOnce({ verified: true });
+  render(<VerifyEmailClient />);
+  await screen.findByRole("heading", { name: "Set your password" });
+  enterCredentials("OldPassword1", "OldPassword1", "Old Name");
+  fireEvent.click(screen.getByRole("button", { name: "Verify email and set password" }));
+  expect(verify).toHaveBeenCalledTimes(1);
+
+  await changeFragment("token=" + nextToken);
+  expectEmptyForm();
+  enterCredentials("NewPassword1", "NewPassword1", "New Name");
+  await act(async () => {
+    if (outcome === "success") resolveFirst({ verified: true });
+    else rejectFirst(new NetworkError());
+  });
+  expect(screen.queryByRole("heading", { name: "Email verified" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Verify email and set password" }));
+  await screen.findByRole("heading", { name: "Email verified" });
+  expect(verify).toHaveBeenCalledTimes(2);
+  const submitted = verify.mock.calls[1][0];
+  expect(submitted.token === nextToken && submitted.newPassword === "NewPassword1" &&
+    submitted.name === "New Name").toBe(true);
 });

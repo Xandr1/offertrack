@@ -104,19 +104,66 @@ PostgreSQL negative-path diagnostics for prohibited values. Static tests cannot
 prove deployed forwarding, TLS, Google configuration, or browser cookie policy.
 Record live results separately from local and CI evidence.
 
+## Email-first registration cutover
+
+Deploy Core and Web together under maintenance. Keep both versions of the
+registration and verification endpoints behind maintenance until the matching
+Web and session-aware Core revisions are serving. Verify the matched revisions
+before reopening traffic. Clients with an old registration form can still
+submit an email, and Core discards their password and name. An old verification
+client that posts only a token gets HTTP 400 and leaves the link usable. Direct
+users to reload the current Web and reopen the original email link. An expired
+link can be replaced via **Resend verification link** on the registration page.
+
+Existing pending rows enter the same completion flow. Each unexpired fragment
+link remains usable until the first successful completion or a Google claim.
+Completion replaces any pending password and name with the submitted values,
+clears the name if omitted, and invalidates outstanding verification and reset
+links. Google claims discard pending credentials and use Google's display name
+when supplied. Established accounts retain their sign-in methods.
+
+Registration returns the same HTTP 200 response for new, pending, verified,
+and Google-linked addresses. Registration and resend send mail synchronously
+for eligible pending users. SMTP timings and failures can still differ by
+account state. On a verification delivery failure, Core returns a sanitized
+503 and rolls back the new token and any newly inserted user. Earlier links
+remain usable.
+
+During acceptance, confirm that opening or reloading a verification link sends
+no verification request, a valid submission sets the initial password, and a
+separate sign-in succeeds. Include a pre-cutover pending row in the test. Check
+that a verified account continues to sign in and receives no registration
+email when its address is submitted again.
+
+If acceptance fails, re-enable maintenance. Roll forward with a matched Core
+and Web pair or use a previously tested session-aware pair that preserves the
+email-first contract and rejects activation with legacy pending credentials.
+The pre-cutover token-only verification endpoint is incompatible with this
+contract. Preserve consumed credentials, revocations, and cleared passwords.
+
+### Abandoned registration cleanup proposal
+
+Defer cleanup to a separately reviewed operation. Start with a read-only count
+of pending accounts older than a proposed 30-day retention period. Only consider
+rows with no password, name, identity, sessions, live recovery link, or
+user-owned data. Exclude legacy pending rows with stored credentials and
+check all user foreign keys before approving any mutation. A future cleanup
+should recheck those conditions under the user lock, take bounded batches of
+at most 100 candidates with `SKIP LOCKED`, and record aggregate counts without
+identifiers. Leave deletion and scheduling out of this rollout.
+
 ## Password recovery
 
 Password recovery replaces an existing local credential. Core checks for a
-stored password hash under the user lock when issuing and consuming reset
-tokens. A verified account with both a password and a Google identity can
-still use either sign-in method. Existing local email verification requirements
-continue to apply.
+verified email and a stored password hash under the user lock when issuing and
+consuming reset tokens. A verified account with both a password and a Google
+identity can still use either sign-in method.
 
-Forgot-password returns the same HTTP 200 response for unknown addresses and
-accounts without a local password. Neither receives reset mail. Eligible mail
-delivery is synchronous, so response times can differ. An outstanding reset
-link for an account without a password returns `INVALID_AUTH_TOKEN` and leaves
-the account and its sessions intact.
+Forgot-password returns the same HTTP 200 response for unknown, pending, and
+passwordless accounts. Only verified accounts with a local password receive
+reset mail. Eligible mail delivery is synchronous, so response times can
+differ. An outstanding reset link for an ineligible account returns
+`INVALID_AUTH_TOKEN` and leaves the account and its sessions intact.
 
 A successful reset invalidates all outstanding reset links and revokes all
 existing sessions, including Google sessions. Users sign in again after reset.

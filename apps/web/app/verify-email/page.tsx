@@ -7,7 +7,7 @@ export default function VerifyEmailPage() {
     <Suspense
       fallback={
         <main className={pageStyles.centered}>
-          <VerifyEmailStatus status="verifying" />
+          <VerifyEmailStatus status="loading" />
         </main>
       }
     >

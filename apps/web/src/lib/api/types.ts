@@ -70,9 +70,7 @@ export type DashboardInterviewModulePage = z.infer<
 export type Settings = z.infer<typeof settingsSchema>;
 
 export type RegisterRequest = {
-  name?: string;
   email: string;
-  password: string;
 };
 
 export type LoginRequest = {
@@ -82,6 +80,8 @@ export type LoginRequest = {
 
 export type VerifyEmailRequest = {
   token: string;
+  newPassword: string;
+  name?: string;
 };
 
 export type ResendVerificationRequest = {

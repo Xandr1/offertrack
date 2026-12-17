@@ -60,18 +60,19 @@ class RateLimitGuardTest {
   }
 
   @Test
-  void exposesExactlyTheTwelveConfiguredPoliciesAcrossProtectedOperations() {
+  void usesTheConfiguredPoliciesAcrossProtectedOperations() {
     when(rateLimiter.consume(any())).thenReturn(new RateLimitDecision(true, 1));
 
     guard.checkLogin("user@example.com", "203.0.113.10");
     guard.checkRegistration("user@example.com", "203.0.113.10");
     guard.checkVerificationResend("user@example.com", "203.0.113.10");
+    guard.checkEmailVerification("verification-token", "203.0.113.10");
     guard.checkForgotPassword("user@example.com", "203.0.113.10");
     guard.checkPasswordReset("reset-token", "203.0.113.10");
     guard.checkAiDraft(UUID.fromString("11111111-1111-1111-1111-111111111111"));
 
     ArgumentCaptor<RateLimitAttempt> attempts = ArgumentCaptor.forClass(RateLimitAttempt.class);
-    verify(rateLimiter, times(12)).consume(attempts.capture());
+    verify(rateLimiter, times(14)).consume(attempts.capture());
     assertThat(attempts.getAllValues())
         .extracting(RateLimitAttempt::policy)
         .containsExactly(
@@ -81,6 +82,8 @@ class RateLimitGuardTest {
             RateLimitPolicy.REGISTRATION_IP,
             RateLimitPolicy.VERIFICATION_RESEND_EMAIL,
             RateLimitPolicy.VERIFICATION_RESEND_IP,
+            RateLimitPolicy.EMAIL_VERIFICATION_TOKEN,
+            RateLimitPolicy.EMAIL_VERIFICATION_IP,
             RateLimitPolicy.FORGOT_PASSWORD_EMAIL,
             RateLimitPolicy.FORGOT_PASSWORD_IP,
             RateLimitPolicy.RESET_PASSWORD_TOKEN,

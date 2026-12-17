@@ -1,9 +1,9 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
-import { getPasswordValidationMessage, register } from "@/lib/api";
+import { register, resendVerificationEmail } from "@/lib/api";
 import { getRequestErrorMessage, resolveRequestError } from "@/lib/request-errors";
 import { clearAuthSessionQueries } from "@/lib/auth-session-cache";
 import { useFreshAuthSession } from "@/lib/auth/use-fresh-auth-session";
@@ -16,12 +16,11 @@ export default function RegisterPage() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const session = useFreshAuthSession();
-  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [registeredEmail, setRegisteredEmail] = useState<string | null>(null);
+  const pending = useRef(false);
 
   useEffect(() => {
     if (session.status === "authenticated") router.replace("/dashboard");
@@ -30,18 +29,25 @@ export default function RegisterPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (session.status !== "unauthenticated" || isSubmitting) return;
+    await requestLink(email.trim(), false);
+  }
+
+  async function requestLink(address: string, resend: boolean) {
+    if (session.status !== "unauthenticated" || pending.current) return;
+    pending.current = true;
     setError(null);
     setIsSubmitting(true);
 
     try {
-      await register({ name, email, password });
-      setRegisteredEmail(email.trim());
+      const send = resend ? resendVerificationEmail : register;
+      await send({ email: address });
+      setRegisteredEmail(address);
     } catch (requestError) {
       const resolvedError = await resolveRequestError(requestError);
-      setError(getPasswordValidationMessage(requestError, password.length) ?? resolvedError.message);
+      setError(resolvedError.message);
     } finally {
       setIsSubmitting(false);
+      pending.current = false;
     }
   }
 
@@ -70,7 +76,16 @@ export default function RegisterPage() {
   if (registeredEmail) {
     return (
       <main className={pageStyles.centered}>
-        <RegisterSuccessState email={registeredEmail} />
+        <RegisterSuccessState
+          email={registeredEmail}
+          error={error}
+          isSubmitting={isSubmitting}
+          onResend={() => void requestLink(registeredEmail, true)}
+          onBack={() => {
+            setError(null);
+            setRegisteredEmail(null);
+          }}
+        />
       </main>
     );
   }
@@ -80,29 +95,16 @@ export default function RegisterPage() {
       <Card variant="auth">
         <h1 className={textStyles.pageTitle}>Create account</h1>
         <p className={textStyles.description}>
-          Start tracking job applications without building a spreadsheet
-          monster.
+          Enter your email to get a link and set your password.
         </p>
 
         <form onSubmit={handleSubmit} className={pageStyles.authForm}>
-          <div>
-            <label className={textStyles.label} htmlFor="register-name">Name</label>
-            <Input
-              id="register-name"
-              autoComplete="name"
-              maxLength={100}
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              type="text"
-              variant="auth"
-            />
-          </div>
-
           <div>
             <label className={textStyles.label} htmlFor="register-email">Email</label>
             <Input
               id="register-email"
               autoComplete="email"
+              maxLength={255}
               value={email}
               onChange={(event) => setEmail(event.target.value)}
               type="email"
@@ -111,27 +113,19 @@ export default function RegisterPage() {
             />
           </div>
 
-          <div>
-            <label className={textStyles.label} htmlFor="register-password">Password</label>
-            <Input
-              id="register-password"
-              autoComplete="new-password"
-              aria-describedby="register-password-help"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              type="password"
-              variant="auth"
-              required
-            />
-            <p className={textStyles.helper} id="register-password-help">
-              Use 8–64 characters, including an uppercase letter, a lowercase letter, and a number.
-            </p>
-          </div>
-
           {error && <div className={formStyles.error} role="alert">{error}</div>}
 
           <Button variant="primary" disabled={isSubmitting} type="submit">
-            {isSubmitting ? "Creating account..." : "Create account"}
+            Send verification link
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={isSubmitting}
+            onClick={(event) => {
+              if (event.currentTarget.form?.reportValidity()) void requestLink(email.trim(), true);
+            }}
+          >
+            Resend verification link
           </Button>
         </form>
 
@@ -148,17 +142,29 @@ export default function RegisterPage() {
 
 type RegisterSuccessStateProps = {
   email: string;
+  error: string | null;
+  isSubmitting: boolean;
+  onResend: () => void;
+  onBack: () => void;
 };
 
-export const RegisterSuccessState = ({ email }: RegisterSuccessStateProps) => (
+const RegisterSuccessState = ({ email, error, isSubmitting, onResend, onBack }: RegisterSuccessStateProps) => (
   <Card variant="auth">
     <h1 className={textStyles.pageTitle}>Check your email</h1>
     <p className={textStyles.description}>
-      We sent a verification link to {email}. Verify your email before signing
-      in.
+      If {email} needs verification, you’ll receive a link to finish setting up your account.
     </p>
+    <div className={pageStyles.authForm}>
+      {error && <div className={formStyles.error} role="alert">{error}</div>}
+      <Button variant="secondary" disabled={isSubmitting} onClick={onResend}>
+        {isSubmitting ? "Requesting link..." : "Resend verification link"}
+      </Button>
+      <Button variant="ghost" disabled={isSubmitting} onClick={onBack}>
+        Back to registration
+      </Button>
+    </div>
     <p className={pageStyles.authFooter}>
-      Already verified?{" "}
+      Already have an account?{" "}
       <a className={buttonStyles.link} href="/login">
         Sign in
       </a>
