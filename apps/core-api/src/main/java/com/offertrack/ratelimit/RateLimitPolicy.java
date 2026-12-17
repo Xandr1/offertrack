@@ -7,6 +7,8 @@ public enum RateLimitPolicy {
   REGISTRATION_IP("registration-ip"),
   VERIFICATION_RESEND_EMAIL("verification-resend-email"),
   VERIFICATION_RESEND_IP("verification-resend-ip"),
+  EMAIL_VERIFICATION_TOKEN("email-verification-token"),
+  EMAIL_VERIFICATION_IP("email-verification-ip"),
   FORGOT_PASSWORD_EMAIL("forgot-password-email"),
   FORGOT_PASSWORD_IP("forgot-password-ip"),
   RESET_PASSWORD_TOKEN("reset-password-token"),

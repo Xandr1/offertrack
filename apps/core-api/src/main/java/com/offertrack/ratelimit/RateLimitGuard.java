@@ -72,6 +72,21 @@ public class RateLimitGuard {
                 properties.getVerificationResendIp())));
   }
 
+  public void checkEmailVerification(String token, String remoteAddress) {
+    checkAll(
+        List.of(
+            attempt(
+                RateLimitPolicy.EMAIL_VERIFICATION_TOKEN,
+                RateLimitSubjectType.TOKEN,
+                token,
+                properties.getEmailVerificationToken()),
+            attempt(
+                RateLimitPolicy.EMAIL_VERIFICATION_IP,
+                RateLimitSubjectType.IP,
+                normalizeRemoteAddress(remoteAddress),
+                properties.getEmailVerificationIp())));
+  }
+
   public void checkForgotPassword(String email, String remoteAddress) {
     checkAll(
         List.of(

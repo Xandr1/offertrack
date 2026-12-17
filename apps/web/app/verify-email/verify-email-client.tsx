@@ -1,58 +1,130 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { FormEvent, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { getPasswordValidationMessage, verifyEmail } from "@/lib/api";
 import { useRecoveryToken } from "@/lib/auth/use-recovery-token";
-import { verifyEmail } from "@/lib/api";
 import { getRequestErrorMessage } from "@/lib/request-errors";
 import { buttonStyles, formStyles, pageStyles, textStyles } from "@/lib/styles";
-import { Card } from "@/components/ui/card";
 
 export const VerifyEmailClient = () => {
   const { ready, token } = useRecoveryToken();
-  const pending = useRef<Promise<unknown> | null>(null);
-  const [status, setStatus] = useState<VerifyEmailStatusType>("verifying");
-  const [errorMessage, setErrorMessage] = useState<string>();
-  useEffect(() => {
-    if (!ready || !token) return;
-    // React effect replay shares the same promise; never consume the link twice.
-    pending.current ??= verifyEmail({ token });
-    let mounted = true;
-    void pending.current.then(
-      () => { if (mounted) setStatus("success"); },
-      error => {
-        if (mounted) { setStatus("error"); setErrorMessage(getRequestErrorMessage(error)); }
-      },
-    );
-    return () => { mounted = false; };
-  }, [ready, token]);
+  const [verified, setVerified] = useState(false);
 
   return (
     <main className={pageStyles.centered}>
-      <VerifyEmailStatus status={!ready ? "verifying" : !token ? "missing-token" : status} errorMessage={errorMessage} />
+      {!ready ? (
+        <VerifyEmailStatus status="loading" />
+      ) : verified ? (
+        <VerifyEmailStatus status="success" />
+      ) : token ? (
+        <VerifyEmailForm token={token} onVerified={() => setVerified(true)} />
+      ) : (
+        <VerifyEmailStatus status="missing-token" />
+      )}
     </main>
   );
 };
 
-export type VerifyEmailStatusType =
-  | "missing-token"
-  | "verifying"
-  | "success"
-  | "error";
+function VerifyEmailForm({ token, onVerified }: { token: string; onVerified: () => void }) {
+  const pending = useRef(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-type VerifyEmailStatusProps = {
-  errorMessage?: string;
-  status: VerifyEmailStatusType;
-};
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending.current) return;
+    if (!newPassword || newPassword !== confirmPassword) {
+      setError("Passwords must match.");
+      return;
+    }
 
-export const VerifyEmailStatus = ({
-  errorMessage,
-  status,
-}: VerifyEmailStatusProps) => {
-  if (status === "verifying") {
+    pending.current = true;
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      await verifyEmail({ token, newPassword, name: name.trim() || undefined });
+      onVerified();
+    } catch (requestError) {
+      setError(getPasswordValidationMessage(requestError, newPassword.length) ?? getRequestErrorMessage(requestError));
+      setIsSubmitting(false);
+      pending.current = false;
+    }
+  }
+
+  return (
+    <Card variant="auth">
+      <h1 className={textStyles.pageTitle}>Set your password</h1>
+      <p className={textStyles.description}>Set a password to verify your email and finish creating your account.</p>
+      <form className={pageStyles.authForm} onSubmit={handleSubmit}>
+        <div>
+          <label className={textStyles.label} htmlFor="verify-email-password">New password</label>
+          <Input
+            id="verify-email-password"
+            autoComplete="new-password"
+            aria-describedby="verify-email-password-help"
+            value={newPassword}
+            onChange={(event) => setNewPassword(event.target.value)}
+            type="password"
+            variant="auth"
+            required
+          />
+          <p className={textStyles.helper} id="verify-email-password-help">
+            Use 8–64 characters, including an uppercase letter, a lowercase letter, and a number.
+          </p>
+        </div>
+        <div>
+          <label className={textStyles.label} htmlFor="verify-email-confirm">Confirm password</label>
+          <Input
+            id="verify-email-confirm"
+            autoComplete="new-password"
+            value={confirmPassword}
+            onChange={(event) => setConfirmPassword(event.target.value)}
+            type="password"
+            variant="auth"
+            required
+          />
+        </div>
+        <div>
+          <label className={textStyles.label} htmlFor="verify-email-name">Name (optional)</label>
+          <Input
+            id="verify-email-name"
+            autoComplete="name"
+            maxLength={100}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            type="text"
+            variant="auth"
+          />
+        </div>
+        {error && <div className={formStyles.error} role="alert">{error}</div>}
+        <Button type="submit" variant="primary" disabled={isSubmitting}>
+          {isSubmitting ? "Verifying email..." : "Verify email and set password"}
+        </Button>
+      </form>
+      <VerificationLinkFooter />
+    </Card>
+  );
+}
+
+function VerificationLinkFooter() {
+  return (
+    <p className={pageStyles.authFooter}>
+      <a className={buttonStyles.link} href="/register">Request a new verification link</a>
+    </p>
+  );
+}
+
+export const VerifyEmailStatus = ({ status }: { status: "loading" | "success" | "missing-token" }) => {
+  if (status === "loading") {
     return (
       <Card variant="auth">
-        <h1 className={textStyles.pageTitle}>Verifying email</h1>
-        <p className={textStyles.description}>Checking your verification link.</p>
+        <h1 className={textStyles.pageTitle}>Opening verification link</h1>
       </Card>
     );
   }
@@ -61,44 +133,19 @@ export const VerifyEmailStatus = ({
     return (
       <Card variant="auth">
         <h1 className={textStyles.pageTitle}>Email verified</h1>
-        <p className={textStyles.description}>
-          Your email is verified. You can now sign in.
-        </p>
+        <p className={textStyles.description}>Your password is set. You can now sign in.</p>
         <p className={pageStyles.authFooter}>
-          <a className={buttonStyles.link} href="/login">
-            Sign in
-          </a>
+          <a className={buttonStyles.link} href="/login">Sign in</a>
         </p>
-      </Card>
-    );
-  }
-
-  if (status === "missing-token") {
-    return (
-      <Card variant="auth">
-        <h1 className={textStyles.pageTitle}>Verification link missing</h1>
-        <div className="mt-4">
-          <div className={formStyles.error}>
-            Open the verification link from your email.
-          </div>
-        </div>
       </Card>
     );
   }
 
   return (
     <Card variant="auth">
-      <h1 className={textStyles.pageTitle}>Could not verify email</h1>
-      <div className="mt-4">
-        <div className={formStyles.error}>
-          {errorMessage ?? "Verification link is invalid or expired."}
-        </div>
-      </div>
-      <p className={pageStyles.authFooter}>
-        <a className={buttonStyles.link} href="/login">
-          Back to sign in
-        </a>
-      </p>
+      <h1 className={textStyles.pageTitle}>Verification link missing</h1>
+      <p className={textStyles.description}>Open the verification link from your email.</p>
+      <VerificationLinkFooter />
     </Card>
   );
 };

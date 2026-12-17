@@ -48,6 +48,17 @@ public class UserRepository {
                     record.get(USERS.UPDATED_AT)));
   }
 
+  public void insertPendingIfAbsent(String email, OffsetDateTime now) {
+    dsl.insertInto(USERS)
+        .set(USERS.ID, UUID.randomUUID())
+        .set(USERS.EMAIL, email)
+        .set(USERS.CREATED_AT, now)
+        .set(USERS.UPDATED_AT, now)
+        .onConflict(USERS.EMAIL)
+        .doNothing()
+        .execute();
+  }
+
   public Optional<User> insertVerifiedOAuthUserIfAbsent(
       String email, String name, OffsetDateTime verifiedAt) {
     UUID id = UUID.randomUUID();
@@ -98,9 +109,10 @@ public class UserRepository {
         .fetchOptional(this::mapUser);
   }
 
-  public User claimUnverified(UUID id, OffsetDateTime now) {
+  public User claimUnverified(UUID id, String displayName, OffsetDateTime now) {
     return dsl.update(USERS)
         .set(USERS.PASSWORD_HASH, (String) null)
+        .set(USERS.NAME, displayName)
         .set(USERS.EMAIL_VERIFIED_AT, now)
         .set(USERS.UPDATED_AT, now)
         .where(USERS.ID.eq(id))
@@ -129,6 +141,17 @@ public class UserRepository {
         .set(USERS.UPDATED_AT, verifiedAt)
         .where(USERS.ID.eq(id))
         .and(USERS.EMAIL_VERIFIED_AT.isNull())
+        .execute();
+  }
+
+  public void completeRegistration(
+      UUID id, String passwordHash, String name, OffsetDateTime verifiedAt) {
+    dsl.update(USERS)
+        .set(USERS.PASSWORD_HASH, passwordHash)
+        .set(USERS.NAME, name)
+        .set(USERS.EMAIL_VERIFIED_AT, verifiedAt)
+        .set(USERS.UPDATED_AT, verifiedAt)
+        .where(USERS.ID.eq(id))
         .execute();
   }
 

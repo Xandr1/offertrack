@@ -118,6 +118,13 @@ public class AuthSessionService {
   }
 
   @Transactional(propagation = Propagation.MANDATORY)
+  public boolean hasActiveSessionLocked(UUID userId) {
+    List<Session> locked = sessions.lockUserSessions(userId);
+    OffsetDateTime now = OffsetDateTime.now(clock);
+    return locked.stream().anyMatch(session -> session.active(now));
+  }
+
+  @Transactional(propagation = Propagation.MANDATORY)
   public void revokeAllLocked(UUID userId, SessionRevocationReason reason) {
     List<Session> locked = sessions.lockUserSessions(userId);
     OffsetDateTime now = OffsetDateTime.now(clock);

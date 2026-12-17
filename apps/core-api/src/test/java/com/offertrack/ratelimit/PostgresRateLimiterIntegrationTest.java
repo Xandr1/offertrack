@@ -121,6 +121,33 @@ class PostgresRateLimiterIntegrationTest {
   }
 
   @Test
+  void verificationTokenAndIpQuotasAreIndependentOfPasswordReset() {
+    var guard = new RateLimitGuard(limiter(NOW), properties, Clock.fixed(NOW, ZoneOffset.UTC));
+    String token = "verification-subject";
+    String ip = "203.0.113.42";
+    int tokenLimit = properties.getEmailVerificationToken().getMaxAttempts();
+    int ipLimit = properties.getEmailVerificationIp().getMaxAttempts();
+    assertThat(tokenLimit).isEqualTo(10);
+    assertThat(ipLimit).isEqualTo(20);
+
+    for (int i = 0; i < tokenLimit; i++) guard.checkEmailVerification(token, ip);
+    assertThatThrownBy(() -> guard.checkEmailVerification(token, "203.0.113.43"))
+        .isInstanceOfSatisfying(
+            RateLimitExceededException.class,
+            rejected ->
+                assertThat(rejected.deniedPolicies())
+                    .containsExactly(RateLimitPolicy.EMAIL_VERIFICATION_TOKEN));
+    for (int i = tokenLimit; i < ipLimit; i++) guard.checkEmailVerification("other-" + i, ip);
+    assertThatThrownBy(() -> guard.checkEmailVerification("fresh-token", ip))
+        .isInstanceOfSatisfying(
+            RateLimitExceededException.class,
+            rejected ->
+                assertThat(rejected.deniedPolicies())
+                    .containsExactly(RateLimitPolicy.EMAIL_VERIFICATION_IP));
+    guard.checkPasswordReset(token, ip);
+  }
+
+  @Test
   void concurrentInstancesNeverLoseUpdatesOrAllowMoreThanTheLimit() throws Exception {
     List<PostgresRateLimiter> instances = List.of(limiter(NOW), limiter(NOW));
     RateLimitAttempt attempt = attempt("concurrent@example.com", 7);

@@ -56,22 +56,10 @@ public class AuthTokenService {
     return token;
   }
 
-  public UUID consumeEmailVerificationToken(String token) {
-    String tokenHash = hashToken(token);
-    OffsetDateTime now = OffsetDateTime.now(clock);
-
-    return userAuthTokenRepository
-        .consumeActiveToken(AuthTokenPurpose.EMAIL_VERIFICATION, tokenHash, now)
-        .orElseThrow(InvalidAuthTokenException::new);
-  }
-
-  public UUID consumePasswordResetToken(String token) {
-    String tokenHash = hashToken(token);
-    OffsetDateTime now = OffsetDateTime.now(clock);
-
-    return userAuthTokenRepository
-        .consumeActiveToken(AuthTokenPurpose.PASSWORD_RESET, tokenHash, now)
-        .orElseThrow(InvalidAuthTokenException::new);
+  public void consumeToken(
+      UUID userId, String token, AuthTokenPurpose purpose, OffsetDateTime now) {
+    if (!userAuthTokenRepository.consumeActiveToken(userId, purpose, hashToken(token), now))
+      throw new InvalidAuthTokenException();
   }
 
   public void consumeActivePasswordResetTokens(UUID userId) {
@@ -82,7 +70,7 @@ public class AuthTokenService {
   public UUID findUser(String token, AuthTokenPurpose purpose) {
     if (!RefreshTokenCodec.isValidShape(token)) throw new InvalidAuthTokenException();
     return userAuthTokenRepository
-        .findUser(purpose, hashToken(token))
+        .findActiveUser(purpose, hashToken(token), OffsetDateTime.now(clock))
         .orElseThrow(InvalidAuthTokenException::new);
   }
 

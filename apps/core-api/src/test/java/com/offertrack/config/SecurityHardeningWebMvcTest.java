@@ -368,6 +368,8 @@ class SecurityHardeningWebMvcTest {
     IssuedCsrf issued = issueCsrf();
     String remoteAddress = "203.0.113.42";
     when(authService.register(any())).thenReturn(new RegisterResponse(true));
+    when(authService.verifyEmail(any()))
+        .thenReturn(new com.offertrack.auth.dto.VerifyEmailResponse(true));
     when(authService.resendVerificationEmail(any())).thenReturn(new GenericSuccessResponse(true));
     when(authService.forgotPassword(any())).thenReturn(new GenericSuccessResponse(true));
     when(authService.resetPassword(any())).thenReturn(new GenericSuccessResponse(true));
@@ -389,6 +391,16 @@ class SecurityHardeningWebMvcTest {
                 issued,
                 """
                 {"email":"user@example.com","password":"Valid123","name":"User"}
+                """,
+                remoteAddress))
+        .andExpect(status().isOk());
+    mockMvc
+        .perform(
+            csrfPost(
+                "/auth/email/verify",
+                issued,
+                """
+                {"token":"verification-token-value","newPassword":"Valid123"}
                 """,
                 remoteAddress))
         .andExpect(status().isOk());
@@ -434,6 +446,7 @@ class SecurityHardeningWebMvcTest {
         .andExpect(status().isOk());
 
     verify(rateLimitGuard).checkRegistration("user@example.com", remoteAddress);
+    verify(rateLimitGuard).checkEmailVerification("verification-token-value", remoteAddress);
     verify(rateLimitGuard).checkVerificationResend("user@example.com", remoteAddress);
     verify(rateLimitGuard).checkForgotPassword("user@example.com", remoteAddress);
     verify(rateLimitGuard).checkPasswordReset("reset-token-value", remoteAddress);

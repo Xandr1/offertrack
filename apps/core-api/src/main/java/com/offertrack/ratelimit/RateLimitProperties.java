@@ -25,6 +25,8 @@ public class RateLimitProperties {
   @Valid private Policy registrationIp = new Policy(5, Duration.ofHours(1));
   @Valid private Policy verificationResendEmail = new Policy(3, Duration.ofHours(1));
   @Valid private Policy verificationResendIp = new Policy(10, Duration.ofHours(1));
+  @Valid private Policy emailVerificationToken = new Policy(10, Duration.ofHours(1));
+  @Valid private Policy emailVerificationIp = new Policy(20, Duration.ofHours(1));
   @Valid private Policy forgotPasswordEmail = new Policy(5, Duration.ofHours(1));
   @Valid private Policy forgotPasswordIp = new Policy(20, Duration.ofHours(1));
   @Valid private Policy resetPasswordToken = new Policy(10, Duration.ofHours(1));
@@ -104,6 +106,22 @@ public class RateLimitProperties {
 
   public void setVerificationResendIp(Policy verificationResendIp) {
     this.verificationResendIp = verificationResendIp;
+  }
+
+  public Policy getEmailVerificationToken() {
+    return emailVerificationToken;
+  }
+
+  public void setEmailVerificationToken(Policy emailVerificationToken) {
+    this.emailVerificationToken = emailVerificationToken;
+  }
+
+  public Policy getEmailVerificationIp() {
+    return emailVerificationIp;
+  }
+
+  public void setEmailVerificationIp(Policy emailVerificationIp) {
+    this.emailVerificationIp = emailVerificationIp;
   }
 
   public Policy getForgotPasswordEmail() {

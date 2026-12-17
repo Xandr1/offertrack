@@ -31,11 +31,11 @@ public class AuthEmailService {
     message.setSubject("Verify your OfferTrack email");
     message.setText(
         """
-        Verify your email address for OfferTrack:
+        Open this link to verify your email address and set your OfferTrack password:
 
         %s
 
-        This link expires in 24 hours.
+        This link expires in 24 hours. If you did not request it, you can ignore this email.
         """
             .formatted(verificationUrl));
 

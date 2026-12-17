@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 
 const api = process.env.E2E_API_URL ?? "http://127.0.0.1:18080";
@@ -119,9 +120,8 @@ test("logout-all invalidates another browser session and missing refresh leads t
 });
 
 for (const reset of [false, true]) {
-  test(`${reset ? "password reset" : "registration"} shows human-readable password validation`, async ({ page }) => {
-    await page.goto(reset ? "/reset-password#token=" + "r".repeat(43) : "/register");
-    if (!reset) await page.getByLabel("Email", { exact: true }).fill("validation@example.invalid");
+  test(`${reset ? "password reset" : "registration completion"} shows human-readable password validation`, async ({ page }) => {
+    await page.goto((reset ? "/reset-password" : "/verify-email") + "#token=" + "r".repeat(43));
     await expect(page.getByText("Use 8–64 characters, including an uppercase letter, a lowercase letter, and a number.")).toBeVisible();
     for (const [value, message] of [
       ["Aa1", "Password must be at least 8 characters."],
@@ -129,13 +129,105 @@ for (const reset of [false, true]) {
       ["password1", "Password must include an uppercase letter, a lowercase letter, and a number."],
       ["Password1" + "😀".repeat(16), "Password is too long."],
     ]) {
-      await page.getByLabel(reset ? "New password" : "Password", { exact: true }).fill(value);
-      if (reset) await page.getByLabel("Confirm password", { exact: true }).fill(value);
-      await page.getByRole("button", { name: reset ? "Reset password" : "Create account", exact: true }).click();
+      await page.getByLabel("New password", { exact: true }).fill(value);
+      await page.getByLabel("Confirm password", { exact: true }).fill(value);
+      await page.getByRole("button", { name: reset ? "Reset password" : "Verify email and set password", exact: true }).click();
       await expect(page.locator("form").getByRole("alert")).toHaveText(message);
     }
   });
 }
+
+async function fillAuthFields(page: Page, fields: Record<string, string>) {
+  try {
+    // Keep typed values out of Playwright action descriptions.
+    await page.evaluate(values => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      for (const [id, value] of Object.entries(values)) {
+        const input = document.getElementById(id);
+        if (!(input instanceof HTMLInputElement)) throw new Error("Missing auth input.");
+        setValue.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    }, fields);
+  } catch {
+    throw new Error("Could not fill the authentication form.");
+  }
+}
+
+test("local Mailpit registration requires explicit completion before sign-in", async ({ page, context, request, baseURL }) => {
+  test.skip(process.env.APP_ENV !== "e2e" || baseURL !== "http://127.0.0.1:13000" ||
+    api !== "http://127.0.0.1:18080", "Requires the isolated local E2E services.");
+  const address = "registration-" + randomUUID() + "@e2e.invalid";
+  const initialPassword = "E2e-" + randomUUID() + "-1a";
+  const mailpit = "http://127.0.0.1:58025/api/v1";
+  let submissions = 0;
+  page.on("request", sent => {
+    if (sent.method() === "POST" && sent.url() === api + "/auth/email/verify") submissions++;
+  });
+
+  try {
+    await page.goto("/register");
+    await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+    await expect(page.getByLabel(/password/i)).toHaveCount(0);
+    await fillAuthFields(page, { "register-email": address });
+    await page.getByRole("button", { name: "Send verification link", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
+
+    let link: string;
+    try {
+      // SMTP delivery completes before the successful registration response.
+      const inbox = await request.get(mailpit + "/messages");
+      const { messages } = await inbox.json() as { messages: { ID: string; To: { Address: string }[] }[] };
+      const received = messages.find(message => message.To.some(recipient => recipient.Address === address));
+      if (!inbox.ok() || !received) throw new Error();
+      const message = await request.get(mailpit + "/message/" + encodeURIComponent(received.ID));
+      const { Text } = await message.json() as { Text: string };
+      const token = Text.match(/^http:\/\/127\.0\.0\.1:13000\/verify-email#token=([\w-]{43})\r?$/m)?.[1];
+      if (!message.ok() || !token) throw new Error();
+      link = baseURL + "/verify-email#token=" + token;
+    } catch {
+      throw new Error("Could not retrieve the local verification email.");
+    }
+
+    async function openVerificationLink() {
+      try {
+        // Avoid putting the fragment in a navigation step title.
+        await page.evaluate(url => { window.location.assign(url); }, link);
+        await expect(page.getByRole("heading", { name: "Set your password" })).toBeVisible();
+      } catch {
+        throw new Error("Could not open the verification form.");
+      }
+      expect(await page.evaluate(() => window.location.hash === "")).toBe(true);
+    }
+
+    await openVerificationLink();
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Verification link missing" })).toBeVisible();
+    expect(submissions).toBe(0);
+    await page.goto("/login");
+    await openVerificationLink();
+    expect(submissions).toBe(0);
+    await fillAuthFields(page, {
+      "verify-email-password": initialPassword,
+      "verify-email-confirm": initialPassword,
+    });
+    await page.getByRole("button", { name: "Verify email and set password" }).click();
+    await expect(page.getByRole("heading", { name: "Email verified" })).toBeVisible();
+    expect(submissions).toBe(1);
+    const cookieNames = (await context.cookies(api + "/auth/refresh")).map(cookie => cookie.name);
+    expect(cookieNames).not.toContain("access_token");
+    expect(cookieNames).not.toContain("refresh_token");
+
+    await page.getByRole("link", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await fillAuthFields(page, { "login-email": address, "login-password": initialPassword });
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+  } finally {
+    // Close before teardown can include auth form values in a failure snapshot.
+    await context.close();
+  }
+});
 
 test("forged forwarding chains cannot evade the browser IP login limit", async ({ request, baseURL }) => {
   test.skip(process.env.E2E_RATE_LIMIT_PROBE !== "true", "Opt-in probe consumes the source IP login window.");

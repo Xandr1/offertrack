@@ -12,15 +12,14 @@ describe("VerifyEmailStatus", () => {
     expect(markup).toContain("You can now sign in.");
   });
 
-  it("renders error state", () => {
+  it("offers a new verification link when the fragment is missing", () => {
     const markup = renderToStaticMarkup(
       React.createElement(VerifyEmailStatus, {
-        errorMessage: "Verification link is invalid or expired.",
-        status: "error",
+        status: "missing-token",
       }),
     );
 
-    expect(markup).toContain("Could not verify email");
-    expect(markup).toContain("Verification link is invalid or expired.");
+    expect(markup).toContain("Verification link missing");
+    expect(markup).toContain('href="/register"');
   });
 });
