@@ -10,17 +10,14 @@ import { getRequestErrorMessage } from "@/lib/request-errors";
 import { buttonStyles, formStyles, pageStyles, textStyles } from "@/lib/styles";
 
 export const VerifyEmailClient = () => {
-  const { ready, token } = useRecoveryToken();
-  const [verified, setVerified] = useState(false);
+  const { link, isCurrent } = useRecoveryToken();
 
   return (
     <main className={pageStyles.centered}>
-      {!ready ? (
+      {!link ? (
         <VerifyEmailStatus status="loading" />
-      ) : verified ? (
-        <VerifyEmailStatus status="success" />
-      ) : token ? (
-        <VerifyEmailForm token={token} onVerified={() => setVerified(true)} />
+      ) : link.token ? (
+        <VerifyEmailForm key={link.revision} token={link.token} isCurrent={isCurrent} />
       ) : (
         <VerifyEmailStatus status="missing-token" />
       )}
@@ -28,17 +25,18 @@ export const VerifyEmailClient = () => {
   );
 };
 
-function VerifyEmailForm({ token, onVerified }: { token: string; onVerified: () => void }) {
+function VerifyEmailForm({ token, isCurrent }: { token: string; isCurrent: () => boolean }) {
   const pending = useRef(false);
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [verified, setVerified] = useState(false);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending.current) return;
+    if (pending.current || !isCurrent()) return;
     if (!newPassword || newPassword !== confirmPassword) {
       setError("Passwords must match.");
       return;
@@ -49,13 +47,21 @@ function VerifyEmailForm({ token, onVerified }: { token: string; onVerified: () 
     setError(null);
     try {
       await verifyEmail({ token, newPassword, name: name.trim() || undefined });
-      onVerified();
+      if (isCurrent()) {
+        setNewPassword("");
+        setConfirmPassword("");
+        setName("");
+        setVerified(true);
+      }
     } catch (requestError) {
+      if (!isCurrent()) return;
       setError(getPasswordValidationMessage(requestError, newPassword.length) ?? getRequestErrorMessage(requestError));
       setIsSubmitting(false);
       pending.current = false;
     }
   }
+
+  if (verified) return <VerifyEmailStatus status="success" />;
 
   return (
     <Card variant="auth">

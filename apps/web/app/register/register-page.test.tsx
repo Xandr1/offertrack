@@ -42,7 +42,7 @@ it("starts registration with only an email and offers a neutral resend", async (
   });
 });
 
-it("lets a returning visitor resend from the registration form", async () => {
+it("lets a visitor start registration after a standalone resend without reloading", async () => {
   render(<RegisterPage />);
   fireEvent.change(screen.getByLabelText("Email"), { target: { value: address } });
   fireEvent.click(screen.getByRole("button", { name: "Resend verification link" }));
@@ -50,4 +50,14 @@ it("lets a returning visitor resend from the registration form", async () => {
   await screen.findByRole("heading", { name: "Check your email" });
   expect(resend).toHaveBeenCalledWith({ email: address });
   expect(start).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Back to registration" }));
+  const updatedAddress = "updated@example.invalid";
+  fireEvent.change(screen.getByLabelText("Email"), { target: { value: updatedAddress } });
+  fireEvent.click(screen.getByRole("button", { name: "Send verification link" }));
+
+  await screen.findByRole("heading", { name: "Check your email" });
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(start).toHaveBeenCalledWith({ email: updatedAddress });
+  expect(resend).toHaveBeenCalledTimes(1);
 });

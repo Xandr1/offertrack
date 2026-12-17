@@ -81,6 +81,10 @@ export default function RegisterPage() {
           error={error}
           isSubmitting={isSubmitting}
           onResend={() => void requestLink(registeredEmail, true)}
+          onBack={() => {
+            setError(null);
+            setRegisteredEmail(null);
+          }}
         />
       </main>
     );
@@ -141,9 +145,10 @@ type RegisterSuccessStateProps = {
   error: string | null;
   isSubmitting: boolean;
   onResend: () => void;
+  onBack: () => void;
 };
 
-const RegisterSuccessState = ({ email, error, isSubmitting, onResend }: RegisterSuccessStateProps) => (
+const RegisterSuccessState = ({ email, error, isSubmitting, onResend, onBack }: RegisterSuccessStateProps) => (
   <Card variant="auth">
     <h1 className={textStyles.pageTitle}>Check your email</h1>
     <p className={textStyles.description}>
@@ -153,6 +158,9 @@ const RegisterSuccessState = ({ email, error, isSubmitting, onResend }: Register
       {error && <div className={formStyles.error} role="alert">{error}</div>}
       <Button variant="secondary" disabled={isSubmitting} onClick={onResend}>
         {isSubmitting ? "Requesting link..." : "Resend verification link"}
+      </Button>
+      <Button variant="ghost" disabled={isSubmitting} onClick={onBack}>
+        Back to registration
       </Button>
     </div>
     <p className={pageStyles.authFooter}>

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 
 const api = process.env.E2E_API_URL ?? "http://127.0.0.1:18080";
@@ -154,6 +154,82 @@ async function fillAuthFields(page: Page, fields: Record<string, string>) {
   }
 }
 
+test("verification replaces a link on the same document without carrying credentials", async ({ page, context, baseURL }) => {
+  test.skip(process.env.APP_ENV !== "e2e" || baseURL !== "http://127.0.0.1:13000" ||
+    api !== "http://127.0.0.1:18080", "Requires the isolated local E2E services.");
+  const firstToken = "VerificationFixtureA_" + randomBytes(16).toString("base64url");
+  const secondToken = "VerificationFixtureB_" + randomBytes(16).toString("base64url");
+  const oldPassword = "SyntheticPw-" + randomUUID() + "-1a";
+  const newPassword = "SyntheticPw-" + randomUUID() + "-1a";
+  const oldName = "SyntheticName-" + randomUUID();
+  const newName = "SyntheticName-" + randomUUID();
+  const secrets = [firstToken, secondToken, oldPassword, newPassword, oldName, newName];
+  const containsSecret = (value: string) => secrets.some(secret => value.includes(secret));
+  let secretLeak = false;
+  let submissions = 0;
+  let submittedCurrentFields = false;
+  page.on("console", entry => { secretLeak ||= containsSecret(entry.text()); });
+  page.on("pageerror", error => { secretLeak ||= containsSecret(error.message); });
+  page.on("request", sent => {
+    secretLeak ||= containsSecret(sent.url());
+    if (sent.method() !== "POST" || sent.url() !== api + "/auth/email/verify") return;
+    submissions++;
+    try {
+      const body = sent.postDataJSON();
+      submittedCurrentFields = body.token === secondToken &&
+        body.newPassword === newPassword && body.name === newName;
+    } catch {
+      submittedCurrentFields = false;
+    }
+  });
+
+  async function openFragment(fragment: string, heading = "Set your password") {
+    await page.evaluate(hash => { window.location.hash = hash; }, fragment);
+    await page.getByRole("heading", { name: heading, exact: true }).waitFor({ timeout: 5000 });
+    await page.waitForFunction(() => location.hash === "", undefined, { timeout: 5000 });
+    expect(await page.locator("main").getAttribute("data-same-document")).toBe("true");
+  }
+
+  try {
+    await page.goto("/verify-email");
+    await expect(page.getByRole("heading", { name: "Verification link missing" })).toBeVisible();
+    await page.locator("main").evaluate(main => { main.dataset.sameDocument = "true"; });
+
+    await openFragment("token=" + firstToken);
+    await fillAuthFields(page, {
+      "verify-email-password": oldPassword,
+      "verify-email-confirm": oldPassword,
+      "verify-email-name": oldName,
+    });
+
+    await openFragment("token=" + secondToken);
+    await expect.poll(() => page.locator("form input").evaluateAll(inputs =>
+      inputs.length === 3 && inputs.every(input => (input as HTMLInputElement).value === ""),
+    )).toBe(true);
+    expect(submissions).toBe(0);
+    await fillAuthFields(page, {
+      "verify-email-password": newPassword,
+      "verify-email-confirm": newPassword,
+      "verify-email-name": newName,
+    });
+    await page.getByRole("button", { name: "Verify email and set password" }).click();
+    await page.getByText("Link is invalid or expired.", { exact: true }).waitFor({ timeout: 5000 });
+    expect(submissions).toBe(1);
+    expect(submittedCurrentFields).toBe(true);
+
+    await openFragment("token=" + firstToken + "&token=" + secondToken, "Verification link missing");
+    expect(submissions).toBe(1);
+    expect(secretLeak).toBe(false);
+    expect(await page.evaluate(values => {
+      const observed = [location.href, JSON.stringify(history.state), document.body.textContent,
+        ...[localStorage, sessionStorage].map(storage => JSON.stringify(storage))];
+      return observed.every(value => !values.some(secret => value?.includes(secret)));
+    }, secrets)).toBe(true);
+  } finally {
+    await context.close();
+  }
+});
+
 test("local Mailpit registration requires explicit completion before sign-in", async ({ page, context, request, baseURL }) => {
   test.skip(process.env.APP_ENV !== "e2e" || baseURL !== "http://127.0.0.1:13000" ||
     api !== "http://127.0.0.1:18080", "Requires the isolated local E2E services.");
@@ -193,7 +269,7 @@ test("local Mailpit registration requires explicit completion before sign-in", a
       try {
         // Avoid putting the fragment in a navigation step title.
         await page.evaluate(url => { window.location.assign(url); }, link);
-        await expect(page.getByRole("heading", { name: "Set your password" })).toBeVisible();
+        await page.getByRole("heading", { name: "Set your password" }).waitFor({ timeout: 5000 });
       } catch {
         throw new Error("Could not open the verification form.");
       }
@@ -204,8 +280,9 @@ test("local Mailpit registration requires explicit completion before sign-in", a
     await page.reload();
     await expect(page.getByRole("heading", { name: "Verification link missing" })).toBeVisible();
     expect(submissions).toBe(0);
-    await page.goto("/login");
+    await page.locator("main").evaluate(main => { main.dataset.sameDocument = "true"; });
     await openVerificationLink();
+    expect(await page.locator("main").getAttribute("data-same-document")).toBe("true");
     expect(submissions).toBe(0);
     await fillAuthFields(page, {
       "verify-email-password": initialPassword,
