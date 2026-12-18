@@ -43,7 +43,7 @@ describe("LoginGoogleOAuthErrorMessage", () => {
       React.createElement(LoginGoogleOAuthErrorMessage, { oauthError: "google" }),
     );
 
-    expect(markup).toContain("Could not sign in with Google. Please try again.");
+    expect(markup).toContain("Could not sign in with Google. Use your existing sign-in method or register with email.");
   });
 
   it("does not render for missing or unrelated OAuth errors", () => {

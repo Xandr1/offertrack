@@ -55,7 +55,7 @@ function VerifyEmailForm({ token, isCurrent }: { token: string; isCurrent: () =>
       }
     } catch (requestError) {
       if (!isCurrent()) return;
-      setError(getPasswordValidationMessage(requestError, newPassword.length) ?? getRequestErrorMessage(requestError));
+      setError(getPasswordValidationMessage(requestError) ?? getRequestErrorMessage(requestError));
       setIsSubmitting(false);
       pending.current = false;
     }
@@ -81,7 +81,7 @@ function VerifyEmailForm({ token, isCurrent }: { token: string; isCurrent: () =>
             required
           />
           <p className={textStyles.helper} id="verify-email-password-help">
-            Use 8–64 characters, including an uppercase letter, a lowercase letter, and a number.
+            Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.
           </p>
         </div>
         <div>

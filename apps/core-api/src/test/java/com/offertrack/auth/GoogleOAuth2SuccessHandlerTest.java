@@ -5,9 +5,16 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import com.offertrack.auth.dto.AuthResponse;
+import com.offertrack.config.SecurityConfig;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,10 +33,15 @@ import org.springframework.security.authentication.TestingAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken;
+import org.springframework.security.oauth2.client.oidc.authentication.OidcIdTokenDecoderFactory;
+import org.springframework.security.oauth2.client.registration.ClientRegistration;
+import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.oidc.OidcIdToken;
+import org.springframework.security.oauth2.core.oidc.OidcUserInfo;
 import org.springframework.security.oauth2.core.oidc.user.DefaultOidcUser;
 import org.springframework.security.oauth2.core.oidc.user.OidcUser;
 import org.springframework.security.oauth2.core.user.DefaultOAuth2User;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 
 @ExtendWith({MockitoExtension.class, OutputCaptureExtension.class})
@@ -66,7 +78,7 @@ class GoogleOAuth2SuccessHandlerTest {
   void validOidcUserSetsAccessTokenClearsOAuthCookieAndRedirectsToDashboard() throws Exception {
     MockHttpServletResponse response = new MockHttpServletResponse();
     when(authService.loginWithGoogle(
-            new GoogleIdentity("google-subject", "user@example.com", "Google User", true)))
+            new GoogleIdentity("google-subject", "user@gmail.com", "Google User", true, null)))
         .thenReturn(
             new AuthService.AuthResult(
                 new SessionTokens(
@@ -75,12 +87,12 @@ class GoogleOAuth2SuccessHandlerTest {
                     Instant.now().plusSeconds(900),
                     Instant.now().plusSeconds(604800)),
                 new AuthResponse(
-                    new AuthResponse.UserSummary(USER_ID, "user@example.com", "Google User"))));
+                    new AuthResponse.UserSummary(USER_ID, "user@gmail.com", "Google User"))));
 
     handler.onAuthenticationSuccess(
         new MockHttpServletRequest(),
         response,
-        googleAuthentication(oidcUser("user@example.com", true)));
+        googleAuthentication(oidcUser("user@gmail.com", true)));
 
     assertThat(response.getRedirectedUrl()).isEqualTo("http://localhost:3000/dashboard");
     assertThat(hasAccessTokenCookie(response)).isTrue();
@@ -88,17 +100,119 @@ class GoogleOAuth2SuccessHandlerTest {
     assertThat(hasClearingCsrfCookie(response)).isTrue();
     verify(authService)
         .loginWithGoogle(
-            new GoogleIdentity("google-subject", "user@example.com", "Google User", true));
+            new GoogleIdentity("google-subject", "user@gmail.com", "Google User", true, null));
+  }
+
+  @Test
+  void ownershipClaimsComeOnlyFromIdTokenEvenWithConflictingUserInfo() throws Exception {
+    var idClaims =
+        Map.<String, Object>of(
+            "sub", "google-subject", "email", "third-party@example.com", "email_verified", true);
+    var userInfo =
+        new OidcUserInfo(
+            Map.of(
+                "sub",
+                "google-subject",
+                "email",
+                "user@gmail.com",
+                "email_verified",
+                true,
+                "hd",
+                "example.com"));
+    var principal =
+        new DefaultOidcUser(
+            List.of(new SimpleGrantedAuthority("ROLE_USER")),
+            new OidcIdToken("id-token", Instant.now(), Instant.now().plusSeconds(60), idClaims),
+            userInfo);
+    var identity =
+        new GoogleIdentity("google-subject", "third-party@example.com", null, true, null);
+    when(authService.loginWithGoogle(identity)).thenThrow(new AuthenticationRequiredException());
+    expectFailure(googleAuthentication(principal), true);
+    verify(authService).loginWithGoogle(identity);
+  }
+
+  @Test
+  void malformedTypedClaimsCannotAuthorizeFirstLink() throws Exception {
+    var claims =
+        Map.<String, Object>of(
+            "sub",
+            "google-subject",
+            "email",
+            "user@gmail.com",
+            "email_verified",
+            "true",
+            "hd",
+            List.of("example.com"));
+    var principal =
+        new DefaultOidcUser(
+            List.of(new SimpleGrantedAuthority("ROLE_USER")),
+            new OidcIdToken("id-token", Instant.now(), Instant.now().plusSeconds(60), claims));
+    var identity =
+        new GoogleIdentity("google-subject", "user@gmail.com", null, false, List.of("example.com"));
+    when(authService.loginWithGoogle(identity)).thenThrow(new AuthenticationRequiredException());
+    expectFailure(googleAuthentication(principal), true);
+    verify(authService).loginWithGoogle(identity);
+  }
+
+  @Test
+  void decoderKeepsGoogleOwnershipClaimTypesWhileValidatingToken() throws Exception {
+    // Use a signed, local token to exercise the production claim conversion without network I/O.
+    String secret = "local-synthetic-signing-key-at-least-32-bytes";
+    var registration =
+        ClientRegistration.withRegistrationId("google")
+            .clientId("synthetic-client")
+            .clientSecret(secret)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .redirectUri("https://example.test/callback")
+            .authorizationUri("https://example.test/authorize")
+            .tokenUri("https://example.test/token")
+            .issuerUri("https://example.test")
+            .scope("openid")
+            .build();
+    var factory =
+        (OidcIdTokenDecoderFactory) new SecurityConfig(null, null, null).idTokenDecoderFactory();
+    factory.setJwsAlgorithmResolver(ignored -> MacAlgorithm.HS256);
+    var now = Instant.now();
+    var signed =
+        new SignedJWT(
+            new JWSHeader(JWSAlgorithm.HS256),
+            new JWTClaimsSet.Builder()
+                .issuer("https://example.test")
+                .subject("google-subject")
+                .audience("synthetic-client")
+                .issueTime(Date.from(now))
+                .expirationTime(Date.from(now.plusSeconds(60)))
+                .claim("email", "user@gmail.com")
+                .claim("email_verified", "true")
+                .claim("hd", List.of("example.com"))
+                .build());
+    signed.sign(new MACSigner(secret));
+    var decoded = factory.createDecoder(registration).decode(signed.serialize());
+    assertThat(decoded.getClaims().get("email_verified") instanceof String).isTrue();
+    assertThat(decoded.getClaims().get("hd") instanceof List<?>).isTrue();
+    var principal =
+        new DefaultOidcUser(
+            List.of(new SimpleGrantedAuthority("ROLE_USER")),
+            new OidcIdToken(
+                decoded.getTokenValue(),
+                decoded.getIssuedAt(),
+                decoded.getExpiresAt(),
+                decoded.getClaims()));
+    var identity =
+        new GoogleIdentity("google-subject", "user@gmail.com", null, false, List.of("example.com"));
+    when(authService.loginWithGoogle(identity)).thenThrow(new AuthenticationRequiredException());
+    expectFailure(googleAuthentication(principal), true);
+    verify(authService).loginWithGoogle(identity);
   }
 
   @Test
   void wrongRegistrationIdFailsWithoutSettingAccessToken() throws Exception {
-    expectFailure(oauth2Authentication("github", oidcUser("user@example.com", true)), false);
+    expectFailure(oauth2Authentication("github", oidcUser("user@gmail.com", true)), false);
   }
 
   @Test
   void nonOidcPrincipalFailsWithoutSettingAccessToken() throws Exception {
-    expectFailure(new TestingAuthenticationToken("user@example.com", "credentials"), false);
+    expectFailure(new TestingAuthenticationToken("user@gmail.com", "credentials"), false);
   }
 
   @Test
@@ -120,7 +234,7 @@ class GoogleOAuth2SuccessHandlerTest {
             new IllegalStateException(
                 "provider-message-marker oauth-code-marker oauth-token-marker oauth-state-marker"));
 
-    expectFailure(googleAuthentication(oidcUser("user@example.com", true)), true);
+    expectFailure(googleAuthentication(oidcUser("user@gmail.com", true)), true);
 
     assertThat(output.getOut())
         .contains(
@@ -141,6 +255,8 @@ class GoogleOAuth2SuccessHandlerTest {
     assertThat(response.getRedirectedUrl())
         .isEqualTo("http://localhost:3000/login?oauthError=google");
     assertThat(hasAccessTokenCookie(response)).isFalse();
+    assertThat(response.getHeaders(HttpHeaders.SET_COOKIE))
+        .noneMatch(header -> header.startsWith(CookieService.REFRESH_TOKEN_COOKIE_NAME + "="));
     assertThat(hasClearingOAuthCookie(response)).isTrue();
 
     if (!authServiceExpected) {

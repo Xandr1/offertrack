@@ -222,7 +222,7 @@ export const LoginGoogleOAuthErrorMessage = ({
 
   return (
     <div className={formStyles.error}>
-      Could not sign in with Google. Please try again.
+      Could not sign in with Google. Use your existing sign-in method or register with email.
     </div>
   );
 };

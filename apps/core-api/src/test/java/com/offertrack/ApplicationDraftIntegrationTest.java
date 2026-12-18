@@ -89,7 +89,7 @@ class ApplicationDraftIntegrationTest {
         authService
             .loginWithGoogle(
                 new com.offertrack.auth.GoogleIdentity(
-                    "draft-subject", AUTHENTICATED_USER_EMAIL, "User", true))
+                    "draft-subject", AUTHENTICATED_USER_EMAIL, "User", true, "example.com"))
             .accessToken());
   }
 }

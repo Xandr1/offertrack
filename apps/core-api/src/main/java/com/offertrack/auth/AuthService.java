@@ -54,12 +54,10 @@ public class AuthService {
   }
 
   public AuthResult login(LoginRequest request) {
-    User discovered =
-        userRepository
-            .findByEmail(normalizeEmail(request.email()))
-            .orElseThrow(AuthService::invalidPassword);
-    String hash = discovered.passwordHash();
-    if (hash == null || !passwordService.matches(request.password(), hash)) throw invalidPassword();
+    User discovered = userRepository.findByEmail(normalizeEmail(request.email())).orElse(null);
+    String hash = discovered == null ? null : discovered.passwordHash();
+    boolean matches = passwordService.matches(request.password(), hash);
+    if (hash == null || !matches) throw invalidPassword();
     User user = userRepository.lockById(discovered.id()).orElseThrow(AuthService::invalidPassword);
     if (!Objects.equals(hash, user.passwordHash())) throw invalidPassword();
     if (user.emailVerifiedAt() == null) throw new EmailNotVerifiedException();
@@ -73,9 +71,7 @@ public class AuthService {
       return buildAuthResult(
           userRepository.lockById(linked).orElseThrow(AuthenticationRequiredException::new));
     }
-    if (!identity.emailVerified()
-        || !StringUtils.hasText(identity.email())
-        || identity.email().length() > 255) throw new AuthenticationRequiredException();
+    if (!identity.hasAuthoritativeEmail()) throw new AuthenticationRequiredException();
     String email = normalizeEmail(identity.email());
     OffsetDateTime now = OffsetDateTime.now(clock);
     String displayName = normalizeGoogleDisplayName(identity.name());

@@ -97,6 +97,29 @@ under `/auth` to include the narrow refresh cookie. Manually verify the real
 Google redirect/callback and account claim, including removal of the old
 unverified password. Verify fragment-only recovery links.
 
+Each staged browser project submits five policy-rejected passwords to each
+verification and reset form. Request validation precedes both token and IP
+quotas, so these submissions consume zero of the ten token and twenty IP
+attempts per policy per hour. The five policy-valid
+submissions per form run only against the isolated local stack, where each
+matrix consumes five of the default ten token attempts and five of the twenty
+IP attempts per hour. The same-tab and Mailpit scenarios also remain local,
+adding one admitted verification attempt each using their own links.
+The normal staged session flow budgets one cross-tab rotation and up to two
+rejected refresh attempts after logout-all and credential removal per project.
+The missing-CSRF request is rejected before the refresh guard, and the
+no-Web-Locks case expects zero rotations. Refresh has its own default
+120-per-IP limit per 15 minutes.
+
+The existing staged session tests budget five successful password logins per
+browser project (one cross-tab, one without Web Locks, and three logout-all
+logins). Across Chromium, Firefox, and WebKit, the shared staging account
+would need fifteen login attempts within one window, exceeding the default
+five-per-email limit per 15 minutes. Fifteen of the twenty IP attempts
+would leave five in a clean IP window.
+Treat this shared-account quota issue as a separate acceptance constraint when
+planning authorized staging runs.
+
 Run `E2E_RATE_LIMIT_PROBE=true` separately when consuming that source IP's login
 window is acceptable; forged forwarding headers must not select a different
 rate-limit IP. Inspect sanitized auth outcomes, request correlation, and actual
@@ -168,8 +191,67 @@ differ. An outstanding reset link for an ineligible account returns
 A successful reset invalidates all outstanding reset links and revokes all
 existing sessions, including Google sessions. Users sign in again after reset.
 Google-only users must recover access through Google. An older passwordless
-account without a linked subject still depends on Google's verified email for
-its first link. Access to the mailbox alone cannot add an OfferTrack password.
+account without a linked subject needs a valid verified Gmail address or a
+valid Workspace hosted-domain claim for its first link. Access to the mailbox
+alone cannot add an OfferTrack password.
+
+## Google ownership and password policy cutover
+
+Deploy the matching session-aware Core and Web revisions together under
+maintenance. Core applies the authority rule before creating or claiming a
+user or linking a subject. Linked subjects continue to resolve to their stored
+users even if Google changes or omits email. Before rollout, run this read-only
+aggregate query with the authorized database role, using the existing secure
+connection procedure.
+
+```sql
+SELECT count(*)
+FROM users u
+WHERE u.email_verified_at IS NOT NULL
+  AND u.password_hash IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM user_identities i
+    WHERE i.user_id = u.id AND i.provider = 'google'
+  );
+```
+
+Record only the count. These legacy accounts may be locked out if Google is
+not authoritative for their email. Escalate a nonzero count to the account
+owner for resolution before rollout, with no automatic backfill or email-only
+password enrollment. Keep identifiers and credentials out of operator reports.
+
+Verify the real Google callback with disposable Gmail, Workspace, and
+third-party Google accounts. Confirm first linking succeeds for verified Gmail
+and Workspace, including pending claims, and a third-party address without
+Google authority fails with neutral sign-in guidance and no session cookies.
+Verify linked-subject sign-in after an email change, separation of aliases,
+and retention of existing verified passwords. Confirm rejected callbacks
+clear the OAuth request cookie. Local synthetic OIDC tests do not establish
+live provider acceptance.
+
+Password login retains the existing bcrypt format and accepts legacy passwords
+within its 72-byte limit. New passwords in email verification and password
+reset require 15–64 Unicode code points and at most 72 UTF-8 bytes. Embedded
+carriage returns and line feeds are rejected because browser password inputs
+strip them. Core checks the whole candidate, case-insensitively, against a
+small local blocklist.
+The list is independently curated from commonplace strings and predictable
+patterns, including well-known compromised examples published by the
+[UK NCSC](https://www.ncsc.gov.uk/news/most-hacked-passwords-revealed-as-uk-cyber-survey-exposes-gaps-in-online-security),
+length-valid examples reported in [published password guessability research](https://www.usenix.org/conference/usenixsecurity15/technical-sessions/presentation/ur),
+and original OfferTrack-specific examples. Individual commonplace strings and
+published factual examples are freely reusable. The original selection is
+OfferTrack source code. No third-party compilation or breach corpus is imported.
+The list is intentionally limited and cannot establish that a password has
+never appeared in a breach. No network lookups occur.
+
+Check both current password forms, including Unicode, spaces, and a rejected
+predictable password followed by successful submission of the same link.
+Existing passwords need no migration or forced reset. On failure, restore
+maintenance and roll forward or use a previously verified session-aware
+Core/Web pair with compatible ownership, recovery and email-first contracts.
+Preserve Google identities, cleared credentials, revoked sessions and
+consumed tokens during rollback.
 
 ## Staging recovery
 

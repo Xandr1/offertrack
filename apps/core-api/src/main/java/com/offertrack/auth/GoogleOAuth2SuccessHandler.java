@@ -4,13 +4,13 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken;
 import org.springframework.security.oauth2.core.oidc.user.OidcUser;
 import org.springframework.security.web.authentication.AuthenticationSuccessHandler;
-import org.springframework.util.StringUtils;
 
 public class GoogleOAuth2SuccessHandler implements AuthenticationSuccessHandler {
   private static final Logger log = LoggerFactory.getLogger(GoogleOAuth2SuccessHandler.class);
@@ -53,15 +53,18 @@ public class GoogleOAuth2SuccessHandler implements AuthenticationSuccessHandler 
 
     try {
       OidcUser oidcUser = requireGoogleOidcUser(authentication);
-      String name = displayName(oidcUser);
-
+      Map<String, Object> claims = oidcUser.getIdToken().getClaims();
+      Object hostedDomain = claims.get("hd");
+      // An explicitly null hosted-domain claim is malformed; absence is allowed.
+      if (hostedDomain == null && claims.containsKey("hd")) hostedDomain = "";
       result =
           authService.loginWithGoogle(
               new GoogleIdentity(
-                  oidcUser.getSubject(),
-                  oidcUser.getEmail(),
-                  name,
-                  Boolean.TRUE.equals(oidcUser.getEmailVerified())));
+                  stringClaim(claims, "sub"),
+                  stringClaim(claims, "email"),
+                  stringClaim(claims, "name"),
+                  Boolean.TRUE.equals(claims.get("email_verified")),
+                  hostedDomain));
     } catch (RuntimeException exception) {
       log.warn(
           "oauth_login_failed operation=google_oauth_login error_type={}",
@@ -94,12 +97,8 @@ public class GoogleOAuth2SuccessHandler implements AuthenticationSuccessHandler 
     return oidcUser;
   }
 
-  private String displayName(OidcUser oidcUser) {
-    if (StringUtils.hasText(oidcUser.getFullName())) {
-      return oidcUser.getFullName();
-    }
-
-    return null;
+  private static String stringClaim(Map<String, Object> claims, String name) {
+    return claims.get(name) instanceof String value ? value : null;
   }
 
   private void redirectToFailure(HttpServletResponse response) throws IOException {

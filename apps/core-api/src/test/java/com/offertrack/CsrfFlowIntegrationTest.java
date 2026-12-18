@@ -59,7 +59,8 @@ class CsrfFlowIntegrationTest {
     String accessToken =
         authService
             .loginWithGoogle(
-                new com.offertrack.auth.GoogleIdentity("csrf-subject", user.email(), "User", true))
+                new com.offertrack.auth.GoogleIdentity(
+                    "csrf-subject", user.email(), "User", true, "example.com"))
             .accessToken();
 
     MvcResult csrfResult =

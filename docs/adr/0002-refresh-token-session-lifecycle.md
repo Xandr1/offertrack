@@ -33,15 +33,22 @@ They are never normalized, truncated, displayed as names, or logged.
 
 An existing Google subject authenticates its linked user even when Google email
 changes; it never silently moves the identity or updates the OfferTrack email.
-A first identity requires Google's verified email. A new email creates an
-OAuth-only user. An existing verified account retains its password. An existing
-unverified account is claimed atomically: clear its password, verify its email,
+A first identity requires a valid, bounded, verified email and Google's
+authority over that address. The validated ID token supplies the opaque subject,
+email, verification flag, and hosted domain. Accept the exact Gmail domain or
+a valid Google Workspace hosted-domain claim. UserInfo and callback parameters
+cannot establish ownership. See [Google's ID token guidance](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token).
+A new authoritative email creates an OAuth-only user. An existing verified
+account retains its password. An existing unverified account is claimed
+atomically: clear its password, verify its email,
 consume its recovery tokens, revoke its sessions, link the identity, and create
 the new session. This prevents the pre-registration password from authenticating.
 
-Existing OAuth-only users are linked lazily through verified email on their next
-Google login. No fabricated subjects or display-name backfills. A changed email
-before first linking cannot establish ownership of an old row. Historical
+Existing OAuth-only users are linked lazily on their next Google login if
+their email meets the first-link authority rule. Verified legacy passwordless
+users without a linked subject may require owner resolution before rollout.
+No fabricated subjects or display-name backfills. A changed email before first
+linking cannot establish ownership of an old row. Historical
 verified accounts are not automatically cleared; this cannot repair or identify
 all historical pre-hijacking.
 

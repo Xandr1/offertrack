@@ -37,6 +37,7 @@ import com.offertrack.users.UserRepository;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -60,20 +61,23 @@ import org.springframework.mail.MailSendException;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.databind.json.JsonMapper;
 
 @SpringBootTest(properties = "management.health.mail.enabled=false")
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(TestcontainersConfiguration.class)
 class AuthFlowIntegrationTest {
-  private static final String PASSWORD = "Password1";
-  private static final String NEW_PASSWORD = "NewPassword1";
+  private static final String PASSWORD = "initial synthetic passphrase";
+  private static final String NEW_PASSWORD = "new synthetic passphrase one";
   private static final Pattern EMAIL_TOKEN_PATTERN = Pattern.compile("token=([A-Za-z0-9_-]+)");
 
   @Autowired private MockMvc mockMvc;
+  @Autowired private JsonMapper mapper;
   @Autowired private UserRepository userRepository;
-  @Autowired private PasswordService passwordService;
+  @MockitoSpyBean private PasswordService passwordService;
   @Autowired private AuthTokenService authTokenService;
   @Autowired private AuthService authService;
   @Autowired private DSLContext dsl;
@@ -187,7 +191,7 @@ class AuthFlowIntegrationTest {
   void registrationAndResendKeepEstablishedAccountsUnchanged() throws Exception {
     var linked =
         authService.loginWithGoogle(
-            new GoogleIdentity("existing", "google@example.com", null, true));
+            new GoogleIdentity("existing", "google@example.com", null, true, "example.com"));
     var local = createVerifiedUser("verified@example.com");
     for (UUID id : List.of(local.id(), linked.response().user().id())) {
       User before = userRepository.findById(id).orElseThrow();
@@ -279,7 +283,9 @@ class AuthFlowIntegrationTest {
   @Test
   void deniedLoginReturnsStableRateLimitContractBeforeAuthentication() throws Exception {
     createVerifiedUser("limited@example.com");
+    org.mockito.Mockito.clearInvocations(passwordService);
     doThrow(new RateLimitExceededException(37))
+        .doThrow(new RateLimitServiceUnavailableException())
         .when(rateLimitGuard)
         .checkLogin("limited@example.com", "127.0.0.1");
 
@@ -293,6 +299,212 @@ class AuthFlowIntegrationTest {
         .andExpect(header().string(HttpHeaders.RETRY_AFTER, "37"))
         .andExpect(jsonPath("$.code").value("RATE_LIMITED"))
         .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME));
+    mockMvc
+        .perform(
+            post("/auth/login")
+                .with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(loginJson("limited@example.com")))
+        .andExpect(status().isServiceUnavailable())
+        .andExpect(jsonPath("$.code").value("RATE_LIMIT_SERVICE_UNAVAILABLE"))
+        .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME));
+    verifyNoInteractions(passwordService);
+  }
+
+  @Test
+  void loginBoundsInputAndKeepsShortLegacyPasswordsUsable() throws Exception {
+    var user =
+        userRepository.createUser(
+            "legacy-login@example.com", passwordService.hash("Password1"), null);
+    userRepository.markEmailVerified(user.id(), OffsetDateTime.now());
+    org.mockito.Mockito.clearInvocations(passwordService);
+    for (String body :
+        List.of(
+            loginJson("a".repeat(244) + "@example.com", "Password1"),
+            loginJson(user.email(), "x".repeat(73)),
+            loginJson(user.email(), "x".repeat(13) + "😀".repeat(15)))) {
+      mockMvc
+          .perform(
+              post("/auth/login")
+                  .with(csrf())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(body))
+          .andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+    }
+    verifyNoInteractions(rateLimitGuard, passwordService);
+    mockMvc
+        .perform(
+            post("/auth/login")
+                .with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(loginJson(user.email(), "Password1")))
+        .andExpect(status().isOk());
+    verify(passwordService).matches("Password1", user.passwordHash());
+  }
+
+  @Test
+  void bothNewPasswordEndpointsEnforcePolicyBeforeChangingState() throws Exception {
+    var invalid =
+        List.of(
+            "x".repeat(14),
+            "😀".repeat(14),
+            "x".repeat(65),
+            "x".repeat(13) + "😀".repeat(15),
+            "OfferTrackPassword",
+            "1234567890123456",
+            " ".repeat(15),
+            "\u00a0".repeat(15),
+            "\\uD800" + "x".repeat(15));
+    var valid =
+        List.of(
+            "x".repeat(15),
+            "😀".repeat(15),
+            "x".repeat(64),
+            "x".repeat(12) + "😀".repeat(15),
+            " a single class phrase ",
+            "offertrackpassword longer phrase");
+    for (String candidate : valid) {
+      var pending = registerViaApi(UUID.randomUUID() + "@example.com");
+      var existing = createVerifiedUser(UUID.randomUUID() + "@example.com");
+      String resetToken = authTokenService.createPasswordResetToken(existing.id());
+      for (String rejected : invalid) {
+        for (String path : List.of("/auth/email/verify", "/auth/password/reset")) {
+          String token = path.endsWith("verify") ? pending.token() : resetToken;
+          mockMvc
+              .perform(
+                  post(path)
+                      .with(csrf())
+                      .contentType(MediaType.APPLICATION_JSON)
+                      .content(passwordResetJson(token, rejected)))
+              .andExpect(status().isBadRequest())
+              .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+              .andExpect(jsonPath("$.fieldErrors[*].field").value(hasItem("newPassword")));
+        }
+      }
+      assertThat(countUnconsumedTokens(pending.userId())).isEqualTo(1);
+      assertThat(userRepository.findById(pending.userId()).orElseThrow().passwordHash()).isNull();
+      assertThat(countActivePasswordResetTokens(existing.id())).isEqualTo(1);
+      assertThat(
+              userRepository
+                  .findById(existing.id())
+                  .orElseThrow()
+                  .passwordHash()
+                  .equals(existing.passwordHash()))
+          .isTrue();
+      mockMvc
+          .perform(verificationRequest(pending.token(), candidate).with(csrf()))
+          .andExpect(status().isOk());
+      resetPasswordViaApi(resetToken, candidate);
+      for (UUID id : List.of(pending.userId(), existing.id())) {
+        assertThat(
+                passwordService.matches(
+                    candidate, userRepository.findById(id).orElseThrow().passwordHash()))
+            .isTrue();
+      }
+      reset(mailSender);
+    }
+  }
+
+  @Test
+  void bothNewPasswordEndpointsRejectLineBreaksAndLeaveLinksUsable() throws Exception {
+    var pending = registerViaApi("line-break-verification@example.com");
+    var existing = createVerifiedUser("line-break-reset@example.com");
+    String resetToken = authTokenService.createPasswordResetToken(existing.id());
+    org.mockito.Mockito.clearInvocations(passwordService, rateLimitGuard);
+
+    for (String lineBreak : List.of("\r", "\n", "\r\n")) {
+      String rejected = "synthetic" + lineBreak + " passphrase";
+      for (String path : List.of("/auth/email/verify", "/auth/password/reset")) {
+        String token = path.endsWith("verify") ? pending.token() : resetToken;
+        mockMvc
+            .perform(
+                post(path)
+                    .with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(
+                        mapper.writeValueAsString(Map.of("token", token, "newPassword", rejected))))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+            .andExpect(
+                jsonPath("$.fieldErrors[?(@.field == 'newPassword')].message")
+                    .value(hasItem("Password must not contain line breaks")));
+      }
+    }
+
+    verifyNoInteractions(rateLimitGuard, passwordService);
+    assertThat(countUnconsumedTokens(pending.userId())).isEqualTo(1);
+    assertThat(userRepository.findById(pending.userId()).orElseThrow().passwordHash()).isNull();
+    assertThat(countActivePasswordResetTokens(existing.id())).isEqualTo(1);
+    assertThat(
+            userRepository
+                .findById(existing.id())
+                .orElseThrow()
+                .passwordHash()
+                .equals(existing.passwordHash()))
+        .isTrue();
+
+    String accepted = " a round trip passphrase 😀 ";
+    mockMvc
+        .perform(verificationRequest(pending.token(), accepted).with(csrf()))
+        .andExpect(status().isOk());
+    resetPasswordViaApi(resetToken, accepted);
+    for (UUID id : List.of(pending.userId(), existing.id())) {
+      assertThat(
+              passwordService.matches(
+                  accepted, userRepository.findById(id).orElseThrow().passwordHash()))
+          .isTrue();
+    }
+  }
+
+  @Test
+  void legacyLoginRetainsEmbeddedLineBreaks() throws Exception {
+    String legacyPassword = "legacy\r\npassword";
+    var user =
+        userRepository.createUser(
+            "legacy-line-break@example.com", passwordService.hash(legacyPassword), null);
+    userRepository.markEmailVerified(user.id(), OffsetDateTime.now());
+    mockMvc
+        .perform(
+            post("/auth/login")
+                .with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                    mapper.writeValueAsString(
+                        Map.of("email", user.email(), "password", legacyPassword))))
+        .andExpect(status().isOk());
+  }
+
+  @Test
+  void deniedFirstLinkLeavesPendingCredentialsSessionsAndTokensUntouched() {
+    var pending = createUnverifiedUser("pending-third-party@example.com");
+    authTokenService.createEmailVerificationToken(pending.id());
+    authTokenService.createPasswordResetToken(pending.id());
+    assertThatThrownBy(
+            () ->
+                authService.loginWithGoogle(
+                    new GoogleIdentity("unlinked", pending.email(), "Google User", true, null)))
+        .isInstanceOf(com.offertrack.auth.AuthenticationRequiredException.class);
+    assertThat(userRepository.findById(pending.id()).orElseThrow().equals(pending)).isTrue();
+    assertThat(countUnconsumedTokens(pending.id())).isEqualTo(2);
+    assertThat(dsl.fetchCount(AUTH_SESSIONS)).isZero();
+    assertThat(dsl.fetchCount(org.jooq.impl.DSL.table("user_identities"))).isZero();
+  }
+
+  @Test
+  void gmailAliasesRemainDistinctAndLinkedSubjectIgnoresNonAuthoritativeEmail() {
+    var first =
+        authService.loginWithGoogle(
+            new GoogleIdentity("first", "User@gmail.com", null, true, null));
+    var alias =
+        authService.loginWithGoogle(
+            new GoogleIdentity("second", "User+alias@gmail.com", null, true, null));
+    assertThat(first.response().user().id()).isNotEqualTo(alias.response().user().id());
+    var repeated =
+        authService.loginWithGoogle(
+            new GoogleIdentity("first", "third-party@example.com", null, true, null));
+    assertThat(repeated.response().user().id()).isEqualTo(first.response().user().id());
+    assertThat(repeated.response().user().email()).isEqualTo("user@gmail.com");
   }
 
   @Test
@@ -300,7 +512,7 @@ class AuthFlowIntegrationTest {
     AuthService.AuthResult result =
         authService.loginWithGoogle(
             new com.offertrack.auth.GoogleIdentity(
-                "test-subject", "  New.Google@Example.COM ", "Google User", true));
+                "test-subject", "  New.Google@Example.COM ", "Google User", true, "example.com"));
 
     User user = userRepository.findByEmail("new.google@example.com").orElseThrow();
     assertThat(result.response().user().id()).isEqualTo(user.id());
@@ -329,7 +541,11 @@ class AuthFlowIntegrationTest {
                             start.await();
                             return authService.loginWithGoogle(
                                 new com.offertrack.auth.GoogleIdentity(
-                                    "race-subject", "Race.Google@Example.com", "Race User", true));
+                                    "race-subject",
+                                    "Race.Google@Example.com",
+                                    "Race User",
+                                    true,
+                                    "example.com"));
                           }))
               .toList();
 
@@ -361,7 +577,7 @@ class AuthFlowIntegrationTest {
     AuthService.AuthResult result =
         authService.loginWithGoogle(
             new com.offertrack.auth.GoogleIdentity(
-                "test-subject", " SAME@example.com ", "Google Name", true));
+                "test-subject", " SAME@example.com ", "Google Name", true, "example.com"));
 
     assertThat(result.response().user().id()).isEqualTo(existingUser.id());
     assertThat(dsl.fetchCount(USERS, USERS.EMAIL.eq("same@example.com"))).isEqualTo(1);
@@ -376,7 +592,11 @@ class AuthFlowIntegrationTest {
     AuthService.AuthResult result =
         authService.loginWithGoogle(
             new com.offertrack.auth.GoogleIdentity(
-                "test-subject", "unverified-google@example.com", "Google Name", true));
+                "test-subject",
+                "unverified-google@example.com",
+                "Google Name",
+                true,
+                "example.com"));
 
     User updatedUser = userRepository.findByEmail("unverified-google@example.com").orElseThrow();
     assertThat(result.response().user().id()).isEqualTo(existingUser.id());
@@ -394,25 +614,25 @@ class AuthFlowIntegrationTest {
             () ->
                 authService.loginWithGoogle(
                     new com.offertrack.auth.GoogleIdentity(
-                        "test-subject", null, "Missing Email", true)))
+                        "test-subject", null, "Missing Email", true, "example.com")))
         .isInstanceOf(com.offertrack.auth.AuthenticationRequiredException.class);
     assertThatThrownBy(
             () ->
                 authService.loginWithGoogle(
                     new com.offertrack.auth.GoogleIdentity(
-                        "test-subject", " ", "Missing Email", true)))
+                        "test-subject", " ", "Missing Email", true, "example.com")))
         .isInstanceOf(com.offertrack.auth.AuthenticationRequiredException.class);
     assertThatThrownBy(
             () ->
                 authService.loginWithGoogle(
                     new com.offertrack.auth.GoogleIdentity(
-                        "test-subject", "new-unverified-google@example.com", "Name", false)))
+                        "test-subject", "new-unverified-google@example.com", "Name", false, null)))
         .isInstanceOf(com.offertrack.auth.AuthenticationRequiredException.class);
     assertThatThrownBy(
             () ->
                 authService.loginWithGoogle(
                     new com.offertrack.auth.GoogleIdentity(
-                        "test-subject", "unchanged-google@example.com", "Name", false)))
+                        "test-subject", "unchanged-google@example.com", "Name", false, null)))
         .isInstanceOf(com.offertrack.auth.AuthenticationRequiredException.class);
 
     User unchangedUser = userRepository.findByEmail("unchanged-google@example.com").orElseThrow();
@@ -497,20 +717,29 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
-  void loginReturnsGenericInvalidCredentialsForUserWithoutPasswordHash() throws Exception {
+  void loginReturnsIdenticalInvalidCredentialsForUnknownPasswordlessAndWrongPassword()
+      throws Exception {
     User user = createVerifiedUser("oauth-only@example.com");
     setPasswordHash(user.id(), null);
-
-    mockMvc
-        .perform(
-            post("/auth/login")
-                .with(csrf())
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("oauth-only@example.com")))
-        .andExpect(status().isUnauthorized())
-        .andExpect(jsonPath("$.code").value("REQUEST_FAILED"))
-        .andExpect(jsonPath("$.message").value("Invalid email or password"))
-        .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME));
+    User local = createVerifiedUser("local@example.com");
+    org.mockito.Mockito.clearInvocations(passwordService);
+    String wrong = "😀".repeat(18); // Exactly 72 UTF-8 bytes.
+    for (String email : List.of("oauth-only@example.com", "unknown@example.com", local.email())) {
+      mockMvc
+          .perform(
+              post("/auth/login")
+                  .with(csrf())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(loginJson(email, wrong)))
+          .andExpect(status().isUnauthorized())
+          .andExpect(jsonPath("$.code").value("REQUEST_FAILED"))
+          .andExpect(jsonPath("$.message").value("Invalid email or password"))
+          .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME))
+          .andExpect(cookie().doesNotExist(CookieService.REFRESH_TOKEN_COOKIE_NAME));
+    }
+    verify(passwordService, times(2)).matches(wrong, null);
+    verify(passwordService).matches(wrong, local.passwordHash());
+    org.mockito.Mockito.verifyNoMoreInteractions(passwordService);
   }
 
   @Test
@@ -573,7 +802,7 @@ class AuthFlowIntegrationTest {
   void oldClientsInvalidFieldsAndMissingCsrfLeaveCompletionLinkUsable() throws Exception {
     var pending = registerViaApi("validation@example.com");
     mockMvc
-        .perform(verificationRequest(pending.token(), PASSWORD))
+        .perform(verificationRequest(pending.token(), NEW_PASSWORD))
         .andExpect(status().isForbidden());
     for (String body :
         List.of(
@@ -581,7 +810,7 @@ class AuthFlowIntegrationTest {
             passwordResetJson(pending.token(), "Password1" + "😀".repeat(16)),
             "{\"token\":\""
                 + pending.token()
-                + "\",\"newPassword\":\"Password1\",\"name\":\""
+                + "\",\"newPassword\":\"new synthetic passphrase one\",\"name\":\""
                 + "a".repeat(101)
                 + "\"}")) {
       mockMvc
@@ -603,7 +832,7 @@ class AuthFlowIntegrationTest {
                 .content(
                     "{\"token\":\""
                         + pending.token()
-                        + "\",\"newPassword\":\"Password1\",\"name\":\"New User\"}"))
+                        + "\",\"newPassword\":\"new synthetic passphrase one\",\"name\":\"New User\"}"))
         .andExpect(status().isOk());
     assertThat(userRepository.findById(pending.userId()).orElseThrow().name())
         .isEqualTo("New User");
@@ -618,12 +847,12 @@ class AuthFlowIntegrationTest {
         .checkEmailVerification(pending.token(), "127.0.0.1");
 
     mockMvc
-        .perform(verificationRequest(pending.token(), PASSWORD).with(csrf()))
+        .perform(verificationRequest(pending.token(), NEW_PASSWORD).with(csrf()))
         .andExpect(status().isTooManyRequests())
         .andExpect(header().string(HttpHeaders.RETRY_AFTER, "21"))
         .andExpect(jsonPath("$.code").value("RATE_LIMITED"));
     mockMvc
-        .perform(verificationRequest(pending.token(), PASSWORD).with(csrf()))
+        .perform(verificationRequest(pending.token(), NEW_PASSWORD).with(csrf()))
         .andExpect(status().isServiceUnavailable())
         .andExpect(jsonPath("$.code").value("RATE_LIMIT_SERVICE_UNAVAILABLE"));
     assertThat(countUnconsumedTokens(pending.userId())).isEqualTo(1);
@@ -699,7 +928,9 @@ class AuthFlowIntegrationTest {
       throws Exception {
     var googleUser =
         authService
-            .loginWithGoogle(new GoogleIdentity("forgot-subject", "google@example.com", null, true))
+            .loginWithGoogle(
+                new GoogleIdentity(
+                    "forgot-subject", "google@example.com", null, true, "example.com"))
             .response()
             .user();
     var legacyUser =
@@ -739,7 +970,8 @@ class AuthFlowIntegrationTest {
   @Test
   void forgotPasswordReplacesOutstandingTokenAndSendsEmailForMixedAccount() throws Exception {
     User user = createVerifiedUser("forgot@example.com");
-    authService.loginWithGoogle(new GoogleIdentity("mixed-subject", user.email(), null, true));
+    authService.loginWithGoogle(
+        new GoogleIdentity("mixed-subject", user.email(), null, true, "example.com"));
     authTokenService.createPasswordResetToken(user.id());
 
     mockMvc

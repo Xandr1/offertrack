@@ -23,7 +23,11 @@ import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.oauth2.client.oidc.authentication.OidcIdTokenDecoderFactory;
+import org.springframework.security.oauth2.client.registration.ClientRegistration;
 import org.springframework.security.oauth2.client.web.OAuth2AuthorizedClientRepository;
+import org.springframework.security.oauth2.core.converter.ClaimTypeConverter;
+import org.springframework.security.oauth2.jwt.JwtDecoderFactory;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
@@ -71,6 +75,23 @@ public class SecurityConfig {
     this.jwtAuthenticationFilter = jwtAuthenticationFilter;
     this.cookieProperties = cookieProperties;
     this.environment = environment;
+  }
+
+  @Bean
+  public JwtDecoderFactory<ClientRegistration> idTokenDecoderFactory() {
+    var factory = new OidcIdTokenDecoderFactory();
+    factory.setClaimTypeConverterFactory(
+        registration -> {
+          var converters = OidcIdTokenDecoderFactory.createDefaultClaimTypeConverters();
+          if ("google".equals(registration.getRegistrationId())) {
+            // Preserve the signed claim types for ownership decisions.
+            for (String claim : List.of("sub", "email", "email_verified", "hd")) {
+              converters.remove(claim);
+            }
+          }
+          return new ClaimTypeConverter(converters);
+        });
+    return factory;
   }
 
   @Bean
