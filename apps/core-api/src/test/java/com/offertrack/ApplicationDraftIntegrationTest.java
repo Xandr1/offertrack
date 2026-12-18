@@ -5,6 +5,7 @@ import static com.offertrack.jooq.generated.tables.JobApplications.JOB_APPLICATI
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -42,7 +43,9 @@ class ApplicationDraftIntegrationTest {
   @Autowired private DSLContext dsl;
 
   @MockitoBean private AiServiceClient aiServiceClient;
-  @MockitoBean private RateLimitGuard rateLimitGuard;
+
+  @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+  private RateLimitGuard rateLimitGuard;
 
   @BeforeEach
   void cleanDatabase() {
@@ -81,6 +84,81 @@ class ApplicationDraftIntegrationTest {
     verify(aiServiceClient).parseJob(any());
     assertThat(dsl.fetchCount(JOB_APPLICATIONS)).isZero();
     assertThat(dsl.fetchCount(APPLICATION_INTERVIEWS)).isZero();
+  }
+
+  @Test
+  void distinctPrincipalsSubmittingTheSameUrlGetIndependentDraftsAndQuotas() throws Exception {
+    var a =
+        authService.loginWithGoogle(
+            new com.offertrack.auth.GoogleIdentity(
+                "subject-a", "draft-a@example.com", null, true, "example.com"));
+    var b =
+        authService.loginWithGoogle(
+            new com.offertrack.auth.GoogleIdentity(
+                "subject-b", "draft-b@example.com", null, true, "example.com"));
+    var aCookie =
+        new jakarta.servlet.http.Cookie(CookieService.ACCESS_TOKEN_COOKIE_NAME, a.accessToken());
+    var bCookie =
+        new jakarta.servlet.http.Cookie(CookieService.ACCESS_TOKEN_COOKIE_NAME, b.accessToken());
+    String body = "{\"jobUrl\":\"example.com/jobs/123\"}";
+    mockMvc
+        .perform(
+            post("/api/applications/draft")
+                .with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isUnauthorized());
+    mockMvc
+        .perform(
+            post("/api/applications/draft")
+                .cookie(aCookie)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isForbidden());
+    verifyNoInteractions(aiServiceClient);
+    when(aiServiceClient.parseJob(any()))
+        .thenReturn(
+            new ApplicationDraftResponse(
+                "Draft A",
+                "Engineer",
+                "https://example.com/jobs/123",
+                null,
+                null,
+                ApplicationStage.INITIAL,
+                "Synthetic A",
+                List.of(),
+                List.of()),
+            new ApplicationDraftResponse(
+                "Draft B",
+                "Engineer",
+                "https://example.com/jobs/123",
+                null,
+                null,
+                ApplicationStage.INITIAL,
+                "Synthetic B",
+                List.of(),
+                List.of()));
+    mockMvc
+        .perform(
+            post("/api/applications/draft")
+                .with(csrf())
+                .cookie(aCookie)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.companyName").value("Draft A"));
+    mockMvc
+        .perform(
+            post("/api/applications/draft")
+                .with(csrf())
+                .cookie(bCookie)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.companyName").value("Draft B"));
+    verify(rateLimitGuard).checkAiDraft(a.response().user().id());
+    verify(rateLimitGuard).checkAiDraft(b.response().user().id());
+    assertThat(dsl.fetchCount(JOB_APPLICATIONS)).isZero();
   }
 
   private jakarta.servlet.http.Cookie accessTokenCookie() {

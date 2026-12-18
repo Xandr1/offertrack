@@ -175,6 +175,13 @@ public class SecurityConfig {
                       "Permissions-Policy",
                       "camera=(), microphone=(), geolocation=(), payment=(), usb=()"));
 
+          headers.addHeaderWriter(
+              (request, response) -> {
+                if (request.getRequestURI().startsWith("/api/")) {
+                  response.setHeader("Cache-Control", "private, no-store");
+                }
+              });
+
           if (ProtectedProfiles.isProtected(environment)) {
             headers.httpStrictTransportSecurity(
                 hsts ->

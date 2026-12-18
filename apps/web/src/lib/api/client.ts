@@ -259,13 +259,20 @@ export const request = async <T,>(
   const state = authState();
   const expectedUser = observedUserId;
   const protectedRequest = !path.startsWith("/auth/") && !path.startsWith("/oauth2/") && !path.startsWith("/login/oauth2/");
-  if (protectedRequest && state.signedOut) throw authenticationRequired();
+  const assertCurrentIdentity = () => {
+    if (protectedRequest && (authState().signedOut || authState().generation !== state.generation)) {
+      throw authenticationRequired();
+    }
+  };
+  assertCurrentIdentity();
   let retried = false;
   const method = (options.method ?? "GET").toUpperCase();
   const isUnsafe = unsafeMethods.has(method);
   const requestCsrfToken = isUnsafe ? await fetchCsrfToken() : undefined;
+  assertCurrentIdentity();
   let response = await performRequest(path, options, requestCsrfToken);
   let text = await response.text();
+  assertCurrentIdentity();
 
   if (!response.ok && isUnsafe) {
     const error = new ApiError(response.status, text);
@@ -278,6 +285,7 @@ export const request = async <T,>(
       if (isReplayableRequest(options)) {
         retried = true;
         const refreshedToken = await fetchCsrfToken();
+        assertCurrentIdentity();
         response = await performRequest(path, options, refreshedToken);
         text = await response.text();
       }
@@ -288,10 +296,12 @@ export const request = async <T,>(
       !response.ok && requiresAuthentication(new ApiError(response.status, text))) {
     await refreshAuthentication(state.generation, expectedUser);
     if (authState().generation !== state.generation) throw authenticationRequired();
-    response = await performRequest(path, options, isUnsafe ? await fetchCsrfToken() : undefined);
+    const retryToken = isUnsafe ? await fetchCsrfToken() : undefined;
+    assertCurrentIdentity();
+    response = await performRequest(path, options, retryToken);
     text = await response.text();
   }
-  if (protectedRequest && authState().generation !== state.generation) throw authenticationRequired();
+  assertCurrentIdentity();
   const result = readSuccessfulJson(response, text, schema);
   if (path === "/api/me") {
     const current = currentUserSchema.safeParse(result);

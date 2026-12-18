@@ -27,7 +27,8 @@ public class ApplicationInterviewRepository {
   private final DSLContext dsl;
 
   public ApplicationInterviewRepository(DSLContext dsl) {
-    this.dsl = dsl;
+    this.dsl =
+        dsl.configuration().deriveSettings(settings -> settings.withExecuteLogging(false)).dsl();
   }
 
   public List<ApplicationInterview> listByApplicationForUser(UUID applicationId, UUID userId) {

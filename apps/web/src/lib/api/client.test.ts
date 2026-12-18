@@ -34,6 +34,37 @@ describe("API client CSRF handling", () => {
     emitAuthEvent("signed-in");
   });
 
+  it("does not send an A mutation when the identity changes during its CSRF request", async () => {
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = request("/api/applications", z.unknown(), {
+      method: "POST", body: JSON.stringify({ marker: "private application A" }),
+    });
+    emitAuthEvent("signed-out");
+    emitAuthEvent("signed-in");
+    finish(jsonResponse({ token: "old-token", headerName: "X-XSRF-TOKEN" }));
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replay an old mutation after a late CSRF rejection", async () => {
+    let rejectOld!: (response: Response) => void;
+    let sent!: () => void;
+    const issued = new Promise<void>(resolve => { sent = resolve; });
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ token: "old-token", headerName: "X-XSRF-TOKEN" }))
+      .mockImplementationOnce(() => new Promise(resolve => { rejectOld = resolve; sent(); }));
+    const pending = request("/api/applications", z.unknown(), {
+      method: "POST", body: JSON.stringify({ marker: "private application A" }),
+    });
+    await issued;
+    emitAuthEvent("signed-out");
+    emitAuthEvent("signed-in");
+    rejectOld(jsonResponse({ code: "CSRF_INVALID" }, 403));
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("does not fetch or send a CSRF token for GET", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ ok: true }));
 

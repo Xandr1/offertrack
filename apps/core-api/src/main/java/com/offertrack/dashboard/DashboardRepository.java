@@ -35,7 +35,8 @@ public class DashboardRepository {
   private final DSLContext dsl;
 
   public DashboardRepository(DSLContext dsl) {
-    this.dsl = dsl;
+    this.dsl =
+        dsl.configuration().deriveSettings(settings -> settings.withExecuteLogging(false)).dsl();
   }
 
   public DashboardSummaryCounts getSummaryCounts(UUID userId) {

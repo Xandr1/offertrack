@@ -13,7 +13,8 @@ public class UserSettingsRepository {
   private final DSLContext dsl;
 
   public UserSettingsRepository(DSLContext dsl) {
-    this.dsl = dsl;
+    this.dsl =
+        dsl.configuration().deriveSettings(settings -> settings.withExecuteLogging(false)).dsl();
   }
 
   public Optional<UserSettings> findByUserId(UUID userId) {

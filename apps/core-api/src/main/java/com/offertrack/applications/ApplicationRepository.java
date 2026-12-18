@@ -22,7 +22,8 @@ public class ApplicationRepository {
   private final DSLContext dsl;
 
   public ApplicationRepository(DSLContext dsl) {
-    this.dsl = dsl;
+    this.dsl =
+        dsl.configuration().deriveSettings(settings -> settings.withExecuteLogging(false)).dsl();
   }
 
   public Application create(UUID userId, CreateApplicationRequest request, ApplicationStage stage) {
