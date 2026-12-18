@@ -59,3 +59,11 @@ pnpm run e2e
 Use `pnpm run test` when full local validation is appropriate.
 
 For infrastructure changes, run the existing Terraform and staging contract checks and preserve immutable-image, IAM, secret, networking, and rollback contracts.
+
+## PR delivery
+
+- For authorized PR work, use the requested branch or a descriptive `feat/<slug>`, `bugfix/<slug>` or other suitable prefixed branch. Keep review, planning and local-only tasks read-only on GitHub. Never push to main, force-push or duplicate a PR.
+- Review the full diff against `origin/main`, stage only intended files, run `git diff --cached --check`, commit and push with `git push -u origin <branch>`. Open the PR with `gh pr create --base main --head <branch> --title <title> --body-file <temporary-file>` or update the matching PR. Include scope, security, rollout, actual validation and gaps. Use a draft if validation is blocked.
+- Match the remote PR head to the pushed SHA. Watch all checks with `gh pr checks <number> --watch` and verify final results for that SHA, including downstream jobs and triggered advisory scans. Distinguish required, advisory, skipped, pending and missing checks. Never infer success from absent checks.
+- Inspect failures with `gh run view <run-id> --log-failed` and compare against base where useful. Fix only demonstrated, in-scope regressions, validate, commit, push to the same branch and recheck the new SHA. Report unrelated, infrastructure or unclear failures with job URL, failing step and sanitized evidence. Keep code and CI intact in those cases. Avoid speculative fixes, empty commits, blind reruns, weakened assertions and check bypasses.
+- Report PR URL, branch, base and final head SHAs, changed files, actual commands and results, CI links, fixes, deviations and remaining risks. Never merge, enable auto-merge, dispatch workflows, deploy or change repository or cloud settings as part of PR delivery.

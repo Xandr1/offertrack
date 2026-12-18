@@ -51,10 +51,14 @@ const ResetPasswordForm = ({ token, isCurrent }: ResetPasswordFormProps) => {
 
     try {
       await resetPassword({ token, newPassword });
-      if (isCurrent()) setIsReset(true);
+      if (isCurrent()) {
+        setNewPassword("");
+        setConfirmPassword("");
+        setIsReset(true);
+      }
     } catch (requestError) {
       if (isCurrent()) {
-        setError(getPasswordValidationMessage(requestError, newPassword.length) ?? getRequestErrorMessage(requestError));
+        setError(getPasswordValidationMessage(requestError) ?? getRequestErrorMessage(requestError));
       }
     } finally {
       if (isCurrent()) setIsSubmitting(false);
@@ -92,7 +96,7 @@ const ResetPasswordForm = ({ token, isCurrent }: ResetPasswordFormProps) => {
             required
           />
           <p className={textStyles.helper} id="reset-password-help">
-            Use 8–64 characters, including an uppercase letter, a lowercase letter, and a number.
+            Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.
           </p>
         </div>
 

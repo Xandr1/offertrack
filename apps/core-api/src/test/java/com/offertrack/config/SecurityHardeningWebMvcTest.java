@@ -400,7 +400,7 @@ class SecurityHardeningWebMvcTest {
                 "/auth/email/verify",
                 issued,
                 """
-                {"token":"verification-token-value","newPassword":"Valid123"}
+                {"token":"verification-token-value","newPassword":"valid synthetic passphrase"}
                 """,
                 remoteAddress))
         .andExpect(status().isOk());
@@ -430,7 +430,7 @@ class SecurityHardeningWebMvcTest {
                 "/auth/password/reset",
                 issued,
                 """
-                {"token":"reset-token-value","newPassword":"Valid123"}
+                {"token":"reset-token-value","newPassword":"valid synthetic passphrase"}
                 """,
                 remoteAddress))
         .andExpect(status().isOk());

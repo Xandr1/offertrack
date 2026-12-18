@@ -122,15 +122,24 @@ test("logout-all invalidates another browser session and missing refresh leads t
 for (const reset of [false, true]) {
   test(`${reset ? "password reset" : "registration completion"} shows human-readable password validation`, async ({ page }) => {
     await page.goto((reset ? "/reset-password" : "/verify-email") + "#token=" + "r".repeat(43));
-    await expect(page.getByText("Use 8–64 characters, including an uppercase letter, a lowercase letter, and a number.")).toBeVisible();
+    await expect(page.getByText("Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.")).toBeVisible();
     for (const [value, message] of [
-      ["Aa1", "Password must be at least 8 characters."],
-      ["Password1" + "x".repeat(56), "Password must be at most 64 characters."],
-      ["password1", "Password must include an uppercase letter, a lowercase letter, and a number."],
-      ["Password1" + "😀".repeat(16), "Password is too long."],
+      ["x".repeat(14), "Password must be at least 15 characters"],
+      ["😀".repeat(14), "Password must be at least 15 characters"],
+      ["x".repeat(65), "Password must be at most 64 characters"],
+      ["x".repeat(13) + "😀".repeat(15), "Password must be at most 72 UTF-8 bytes"],
+      ["offertrackpassword", "Password is too common or predictable. Choose a different password"],
+      ["x".repeat(15), "Link is invalid or expired."],
+      ["😀".repeat(15), "Link is invalid or expired."],
+      ["x".repeat(64), "Link is invalid or expired."],
+      ["x".repeat(12) + "😀".repeat(15), "Link is invalid or expired."],
+      [" a single class phrase ", "Link is invalid or expired."],
     ]) {
-      await page.getByLabel("New password", { exact: true }).fill(value);
-      await page.getByLabel("Confirm password", { exact: true }).fill(value);
+      const prefix = reset ? "reset-password" : "verify-email";
+      await fillAuthFields(page, {
+        [prefix + (reset ? "-new" : "-password")]: value,
+        [prefix + "-confirm"]: value,
+      });
       await page.getByRole("button", { name: reset ? "Reset password" : "Verify email and set password", exact: true }).click();
       await expect(page.locator("form").getByRole("alert")).toHaveText(message);
     }
@@ -285,12 +294,20 @@ test("local Mailpit registration requires explicit completion before sign-in", a
     expect(await page.locator("main").getAttribute("data-same-document")).toBe("true");
     expect(submissions).toBe(0);
     await fillAuthFields(page, {
+      "verify-email-password": "offertrackpassword",
+      "verify-email-confirm": "offertrackpassword",
+    });
+    await page.getByRole("button", { name: "Verify email and set password" }).click();
+    await expect(page.locator("form").getByRole("alert")).toHaveText(
+      "Password is too common or predictable. Choose a different password",
+    );
+    await fillAuthFields(page, {
       "verify-email-password": initialPassword,
       "verify-email-confirm": initialPassword,
     });
     await page.getByRole("button", { name: "Verify email and set password" }).click();
     await expect(page.getByRole("heading", { name: "Email verified" })).toBeVisible();
-    expect(submissions).toBe(1);
+    expect(submissions).toBe(2);
     const cookieNames = (await context.cookies(api + "/auth/refresh")).map(cookie => cookie.name);
     expect(cookieNames).not.toContain("access_token");
     expect(cookieNames).not.toContain("refresh_token");

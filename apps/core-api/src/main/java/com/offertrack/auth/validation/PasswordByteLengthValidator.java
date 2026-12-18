@@ -9,6 +9,14 @@ public final class PasswordByteLengthValidator
   @Override
   public boolean isValid(String value, ConstraintValidatorContext context) {
     // Presence is checked by @NotBlank; bcrypt's limit applies to encoded bytes.
-    return value == null || value.getBytes(StandardCharsets.UTF_8).length <= 72;
+    if (value == null) return true;
+    if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+      context.disableDefaultConstraintViolation();
+      context
+          .buildConstraintViolationWithTemplate("Password must contain valid Unicode")
+          .addConstraintViolation();
+      return false;
+    }
+    return value.getBytes(StandardCharsets.UTF_8).length <= 72;
   }
 }

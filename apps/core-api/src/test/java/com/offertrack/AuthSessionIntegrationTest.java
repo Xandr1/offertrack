@@ -49,6 +49,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Import(TestcontainersConfiguration.class)
 class AuthSessionIntegrationTest {
   @Autowired AuthService auth;
+  @Autowired GoogleOAuth2SuccessHandler googleHandler;
   @Autowired AuthSessionService sessions;
   @MockitoSpyBean UserRepository users;
   @Autowired AuthTokenService recovery;
@@ -72,7 +73,7 @@ class AuthSessionIntegrationTest {
   }
 
   private AuthService.AuthResult google(String subject, String email) {
-    return auth.loginWithGoogle(new GoogleIdentity(subject, email, "User", true));
+    return auth.loginWithGoogle(new GoogleIdentity(subject, email, "User", true, "example.com"));
   }
 
   private User verifiedPasswordUser(String email) {
@@ -104,10 +105,15 @@ class AuthSessionIntegrationTest {
     assertThat(users.findById(victim.id()).orElseThrow().emailVerifiedAt()).isNotNull();
     assertThatThrownBy(() -> auth.login(new LoginRequest("victim@example.com", "Attacker1")))
         .isInstanceOf(RuntimeException.class);
-    assertThatThrownBy(() -> auth.resetPassword(new ResetPasswordRequest(oldReset, "Attacker2")))
+    assertThatThrownBy(
+            () ->
+                auth.resetPassword(
+                    new ResetPasswordRequest(oldReset, "synthetic attacker replacement")))
         .isInstanceOf(InvalidAuthTokenException.class);
     assertThatThrownBy(
-            () -> auth.verifyEmail(new VerifyEmailRequest(oldVerification, "NewPassword1", null)))
+            () ->
+                auth.verifyEmail(
+                    new VerifyEmailRequest(oldVerification, "new synthetic passphrase one", null)))
         .isInstanceOf(InvalidAuthTokenException.class);
     assertThat(users.findById(victim.id()).orElseThrow().name()).isEqualTo("User");
     mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
@@ -118,10 +124,14 @@ class AuthSessionIntegrationTest {
     var pending = users.createUser("concurrent-verify@example.com", null, null);
     var first =
         new VerifyEmailRequest(
-            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", "First");
+            recovery.createEmailVerificationToken(pending.id()),
+            "new synthetic passphrase one",
+            "First");
     var second =
         new VerifyEmailRequest(
-            recovery.createEmailVerificationToken(pending.id()), "NewPassword2", "Second");
+            recovery.createEmailVerificationToken(pending.id()),
+            "new synthetic passphrase two",
+            "Second");
     var beforeUserLock = new CyclicBarrier(2);
     doAnswer(
             invocation -> {
@@ -155,7 +165,9 @@ class AuthSessionIntegrationTest {
             "google-race@example.com", passwords.hash("LegacyPassword1"), "Legacy name");
     var verification =
         new VerifyEmailRequest(
-            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", "Verified name");
+            recovery.createEmailVerificationToken(pending.id()),
+            "new synthetic passphrase one",
+            "Verified name");
     recovery.createPasswordResetToken(pending.id());
     Callable<Boolean> complete = () -> tryVerification(verification);
     Callable<AuthService.AuthResult> claim = () -> google("racing-owner", pending.email());
@@ -194,7 +206,9 @@ class AuthSessionIntegrationTest {
     var pending = users.createUser("resend-race@example.com", null, null);
     var verification =
         new VerifyEmailRequest(
-            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", null);
+            recovery.createEmailVerificationToken(pending.id()),
+            "new synthetic passphrase one",
+            null);
     Callable<Boolean> complete = () -> tryVerification(verification);
     Callable<GenericSuccessResponse> resend =
         () -> auth.resendVerificationEmail(new ResendVerificationRequest(pending.email()));
@@ -223,13 +237,15 @@ class AuthSessionIntegrationTest {
             "reset-race@example.com", passwords.hash("LegacyPassword1"), "Legacy name");
     var verification =
         new VerifyEmailRequest(
-            recovery.createEmailVerificationToken(pending.id()), "NewPassword1", "New name");
+            recovery.createEmailVerificationToken(pending.id()),
+            "new synthetic passphrase one",
+            "New name");
     String staleToken = recovery.createPasswordResetToken(pending.id());
     Callable<Boolean> complete = () -> tryVerification(verification);
     Callable<Boolean> reset =
         () -> {
           try {
-            auth.resetPassword(new ResetPasswordRequest(staleToken, "StalePassword1"));
+            auth.resetPassword(new ResetPasswordRequest(staleToken, "stale synthetic passphrase"));
             return true;
           } catch (InvalidAuthTokenException rejected) {
             return false;
@@ -243,7 +259,7 @@ class AuthSessionIntegrationTest {
     assertThat(results.second()).isEqualTo(!verificationFirst);
     assertThat(unconsumedRecoveryLinks(pending.id())).isZero();
     assertThat(users.findById(pending.id()).orElseThrow().name()).isEqualTo("New name");
-    assertLoginRejected(pending.email(), "StalePassword1");
+    assertLoginRejected(pending.email(), "stale synthetic passphrase");
     var login = auth.login(new LoginRequest(pending.email(), verification.newPassword()));
     mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
   }
@@ -317,7 +333,7 @@ class AuthSessionIntegrationTest {
     return post("/auth/email/verify")
         .with(csrf())
         .contentType("application/json")
-        .content("{\"token\":\"" + token + "\",\"newPassword\":\"NewPassword1\"}");
+        .content("{\"token\":\"" + token + "\",\"newPassword\":\"new synthetic passphrase one\"}");
   }
 
   private int unconsumedRecoveryLinks(UUID userId) {
@@ -381,11 +397,29 @@ class AuthSessionIntegrationTest {
         .isNotEqualTo(other.response().user().id());
     assertThat(repeated.response().user().email()).isEqualTo("first@example.com");
     assertThat(
-            auth.loginWithGoogle(new GoogleIdentity("subject-a", null, null, false))
+            auth.loginWithGoogle(new GoogleIdentity("subject-a", null, null, false, null))
                 .response()
                 .user()
                 .id())
         .isEqualTo(first.response().user().id());
+  }
+
+  @Test
+  void nonAuthoritativeFirstLinkCannotAffectVerifiedLocalAccount() {
+    var user = verifiedPasswordUser("third-party@example.com");
+    var login = auth.login(new LoginRequest(user.email(), "Password1"));
+    String reset = recovery.createPasswordResetToken(user.id());
+    assertThatThrownBy(
+            () ->
+                auth.loginWithGoogle(
+                    new GoogleIdentity("unlinked-subject", user.email(), "New name", true, null)))
+        .isInstanceOf(AuthenticationRequiredException.class);
+    assertThat(users.findById(user.id()).orElseThrow().equals(user)).isTrue();
+    assertThat(identities.hasGoogleIdentity(user.id())).isFalse();
+    assertThat(dsl.fetchCount(AUTH_SESSIONS)).isEqualTo(1);
+    assertThat(dsl.fetchCount(AUTH_SESSIONS, AUTH_SESSIONS.REVOKED_AT.isNotNull())).isZero();
+    assertThat(recovery.findUser(reset, AuthTokenPurpose.PASSWORD_RESET)).isEqualTo(user.id());
+    assertThat(sessions.refresh(login.tokens().refreshToken()).isPresent()).isTrue();
   }
 
   @Test
@@ -595,9 +629,9 @@ class AuthSessionIntegrationTest {
         .isInstanceOfSatisfying(
             ResponseStatusException.class,
             rejection -> assertThat(rejection.getStatusCode().value()).isEqualTo(401));
-    var newLogin = auth.login(new LoginRequest(user.email(), "NewPassword1"));
+    var newLogin = auth.login(new LoginRequest(user.email(), "new synthetic passphrase one"));
     mvc.perform(get("/api/me").cookie(access(newLogin.tokens()))).andExpect(status().isOk());
-    var linkedLogin = auth.loginWithGoogle(new GoogleIdentity("subject", null, null, false));
+    var linkedLogin = auth.loginWithGoogle(new GoogleIdentity("subject", null, null, false, null));
     assertThat(linkedLogin.response().user().id().equals(user.id()))
         .as("Google subject remains linked to the same user")
         .isTrue();
@@ -624,7 +658,7 @@ class AuthSessionIntegrationTest {
     mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
     mvc.perform(post("/auth/refresh").with(csrf()).cookie(refresh(login.tokens())))
         .andExpect(status().isNoContent());
-    var linkedLogin = auth.loginWithGoogle(new GoogleIdentity("subject", null, null, false));
+    var linkedLogin = auth.loginWithGoogle(new GoogleIdentity("subject", null, null, false, null));
     assertThat(linkedLogin.response().user().id().equals(userId))
         .as("Google subject remains linked to the same user")
         .isTrue();
@@ -646,7 +680,7 @@ class AuthSessionIntegrationTest {
 
     try (var pool = Executors.newFixedThreadPool(2)) {
       var attempts =
-          Stream.of("NewPassword1", "NewPassword2")
+          Stream.of("new synthetic passphrase one", "new synthetic passphrase two")
               .map(
                   replacement ->
                       pool.submit(
@@ -663,8 +697,8 @@ class AuthSessionIntegrationTest {
       boolean secondWon = attempts.get(1).get(15, TimeUnit.SECONDS);
       assertThat(firstWon).isNotEqualTo(secondWon);
       String hash = users.findById(user.id()).orElseThrow().passwordHash();
-      assertThat(passwords.matches("NewPassword1", hash)).isEqualTo(firstWon);
-      assertThat(passwords.matches("NewPassword2", hash)).isEqualTo(secondWon);
+      assertThat(passwords.matches("new synthetic passphrase one", hash)).isEqualTo(firstWon);
+      assertThat(passwords.matches("new synthetic passphrase two", hash)).isEqualTo(secondWon);
     }
   }
 
@@ -708,7 +742,7 @@ class AuthSessionIntegrationTest {
     return post("/auth/password/reset")
         .with(csrf())
         .contentType("application/json")
-        .content("{\"token\":\"" + token + "\",\"newPassword\":\"NewPassword1\"}");
+        .content("{\"token\":\"" + token + "\",\"newPassword\":\"new synthetic passphrase one\"}");
   }
 
   @Test
@@ -883,9 +917,40 @@ class AuthSessionIntegrationTest {
   }
 
   @Test
+  void concurrentHashChangeBetweenComparisonAndUserLockPreventsSession() throws Exception {
+    var user = verifiedPasswordUser("changed-password@example.com");
+    var compared = new CountDownLatch(1);
+    var changed = new CountDownLatch(1);
+    doAnswer(
+            invocation -> {
+              compared.countDown();
+              if (!changed.await(5, TimeUnit.SECONDS))
+                throw new IllegalStateException("Hash update timed out");
+              return invocation.callRealMethod();
+            })
+        .when(users)
+        .lockById(user.id());
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var attempt = pool.submit(() -> assertLoginRejected(user.email(), "Password1"));
+      try {
+        assertThat(compared.await(5, TimeUnit.SECONDS)).isTrue();
+        users.updatePasswordHash(
+            user.id(), passwords.hash("new synthetic passphrase"), OffsetDateTime.now());
+      } finally {
+        changed.countDown();
+      }
+      attempt.get(10, TimeUnit.SECONDS);
+    }
+    assertThat(dsl.fetchCount(AUTH_SESSIONS)).isZero();
+  }
+
+  @Test
   void commitFailureNeverWritesAuthenticationCookies() throws Exception {
     var user = users.createUser("commit@example.com", passwords.hash("Password1"), "User");
     users.markEmailVerified(user.id(), OffsetDateTime.now());
+    var pending =
+        users.createUser("commit-claim@gmail.com", passwords.hash("Password1"), "Pending");
+    String verification = recovery.createEmailVerificationToken(pending.id());
     dsl.execute(
         """
       create function auth_test_reject_commit() returns trigger language plpgsql as
@@ -907,6 +972,42 @@ class AuthSessionIntegrationTest {
           .andExpect(cookie().doesNotExist("refresh_token"))
           .andExpect(header().exists("X-Request-Id"));
       assertThat(dsl.fetchCount(org.jooq.impl.DSL.table("auth_sessions"))).isZero();
+      var token =
+          new org.springframework.security.oauth2.core.oidc.OidcIdToken(
+              "synthetic-id-token",
+              java.time.Instant.now(),
+              java.time.Instant.now().plusSeconds(60),
+              java.util.Map.of(
+                  "sub", "claim-subject", "email", pending.email(), "email_verified", true));
+      var principal =
+          new org.springframework.security.oauth2.core.oidc.user.DefaultOidcUser(
+              List.of(
+                  new org.springframework.security.core.authority.SimpleGrantedAuthority(
+                      "ROLE_USER")),
+              token);
+      var authentication =
+          new org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken(
+              principal, principal.getAuthorities(), "google");
+      var callbackResponse = new org.springframework.mock.web.MockHttpServletResponse();
+      googleHandler.onAuthenticationSuccess(
+          new org.springframework.mock.web.MockHttpServletRequest(),
+          callbackResponse,
+          authentication);
+      assertThat(callbackResponse.getRedirectedUrl()).endsWith("/login?oauthError=google");
+      assertThat(callbackResponse.getHeaders("Set-Cookie"))
+          .hasSize(1)
+          .allMatch(
+              header ->
+                  header.contains(
+                          CookieOAuth2AuthorizationRequestRepository
+                                  .AUTHORIZATION_REQUEST_COOKIE_NAME
+                              + "=")
+                      && header.contains("Max-Age=0"));
+      assertThat(users.findById(pending.id()).orElseThrow().equals(pending)).isTrue();
+      assertThat(identities.hasGoogleIdentity(pending.id())).isFalse();
+      assertThat(recovery.findUser(verification, AuthTokenPurpose.EMAIL_VERIFICATION))
+          .isEqualTo(pending.id());
+      assertThat(dsl.fetchCount(AUTH_SESSIONS)).isZero();
       assertThat(dsl.fetchCount(org.jooq.impl.DSL.table("auth_refresh_tokens"))).isZero();
     } finally {
       dsl.execute("drop trigger auth_test_reject_commit on auth_refresh_tokens");

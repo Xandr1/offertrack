@@ -1,5 +1,6 @@
 package com.offertrack.auth;
 
+import java.util.UUID;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -7,12 +8,15 @@ import org.springframework.stereotype.Service;
 @Service
 public class PasswordService {
   private final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+  private final String dummyHash = passwordEncoder.encode(UUID.randomUUID().toString());
 
   public String hash(String rawPassword) {
     return passwordEncoder.encode(rawPassword);
   }
 
   public boolean matches(String rawPassword, String passwordHash) {
-    return passwordEncoder.matches(rawPassword, passwordHash);
+    boolean matches =
+        passwordEncoder.matches(rawPassword, passwordHash == null ? dummyHash : passwordHash);
+    return passwordHash != null && matches;
   }
 }

@@ -46,7 +46,8 @@ class AuthServiceTest {
     when(identities.findGoogleUser("subject")).thenReturn(Optional.of(USER_ID));
     when(users.lockById(USER_ID)).thenReturn(Optional.of(user));
     var result =
-        service.loginWithGoogle(new GoogleIdentity("subject", "changed@example.com", null, false));
+        service.loginWithGoogle(
+            new GoogleIdentity("subject", "changed@example.com", null, false, null));
     assertThat(result.response().user().email()).isEqualTo(user.email());
     verify(users, never()).lockByEmail(anyString());
     verify(sessions).create(USER_ID);
@@ -59,7 +60,7 @@ class AuthServiceTest {
         .thenReturn(new User(USER_ID, "user@example.com", null, "Google User", NOW, NOW, NOW));
     when(identities.linkGoogle(USER_ID, "subject", NOW)).thenReturn(true);
     service.loginWithGoogle(
-        new GoogleIdentity("subject", " USER@example.com ", "Google User", true));
+        new GoogleIdentity("subject", " USER@example.com ", "Google User", true, "example.com"));
     var order = inOrder(users, sessions, tokens, identities);
     order.verify(users).claimUnverified(USER_ID, "Google User", NOW);
     order.verify(sessions).revokeAllLocked(USER_ID, SessionRevocationReason.OAUTH_ACCOUNT_CLAIM);
@@ -75,7 +76,7 @@ class AuthServiceTest {
     assertThatThrownBy(
             () ->
                 service.loginWithGoogle(
-                    new GoogleIdentity("other", "user@example.com", null, true)))
+                    new GoogleIdentity("other", "user@example.com", null, true, "example.com")))
         .isInstanceOf(AuthenticationRequiredException.class);
     verify(users, never()).claimUnverified(any(), any(), any());
     verifyNoInteractions(sessions);
@@ -85,7 +86,8 @@ class AuthServiceTest {
   void rejectsUnverifiedEmailForNewSubject() {
     assertThatThrownBy(
             () ->
-                service.loginWithGoogle(new GoogleIdentity("new", "user@example.com", null, false)))
+                service.loginWithGoogle(
+                    new GoogleIdentity("new", "user@example.com", null, false, null)))
         .isInstanceOf(AuthenticationRequiredException.class);
     verifyNoInteractions(users, sessions);
   }
@@ -95,8 +97,84 @@ class AuthServiceTest {
     when(users.lockByEmail("user@example.com")).thenReturn(Optional.of(user(true)));
     when(identities.linkGoogle(USER_ID, "subject", NOW)).thenReturn(true);
     service.loginWithGoogle(
-        new GoogleIdentity("subject", "user@example.com", "  " + "a".repeat(300) + "  ", true));
+        new GoogleIdentity(
+            "subject", "user@example.com", "  " + "a".repeat(300) + "  ", true, "example.com"));
     verify(users).insertVerifiedOAuthUserIfAbsent("user@example.com", "a".repeat(255), NOW);
+  }
+
+  @Test
+  void firstLinkRequiresAuthoritativeWellFormedClaims() {
+    for (var identity :
+        java.util.List.of(
+            new GoogleIdentity("new", "user@example.com", null, true, null),
+            new GoogleIdentity("new", "user@gmail.com.example.com", null, true, null),
+            new GoogleIdentity("new", "user@notgmail.com", null, true, null),
+            new GoogleIdentity("new", "not-an-email", null, true, "example.com"),
+            new GoogleIdentity("new", "user@gmail.com", null, true, ""),
+            new GoogleIdentity("new", "user@gmail.com", null, true, true),
+            new GoogleIdentity("new", "user@example.com", null, true, "-example.com"),
+            new GoogleIdentity("new", "user@example.com", null, true, "https://example.com"),
+            new GoogleIdentity("new", "user@example.com", null, true, "123.123"),
+            new GoogleIdentity("new", "a".repeat(256) + "@gmail.com", null, true, null))) {
+      assertThatThrownBy(() -> service.loginWithGoogle(identity))
+          .isInstanceOf(AuthenticationRequiredException.class);
+    }
+    verifyNoInteractions(users, sessions, tokens, passwords, mail);
+    verify(identities, times(10)).lockGoogleSubject("new");
+    verify(identities, times(10)).findGoogleUser("new");
+    verifyNoMoreInteractions(identities);
+  }
+
+  @Test
+  void missingAccountPerformsOneComparisonAndDummyMatchCannotAuthenticate() {
+    when(passwords.matches("legacy", null)).thenReturn(true);
+    assertThatThrownBy(() -> service.login(new LoginRequest("missing@example.com", "legacy")))
+        .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+        .hasMessageContaining("Invalid email or password");
+    verify(passwords).matches("legacy", null);
+    verifyNoMoreInteractions(passwords);
+    verify(users, never()).lockById(any());
+    verifyNoInteractions(sessions);
+  }
+
+  @Test
+  void passwordlessAccountPerformsOneComparisonAndDummyMatchCannotAuthenticate() {
+    when(users.findByEmail("user@example.com"))
+        .thenReturn(
+            Optional.of(new User(USER_ID, "user@example.com", null, "User", NOW, NOW, NOW)));
+    when(passwords.matches("legacy", null)).thenReturn(true);
+    assertThatThrownBy(() -> service.login(new LoginRequest("user@example.com", "legacy")))
+        .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+        .hasMessageContaining("Invalid email or password");
+    verify(passwords).matches("legacy", null);
+    verifyNoMoreInteractions(passwords);
+    verify(users, never()).lockById(any());
+    verifyNoInteractions(sessions);
+  }
+
+  @Test
+  void wrongPasswordPerformsOneRealComparison() {
+    when(users.findByEmail("user@example.com")).thenReturn(Optional.of(user(true)));
+    assertThatThrownBy(() -> service.login(new LoginRequest("user@example.com", "wrong")))
+        .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+        .hasMessageContaining("Invalid email or password");
+    verify(passwords).matches("wrong", "password-hash");
+    verifyNoMoreInteractions(passwords);
+    verify(users, never()).lockById(any());
+    verifyNoInteractions(sessions);
+  }
+
+  @Test
+  void correctShortLegacyPasswordUsesOneComparisonAndLockedVerificationStatus() {
+    when(users.findByEmail("user@example.com")).thenReturn(Optional.of(user(false)));
+    when(passwords.matches("Password1", "password-hash")).thenReturn(true);
+    when(users.lockById(USER_ID)).thenReturn(Optional.of(user(true)));
+    assertThat(
+            service.login(new LoginRequest("user@example.com", "Password1")).response().user().id())
+        .isEqualTo(USER_ID);
+    verify(passwords).matches("Password1", "password-hash");
+    verifyNoMoreInteractions(passwords);
+    verify(sessions).create(USER_ID);
   }
 
   @Test
@@ -108,6 +186,8 @@ class AuthServiceTest {
             Optional.of(new User(USER_ID, "user@example.com", null, "User", NOW, NOW, NOW)));
     assertThatThrownBy(() -> service.login(new LoginRequest("user@example.com", "Password1")))
         .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+    verify(passwords).matches("Password1", "password-hash");
+    verifyNoMoreInteractions(passwords);
     verifyNoInteractions(sessions);
   }
 
@@ -150,12 +230,15 @@ class AuthServiceTest {
         .thenReturn(
             Optional.of(new User(USER_ID, "user@example.com", null, "User", NOW, NOW, NOW)));
 
-    assertThatThrownBy(() -> service.resetPassword(new ResetPasswordRequest(token, "NewPassword1")))
+    assertThatThrownBy(
+            () ->
+                service.resetPassword(
+                    new ResetPasswordRequest(token, "new synthetic passphrase one")))
         .isInstanceOf(InvalidAuthTokenException.class);
 
     var order = inOrder(tokens, passwords, users);
     order.verify(tokens).findUser(token, AuthTokenPurpose.PASSWORD_RESET);
-    order.verify(passwords).hash("NewPassword1");
+    order.verify(passwords).hash("new synthetic passphrase one");
     order.verify(users).lockById(USER_ID);
     verifyNoMoreInteractions(tokens, users);
     verifyNoInteractions(sessions, identities, mail);
@@ -165,15 +248,18 @@ class AuthServiceTest {
   void verificationDiscoversOwnerThenHashesBeforeLockingAndWriting() {
     String token = "verification-token";
     when(tokens.findUser(token, AuthTokenPurpose.EMAIL_VERIFICATION)).thenReturn(USER_ID);
-    when(passwords.hash("NewPassword1")).thenReturn("replacement-hash");
+    when(passwords.hash("new synthetic passphrase one")).thenReturn("replacement-hash");
     when(users.lockById(USER_ID)).thenReturn(Optional.of(user(false)));
 
-    assertThat(service.verifyEmail(new VerifyEmailRequest(token, "NewPassword1", null)).verified())
+    assertThat(
+            service
+                .verifyEmail(new VerifyEmailRequest(token, "new synthetic passphrase one", null))
+                .verified())
         .isTrue();
 
     var order = inOrder(tokens, passwords, users, identities, sessions);
     order.verify(tokens).findUser(token, AuthTokenPurpose.EMAIL_VERIFICATION);
-    order.verify(passwords).hash("NewPassword1");
+    order.verify(passwords).hash("new synthetic passphrase one");
     order.verify(users).lockById(USER_ID);
     order.verify(identities).hasGoogleIdentity(USER_ID);
     order.verify(sessions).hasActiveSessionLocked(USER_ID);
@@ -190,16 +276,18 @@ class AuthServiceTest {
         .thenThrow(new InvalidAuthTokenException());
 
     assertThatThrownBy(
-            () -> service.verifyEmail(new VerifyEmailRequest(token, "NewPassword1", null)))
+            () ->
+                service.verifyEmail(
+                    new VerifyEmailRequest(token, "new synthetic passphrase one", null)))
         .isInstanceOf(InvalidAuthTokenException.class);
     verifyNoInteractions(passwords, users, identities, sessions, mail);
   }
 
   @Test
   void subjectBoundRejectsRatherThanTruncates() {
-    assertThat(new GoogleIdentity("a".repeat(255), null, null, false).subject()).hasSize(255);
+    assertThat(new GoogleIdentity("a".repeat(255), null, null, false, null).subject()).hasSize(255);
     for (String value : new String[] {"", " ", "a".repeat(256), "ż", "\u0000"}) {
-      assertThatThrownBy(() -> new GoogleIdentity(value, null, null, false))
+      assertThatThrownBy(() -> new GoogleIdentity(value, null, null, false, null))
           .isInstanceOf(IllegalArgumentException.class);
     }
   }
