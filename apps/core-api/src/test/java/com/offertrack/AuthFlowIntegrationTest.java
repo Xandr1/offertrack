@@ -23,6 +23,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.offertrack.auth.AuthMailDispatcher;
 import com.offertrack.auth.AuthService;
 import com.offertrack.auth.AuthTokenPurpose;
 import com.offertrack.auth.AuthTokenService;
@@ -80,6 +81,7 @@ class AuthFlowIntegrationTest {
   @MockitoSpyBean private PasswordService passwordService;
   @Autowired private AuthTokenService authTokenService;
   @Autowired private AuthService authService;
+  @Autowired private AuthMailDispatcher dispatcher;
   @Autowired private DSLContext dsl;
 
   @MockitoBean private JavaMailSender mailSender;
@@ -88,6 +90,8 @@ class AuthFlowIntegrationTest {
   @BeforeEach
   void cleanDatabase() {
     reset(mailSender, rateLimitGuard);
+    dsl.execute("delete from rate_limit_counters");
+    dsl.execute("delete from auth_mail_outbox");
     dsl.execute("delete from user_auth_tokens");
     dsl.execute("delete from user_settings");
     dsl.execute("delete from application_interviews");
@@ -134,6 +138,10 @@ class AuthFlowIntegrationTest {
     assertThat(user.passwordHash()).isNull();
     assertThat(user.name()).isNull();
     assertThat(dsl.fetchCount(AUTH_SESSIONS, AUTH_SESSIONS.USER_ID.eq(user.id()))).isZero();
+
+    assertThat(countUnconsumedTokens(user.id())).isZero();
+    verifyNoInteractions(mailSender);
+    assertThat(dispatcher.dispatchOne()).isTrue();
 
     assertThat(
             dsl.fetchCount(
@@ -183,8 +191,12 @@ class AuthFlowIntegrationTest {
     startRegistration(email);
     assertThat(dsl.fetchCount(USERS, USERS.EMAIL.eq(email))).isEqualTo(1);
     assertThat(userRepository.findByEmail(email).orElseThrow().equals(pending)).isTrue();
-    assertThat(countUnconsumedTokens(pending.id())).isEqualTo(3);
-    verify(mailSender, times(3)).send(any(SimpleMailMessage.class));
+    assertThat(countUnconsumedTokens(pending.id())).isZero();
+    verifyNoInteractions(mailSender);
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    assertThat(dispatcher.dispatchOne()).isFalse();
+    assertThat(countUnconsumedTokens(pending.id())).isEqualTo(1);
+    verify(mailSender).send(any(SimpleMailMessage.class));
   }
 
   @Test
@@ -209,7 +221,7 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
-  void verificationDeliveryFailureRollsBackNewUserAndPreservesEarlierLinks() throws Exception {
+  void verificationDeliveryFailurePreservesNewUserAndEarlierLinks() throws Exception {
     RegistrationResult pending = registerViaApi("pending@example.com");
     User before = userRepository.findById(pending.userId()).orElseThrow();
     doThrow(new MailSendException("synthetic delivery failure"))
@@ -218,13 +230,12 @@ class AuthFlowIntegrationTest {
 
     mockMvc
         .perform(registrationRequest(registerJson("undelivered@example.com")))
-        .andExpect(status().isServiceUnavailable())
-        .andExpect(jsonPath("$.code").value("AUTH_SERVICE_UNAVAILABLE"));
-    resendVerification(before.email())
-        .andExpect(status().isServiceUnavailable())
-        .andExpect(jsonPath("$.code").value("AUTH_SERVICE_UNAVAILABLE"));
+        .andExpect(status().isOk());
+    resendVerification(before.email()).andExpect(status().isOk());
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    assertThat(dispatcher.dispatchOne()).isTrue();
 
-    assertThat(userRepository.findByEmail("undelivered@example.com")).isEmpty();
+    assertThat(userRepository.findByEmail("undelivered@example.com")).isPresent();
     assertThat(userRepository.findById(pending.userId()).orElseThrow().equals(before)).isTrue();
     assertThat(dsl.fetchCount(USER_AUTH_TOKENS)).isEqualTo(1);
     assertThat(countUnconsumedTokens(pending.userId())).isEqualTo(1);
@@ -402,6 +413,11 @@ class AuthFlowIntegrationTest {
                     candidate, userRepository.findById(id).orElseThrow().passwordHash()))
             .isTrue();
       }
+      reset(mailSender);
+      assertThat(dispatcher.dispatchOne()).isTrue();
+      var notice = captureOnlyMessage();
+      assertThat(notice.getSubject()).isEqualTo("Your OfferTrack password changed");
+      assertThat(notice.getText()).doesNotContain("token=", candidate, resetToken);
       reset(mailSender);
     }
   }
@@ -908,6 +924,7 @@ class AuthFlowIntegrationTest {
                 .content("{\"email\":\"resend@example.com\"}"))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.ok").value(true));
+    assertThat(dispatcher.dispatchOne()).isTrue();
 
     mockMvc
         .perform(
@@ -917,6 +934,7 @@ class AuthFlowIntegrationTest {
                 .content("{\"email\":\"resend@example.com\"}"))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.ok").value(true));
+    assertThat(dispatcher.dispatchOne()).isTrue();
 
     assertThat(dsl.fetchCount(USER_AUTH_TOKENS, USER_AUTH_TOKENS.USER_ID.eq(user.id())))
         .isEqualTo(2);
@@ -983,6 +1001,9 @@ class AuthFlowIntegrationTest {
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.ok").value(true));
 
+    assertThat(countPasswordResetTokens(user.id())).isEqualTo(1);
+    verifyNoInteractions(mailSender);
+    assertThat(dispatcher.dispatchOne()).isTrue();
     assertThat(countPasswordResetTokens(user.id())).isEqualTo(2);
     assertThat(countActivePasswordResetTokens(user.id())).isEqualTo(1);
 
@@ -1001,8 +1022,128 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
+  void rejectedOutboxInsertRollsBackNewRegistration() throws Exception {
+    dsl.execute(
+        "create function test_reject_mail() returns trigger language plpgsql as $$ begin raise exception 'synthetic rejection'; end $$");
+    dsl.execute(
+        "create constraint trigger test_reject_mail after insert on auth_mail_outbox deferrable initially deferred for each row execute function test_reject_mail()");
+    try {
+      mockMvc
+          .perform(registrationRequest(registerJson("outbox-rollback@example.com")))
+          .andExpect(status().isServiceUnavailable())
+          .andExpect(jsonPath("$.code").value("AUTH_SERVICE_UNAVAILABLE"));
+    } finally {
+      dsl.execute("drop trigger test_reject_mail on auth_mail_outbox");
+      dsl.execute("drop function test_reject_mail()");
+    }
+    assertThat(userRepository.findByEmail("outbox-rollback@example.com")).isEmpty();
+    assertThat(dsl.fetchCount(com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX))
+        .isZero();
+    verifyNoInteractions(mailSender);
+  }
+
+  @Test
+  void acceptedCandidateWithFailedFinalizationLeavesOldLinkAndRecoversAfterLease()
+      throws Exception {
+    User user = createVerifiedUser("activation-rollback@example.com");
+    String old = authTokenService.createPasswordResetToken(user.id());
+    authService.forgotPassword(new com.offertrack.auth.dto.ForgotPasswordRequest(user.email()));
+    dsl.execute(
+        "create function test_reject_activation() returns trigger language plpgsql as $$ begin if new.state = 'COMPLETE' then raise exception 'synthetic rejection'; end if; return new; end $$");
+    dsl.execute(
+        "create constraint trigger test_reject_activation after update on auth_mail_outbox deferrable initially deferred for each row execute function test_reject_activation()");
+    try {
+      assertThatThrownBy(dispatcher::dispatchOne).isInstanceOf(RuntimeException.class);
+    } finally {
+      dsl.execute("drop trigger test_reject_activation on auth_mail_outbox");
+      dsl.execute("drop function test_reject_activation()");
+    }
+    String rejectedCandidate = extractToken(captureOnlyMessage());
+    expectInvalidPasswordResetToken(rejectedCandidate);
+    assertThat(authTokenService.findUser(old, AuthTokenPurpose.PASSWORD_RESET))
+        .isEqualTo(user.id());
+    dsl.execute(
+        "update auth_mail_outbox set lease_until = now() - interval '1 second' where state = 'CLAIMED'");
+    reset(mailSender);
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    String activatedCandidate = extractToken(captureOnlyMessage());
+    assertThat(activatedCandidate.equals(rejectedCandidate)).isFalse();
+    expectInvalidPasswordResetToken(old);
+    resetPasswordViaApi(activatedCandidate, NEW_PASSWORD);
+  }
+
+  @Test
+  void oldResetWinsWhileSmtpWaitsAndCandidateCannotActivate() throws Exception {
+    User user = createVerifiedUser("acceptance-race@example.com");
+    String old = authTokenService.createPasswordResetToken(user.id());
+    authService.forgotPassword(new com.offertrack.auth.dto.ForgotPasswordRequest(user.email()));
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var candidate = new java.util.concurrent.atomic.AtomicReference<String>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              candidate.set(extractToken(invocation.getArgument(0)));
+              entered.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var delivery = pool.submit(dispatcher::dispatchOne);
+      try {
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        expectInvalidPasswordResetToken(candidate.get());
+        // The real HTTP request can consume the old link and commit while SMTP waits.
+        resetPasswordViaApi(old, NEW_PASSWORD);
+      } finally {
+        release.countDown();
+      }
+      assertThat(delivery.get(10, TimeUnit.SECONDS)).isTrue();
+    }
+    expectInvalidPasswordResetToken(candidate.get());
+    assertThat(countActivePasswordResetTokens(user.id())).isZero();
+  }
+
+  @Test
+  void replacementActivatesOnlyAfterAcceptance() throws Exception {
+    User user = createVerifiedUser("replacement-race@example.com");
+    String old = authTokenService.createPasswordResetToken(user.id());
+    authService.forgotPassword(new com.offertrack.auth.dto.ForgotPasswordRequest(user.email()));
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var candidate = new java.util.concurrent.atomic.AtomicReference<String>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              candidate.set(extractToken(invocation.getArgument(0)));
+              entered.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var delivery = pool.submit(dispatcher::dispatchOne);
+      try {
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        expectInvalidPasswordResetToken(candidate.get());
+        assertThat(authTokenService.findUser(old, AuthTokenPurpose.PASSWORD_RESET))
+            .isEqualTo(user.id());
+        assertThat(dispatcher.dispatchOne()).isFalse();
+      } finally {
+        release.countDown();
+      }
+      assertThat(delivery.get(10, TimeUnit.SECONDS)).isTrue();
+    }
+    expectInvalidPasswordResetToken(old);
+    resetPasswordViaApi(candidate.get(), NEW_PASSWORD);
+    assertThat(countActivePasswordResetTokens(user.id())).isZero();
+  }
+
+  @Test
   void forgotPasswordReturnsOkWhenEmailSendingFails() throws Exception {
     User user = createVerifiedUser("forgot-send-failure@example.com");
+    authTokenService.createPasswordResetToken(user.id());
     doThrow(new MailSendException("boom")).when(mailSender).send(any(SimpleMailMessage.class));
 
     mockMvc
@@ -1015,6 +1156,10 @@ class AuthFlowIntegrationTest {
         .andExpect(jsonPath("$.ok").value(true));
 
     assertThat(countPasswordResetTokens(user.id())).isEqualTo(1);
+    verifyNoInteractions(mailSender);
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    assertThat(countPasswordResetTokens(user.id())).isEqualTo(1);
+    assertThat(countActivePasswordResetTokens(user.id())).isEqualTo(1);
     verify(mailSender).send(any(SimpleMailMessage.class));
   }
 
@@ -1195,6 +1340,7 @@ class AuthFlowIntegrationTest {
   }
 
   private SimpleMailMessage captureOnlyMessage() {
+    while (dispatcher.dispatchOne()) {}
     ArgumentCaptor<SimpleMailMessage> messageCaptor =
         ArgumentCaptor.forClass(SimpleMailMessage.class);
     verify(mailSender).send(messageCaptor.capture());
@@ -1202,6 +1348,7 @@ class AuthFlowIntegrationTest {
   }
 
   private List<SimpleMailMessage> captureMessages(int count) {
+    while (dispatcher.dispatchOne()) {}
     ArgumentCaptor<SimpleMailMessage> messageCaptor =
         ArgumentCaptor.forClass(SimpleMailMessage.class);
     verify(mailSender, times(count)).send(messageCaptor.capture());

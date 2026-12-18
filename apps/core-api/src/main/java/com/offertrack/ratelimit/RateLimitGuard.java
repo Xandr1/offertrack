@@ -46,6 +46,16 @@ public class RateLimitGuard {
     checkAll(
         List.of(
             attempt(
+                RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+                RateLimitSubjectType.EMAIL,
+                normalizeEmail(email),
+                properties.getAuthMailRequestEmail()),
+            attempt(
+                RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
+                RateLimitSubjectType.IP,
+                normalizeRemoteAddress(remoteAddress),
+                properties.getAuthMailRequestIp()),
+            attempt(
                 RateLimitPolicy.REGISTRATION_EMAIL,
                 RateLimitSubjectType.EMAIL,
                 normalizeEmail(email),
@@ -60,6 +70,16 @@ public class RateLimitGuard {
   public void checkVerificationResend(String email, String remoteAddress) {
     checkAll(
         List.of(
+            attempt(
+                RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+                RateLimitSubjectType.EMAIL,
+                normalizeEmail(email),
+                properties.getAuthMailRequestEmail()),
+            attempt(
+                RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
+                RateLimitSubjectType.IP,
+                normalizeRemoteAddress(remoteAddress),
+                properties.getAuthMailRequestIp()),
             attempt(
                 RateLimitPolicy.VERIFICATION_RESEND_EMAIL,
                 RateLimitSubjectType.EMAIL,
@@ -90,6 +110,16 @@ public class RateLimitGuard {
   public void checkForgotPassword(String email, String remoteAddress) {
     checkAll(
         List.of(
+            attempt(
+                RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+                RateLimitSubjectType.EMAIL,
+                normalizeEmail(email),
+                properties.getAuthMailRequestEmail()),
+            attempt(
+                RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
+                RateLimitSubjectType.IP,
+                normalizeRemoteAddress(remoteAddress),
+                properties.getAuthMailRequestIp()),
             attempt(
                 RateLimitPolicy.FORGOT_PASSWORD_EMAIL,
                 RateLimitSubjectType.EMAIL,

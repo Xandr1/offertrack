@@ -160,6 +160,19 @@ public class GlobalExceptionHandler {
     return buildResponse(status, code, message, request);
   }
 
+  @ExceptionHandler({
+    org.jooq.exception.DataAccessException.class,
+    org.springframework.dao.DataAccessException.class,
+    org.springframework.transaction.TransactionException.class
+  })
+  public ResponseEntity<ApiErrorResponse> handleStoreFailure(
+      Exception exception, HttpServletRequest request) {
+    if (request.getRequestURI().startsWith("/auth/")) return handleAuthUnavailable(request);
+    logUnexpected5xx(exception, request);
+    return buildResponse(
+        HttpStatus.INTERNAL_SERVER_ERROR, INTERNAL_ERROR_CODE, INTERNAL_ERROR_MESSAGE, request);
+  }
+
   @ExceptionHandler(Exception.class)
   public ResponseEntity<ApiErrorResponse> handleUnexpectedException(
       Exception exception, HttpServletRequest request) {

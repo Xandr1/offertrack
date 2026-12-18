@@ -72,18 +72,24 @@ class RateLimitGuardTest {
     guard.checkAiDraft(UUID.fromString("11111111-1111-1111-1111-111111111111"));
 
     ArgumentCaptor<RateLimitAttempt> attempts = ArgumentCaptor.forClass(RateLimitAttempt.class);
-    verify(rateLimiter, times(14)).consume(attempts.capture());
+    verify(rateLimiter, times(20)).consume(attempts.capture());
     assertThat(attempts.getAllValues())
         .extracting(RateLimitAttempt::policy)
         .containsExactly(
             RateLimitPolicy.LOGIN_EMAIL,
             RateLimitPolicy.LOGIN_IP,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
             RateLimitPolicy.REGISTRATION_EMAIL,
             RateLimitPolicy.REGISTRATION_IP,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
             RateLimitPolicy.VERIFICATION_RESEND_EMAIL,
             RateLimitPolicy.VERIFICATION_RESEND_IP,
             RateLimitPolicy.EMAIL_VERIFICATION_TOKEN,
             RateLimitPolicy.EMAIL_VERIFICATION_IP,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
             RateLimitPolicy.FORGOT_PASSWORD_EMAIL,
             RateLimitPolicy.FORGOT_PASSWORD_IP,
             RateLimitPolicy.RESET_PASSWORD_TOKEN,

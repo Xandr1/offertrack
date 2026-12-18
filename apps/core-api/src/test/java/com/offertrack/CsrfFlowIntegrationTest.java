@@ -54,6 +54,38 @@ class CsrfFlowIntegrationTest {
   }
 
   @Test
+  void publicMailRequestRequiresRealCsrfBeforeAnyIntentIsCommitted() throws Exception {
+    var issued = issueCsrf();
+    String body = "{\"email\":\"csrf-mail@example.com\"}";
+    for (String token : java.util.List.of("", "invalid")) {
+      mockMvc
+          .perform(
+              post("/auth/register")
+                  .cookie(issued.repositoryCookie())
+                  .header("X-XSRF-TOKEN", token)
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(body))
+          .andExpect(status().isForbidden())
+          .andExpect(jsonPath("$.code").value("CSRF_INVALID"));
+    }
+    assertThat(userRepository.findByEmail("csrf-mail@example.com")).isEmpty();
+    org.mockito.Mockito.verifyNoInteractions(rateLimitGuard);
+    mockMvc
+        .perform(
+            post("/auth/register")
+                .cookie(issued.repositoryCookie())
+                .header("X-XSRF-TOKEN", issued.maskedToken())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.emailVerificationRequired").value(true));
+    assertThat(dsl.fetchCount(com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX))
+        .isEqualTo(1);
+    assertThat(dsl.fetchCount(com.offertrack.jooq.generated.tables.UserAuthTokens.USER_AUTH_TOKENS))
+        .isZero();
+  }
+
+  @Test
   void issuedMaskedJsonTokenSucceedsUnchangedOnCookieAuthenticatedMutation() throws Exception {
     User user = userRepository.createUser("csrf-flow@example.com", "unused-password-hash", "User");
     String accessToken =

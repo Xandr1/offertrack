@@ -33,6 +33,39 @@ public class RateLimitProperties {
   @Valid private Policy resetPasswordIp = new Policy(20, Duration.ofHours(1));
   @Valid private Policy refreshIp = new Policy(120, Duration.ofMinutes(15));
 
+  @Valid private Policy authMailRequestEmail = new Policy(6, Duration.ofHours(1));
+  @Valid private Policy authMailRequestIp = new Policy(25, Duration.ofHours(1));
+
+  @AssertTrue(message = "auth mail request quotas must have bounded limits and windows")
+  public boolean isAuthMailRequestQuotaBounded() {
+    return bounded(authMailRequestEmail, 1000) && bounded(authMailRequestIp, 10000);
+  }
+
+  private static boolean bounded(Policy policy, int limit) {
+    return policy != null
+        && policy.getMaxAttempts() >= 1
+        && policy.getMaxAttempts() <= limit
+        && policy.getWindow() != null
+        && policy.getWindow().compareTo(Duration.ofSeconds(1)) >= 0
+        && policy.getWindow().compareTo(Duration.ofDays(1)) <= 0;
+  }
+
+  public Policy getAuthMailRequestEmail() {
+    return authMailRequestEmail;
+  }
+
+  public void setAuthMailRequestEmail(Policy value) {
+    authMailRequestEmail = value;
+  }
+
+  public Policy getAuthMailRequestIp() {
+    return authMailRequestIp;
+  }
+
+  public void setAuthMailRequestIp(Policy value) {
+    authMailRequestIp = value;
+  }
+
   public Policy getRefreshIp() {
     return refreshIp;
   }

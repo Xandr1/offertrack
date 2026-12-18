@@ -9,8 +9,13 @@ public record CoreProcessResult(Kind kind, int exitCode, MigrationRunResult migr
     return new CoreProcessResult(Kind.MIGRATION_EXIT, result.successful() ? 0 : 1, result);
   }
 
+  static CoreProcessResult authMailCompleted(int exitCode) {
+    return new CoreProcessResult(Kind.AUTH_MAIL_EXIT, exitCode, null);
+  }
+
   public enum Kind {
     SERVER_STARTED,
-    MIGRATION_EXIT
+    MIGRATION_EXIT,
+    AUTH_MAIL_EXIT
   }
 }

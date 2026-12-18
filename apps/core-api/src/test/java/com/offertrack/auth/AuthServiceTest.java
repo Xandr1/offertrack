@@ -18,7 +18,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
 @ExtendWith({MockitoExtension.class, OutputCaptureExtension.class})
@@ -32,7 +31,7 @@ class AuthServiceTest {
   @Mock AuthSessionService sessions;
   @Mock UserIdentityRepository identities;
   @Mock AuthTokenService tokens;
-  @Mock AuthEmailService mail;
+  @Mock AuthMailOutbox mail;
   AuthService service;
 
   @BeforeEach
@@ -192,34 +191,23 @@ class AuthServiceTest {
   }
 
   @Test
-  void verificationSendFailureIsSanitized(CapturedOutput output) {
-    when(users.lockByEmail("user@example.com")).thenReturn(Optional.of(user(false)));
-    when(tokens.createEmailVerificationToken(USER_ID)).thenReturn("token-marker");
-    doThrow(new IllegalStateException("password-marker token-marker"))
-        .when(mail)
-        .sendVerificationEmail(any(), any());
-    assertThatThrownBy(
-            () ->
-                service.resendVerificationEmail(new ResendVerificationRequest("user@example.com")))
-        .isInstanceOf(AuthServiceUnavailableException.class)
-        .hasMessageNotContaining("marker");
-    assertThat(output.getAll())
-        .contains("email_verification_send_failed")
-        .doesNotContain("password-marker", "token-marker", USER_ID.toString());
+  void verificationSchedulesIntentWithoutCreatingToken() {
+    User pending = user(false);
+    when(users.lockByEmail("user@example.com")).thenReturn(Optional.of(pending));
+    assertThat(
+            service.resendVerificationEmail(new ResendVerificationRequest("user@example.com")).ok())
+        .isTrue();
+    verify(mail).enqueue(pending, AuthMailPurpose.EMAIL_VERIFICATION);
+    verifyNoInteractions(tokens);
   }
 
   @Test
-  void resetSendFailureRemainsGeneric(CapturedOutput output) {
-    when(users.lockByEmail("user@example.com")).thenReturn(Optional.of(user(true)));
-    when(tokens.createPasswordResetToken(USER_ID)).thenReturn("reset-marker");
-    doThrow(new IllegalStateException("provider-marker"))
-        .when(mail)
-        .sendPasswordResetEmail(any(), any());
-    assertThatCode(() -> service.forgotPassword(new ForgotPasswordRequest("user@example.com")))
-        .doesNotThrowAnyException();
-    assertThat(output.getAll())
-        .contains("password_reset_send_failed")
-        .doesNotContain("provider-marker", "reset-marker");
+  void forgotSchedulesIntentWithoutReplacingExistingToken() {
+    User verified = user(true);
+    when(users.lockByEmail("user@example.com")).thenReturn(Optional.of(verified));
+    assertThat(service.forgotPassword(new ForgotPasswordRequest("user@example.com")).ok()).isTrue();
+    verify(mail).enqueue(verified, AuthMailPurpose.PASSWORD_RESET);
+    verifyNoInteractions(tokens);
   }
 
   @Test

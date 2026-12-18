@@ -22,7 +22,7 @@ final class WebSecurityConfigurationRules {
     validateCookie(configuration);
   }
 
-  private static void validateUrls(ProtectedConfigurationSnapshot configuration) {
+  static URI validateWebUrl(ProtectedConfigurationSnapshot configuration) {
     URI webUri = HostValidation.parseHttpUrl(configuration.webUrl(), "app.web.url", true);
     HostValidation.requireNonLoopbackHost(webUri.getHost(), "app.web.url");
     if (webUri.getRawQuery() != null
@@ -31,6 +31,11 @@ final class WebSecurityConfigurationRules {
       invalid("app.web.url");
     }
 
+    return webUri;
+  }
+
+  private static void validateUrls(ProtectedConfigurationSnapshot configuration) {
+    URI webUri = validateWebUrl(configuration);
     validateAiService(configuration);
 
     requireText(configuration.corsAllowedOrigins(), "app.cors.allowed-origins");

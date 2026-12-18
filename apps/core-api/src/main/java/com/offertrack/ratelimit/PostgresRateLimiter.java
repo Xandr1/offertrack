@@ -14,7 +14,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 @Component
-class PostgresRateLimiter implements RateLimiter {
+public class PostgresRateLimiter implements RateLimiter {
   private static final Logger log = LoggerFactory.getLogger(PostgresRateLimiter.class);
   private static final Duration CLEANUP_INTERVAL = Duration.ofMinutes(1);
   private static final Duration BACKLOG_CLEANUP_INTERVAL = Duration.ofSeconds(1);
@@ -26,7 +26,7 @@ class PostgresRateLimiter implements RateLimiter {
   private final Clock clock;
   private final AtomicLong nextCleanupAt = new AtomicLong(Long.MIN_VALUE);
 
-  PostgresRateLimiter(DSLContext dsl, RateLimitSubjectHasher subjectHasher, Clock clock) {
+  public PostgresRateLimiter(DSLContext dsl, RateLimitSubjectHasher subjectHasher, Clock clock) {
     // Keep database exception details out of logs even when jOOQ debug logging is enabled.
     this.dsl =
         dsl.configuration().deriveSettings(settings -> settings.withExecuteLogging(false)).dsl();

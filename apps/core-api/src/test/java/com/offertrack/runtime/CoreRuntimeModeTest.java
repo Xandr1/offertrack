@@ -14,11 +14,13 @@ class CoreRuntimeModeTest {
   }
 
   @Test
-  void exactServerAndMigrateValuesResolve() {
+  void exactModesResolve() {
     assertThat(CoreRuntimeMode.resolve(Map.of("OFFERTRACK_RUN_MODE", "server")))
         .isEqualTo(CoreRuntimeMode.SERVER);
     assertThat(CoreRuntimeMode.resolve(Map.of("OFFERTRACK_RUN_MODE", "migrate")))
         .isEqualTo(CoreRuntimeMode.MIGRATE);
+    assertThat(CoreRuntimeMode.resolve(Map.of("OFFERTRACK_RUN_MODE", "auth-mail")))
+        .isEqualTo(CoreRuntimeMode.AUTH_MAIL);
   }
 
   @Test

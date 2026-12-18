@@ -62,6 +62,16 @@ public class AuthEmailService {
     mailSender.send(message);
   }
 
+  public void sendPasswordChangedEmail(User user) {
+    SimpleMailMessage message = new SimpleMailMessage();
+    message.setFrom(mailFrom);
+    message.setTo(user.email());
+    message.setSubject("Your OfferTrack password changed");
+    message.setText(
+        "Your OfferTrack password was changed. If you did not make this change, contact support.");
+    mailSender.send(message);
+  }
+
   private String normalizedWebUrl() {
     if (appWebUrl.endsWith("/")) {
       return appWebUrl.substring(0, appWebUrl.length() - 1);

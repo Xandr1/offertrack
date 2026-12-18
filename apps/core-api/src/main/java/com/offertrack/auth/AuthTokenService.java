@@ -28,32 +28,24 @@ public class AuthTokenService {
 
   public String createEmailVerificationToken(UUID userId) {
     String token = generateToken();
-    OffsetDateTime now = OffsetDateTime.now(clock);
-
-    userAuthTokenRepository.create(
-        userId,
-        AuthTokenPurpose.EMAIL_VERIFICATION,
-        hashToken(token),
-        now.plusHours(EMAIL_VERIFICATION_TTL_HOURS),
-        now);
-
+    activateToken(userId, AuthTokenPurpose.EMAIL_VERIFICATION, token, OffsetDateTime.now(clock));
     return token;
   }
 
   public String createPasswordResetToken(UUID userId) {
     String token = generateToken();
-    OffsetDateTime now = OffsetDateTime.now(clock);
-
-    userAuthTokenRepository.consumeActiveTokensForUser(
-        AuthTokenPurpose.PASSWORD_RESET, userId, now);
-    userAuthTokenRepository.create(
-        userId,
-        AuthTokenPurpose.PASSWORD_RESET,
-        hashToken(token),
-        now.plusHours(PASSWORD_RESET_TTL_HOURS),
-        now);
-
+    activateToken(userId, AuthTokenPurpose.PASSWORD_RESET, token, OffsetDateTime.now(clock));
     return token;
+  }
+
+  /** Only called under the user lock after confirmed SMTP acceptance (or by test fixtures). */
+  void activateToken(UUID userId, AuthTokenPurpose purpose, String token, OffsetDateTime now) {
+    int ttlHours = EMAIL_VERIFICATION_TTL_HOURS;
+    if (purpose == AuthTokenPurpose.PASSWORD_RESET) {
+      userAuthTokenRepository.consumeActiveTokensForUser(purpose, userId, now);
+      ttlHours = PASSWORD_RESET_TTL_HOURS;
+    }
+    userAuthTokenRepository.create(userId, purpose, hashToken(token), now.plusHours(ttlHours), now);
   }
 
   public void consumeToken(
@@ -78,7 +70,7 @@ public class AuthTokenService {
     userAuthTokenRepository.consumeAllForUser(userId, OffsetDateTime.now(clock));
   }
 
-  private String generateToken() {
+  String generateToken() {
     byte[] bytes = new byte[TOKEN_BYTES];
     secureRandom.nextBytes(bytes);
     return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
