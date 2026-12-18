@@ -118,7 +118,10 @@ class DashboardControllerSecurityTest {
     when(dashboardService.getSummary(eq(AUTHENTICATED_USER_ID))).thenReturn(response);
 
     mockMvc
-        .perform(get("/api/dashboard/summary").cookie(accessTokenCookie()))
+        .perform(
+            get("/api/dashboard/summary")
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.activeProcesses").value(8))
         .andExpect(jsonPath("$.needsAttention").value(3))

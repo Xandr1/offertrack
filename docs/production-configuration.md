@@ -205,11 +205,13 @@ Bearer-only requests without the access cookie are exempt. Public auth
 mutations and every unsafe request containing the configured access cookie
 remain protected.
 
-Protected API writes and logout-all also require `X-Expected-User-Id` containing
+Protected API reads and writes, and logout-all, require `X-Expected-User-Id` containing
 the account ID of the mounted UI. Core compares it to its authenticated principal
 after authentication and CSRF validation, returning a generic 403
 `AUTH_IDENTITY_MISMATCH` when absent or different. The header grants no authority.
-The Web client preserves the original ID across its single replay budget.
+The Web client preserves the original UI account ID across its single replay budget.
+GET /api/me is exempt so the UI can establish and revalidate identity. Account
+mismatch discards the response and clears protected caches before revalidation.
 Credentialed CORS permits this header only for the existing exact allowed origins.
 Core and Web must be rolled out together under maintenance.
 

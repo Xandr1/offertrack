@@ -67,10 +67,12 @@ const buildApplicationsListPath = (params: ApplicationsListParams): string => {
 
 export const listApplications = (
   params: ApplicationsListParams,
+  expectedUserId: string,
 ): Promise<ApplicationsPage> => {
   return request<ApplicationsPage>(
     buildApplicationsListPath(params),
     applicationsPageSchema,
+    { expectedUserId },
   );
 };
 
@@ -91,6 +93,7 @@ const appendBoardParams = (
 
 export const getApplicationsBoard = (
   params: ApplicationsBoardParams,
+  expectedUserId: string,
 ): Promise<ApplicationBoard> => {
   const searchParams = new URLSearchParams();
   appendBoardParams(searchParams, params);
@@ -98,6 +101,7 @@ export const getApplicationsBoard = (
   return request<ApplicationBoard>(
     `/api/applications/board?${searchParams.toString()}`,
     applicationBoardSchema,
+    { expectedUserId },
   );
 };
 
@@ -108,7 +112,7 @@ export const getApplicationBoardColumn = ({
   sort,
   direction,
   offset,
-}: ApplicationBoardColumnParams): Promise<ApplicationBoardColumn> => {
+}: ApplicationBoardColumnParams, expectedUserId: string): Promise<ApplicationBoardColumn> => {
   const searchParams = new URLSearchParams();
   appendBoardParams(searchParams, { search, stage, sort, direction });
   searchParams.set("offset", String(offset));
@@ -116,11 +120,12 @@ export const getApplicationBoardColumn = ({
   return request<ApplicationBoardColumn>(
     `/api/applications/board/columns/${columnStage}?${searchParams.toString()}`,
     applicationBoardColumnSchema,
+    { expectedUserId },
   );
 };
 
-export const getApplication = (id: string): Promise<Application> => {
-  return request<Application>(`/api/applications/${id}`, applicationSchema);
+export const getApplication = (id: string, expectedUserId: string): Promise<Application> => {
+  return request<Application>(`/api/applications/${id}`, applicationSchema, { expectedUserId });
 };
 
 export const createApplication = (

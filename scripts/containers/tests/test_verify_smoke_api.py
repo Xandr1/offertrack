@@ -211,7 +211,7 @@ class CsrfRotationSmokeTest(unittest.TestCase):
             "create-masked-token",
             flow.calls[4]["headers"]["X-XSRF-TOKEN"],
         )
-        for call in flow.calls[3:5]:
+        for call in flow.calls[3:6]:
             self.assertEqual(VERIFY_SMOKE_API.USER_ID, call["headers"]["X-Expected-User-Id"])
 
     def test_masked_token_strings_are_not_used_as_rotation_proof(self) -> None:

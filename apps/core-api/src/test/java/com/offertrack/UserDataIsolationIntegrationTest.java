@@ -53,13 +53,22 @@ class UserDataIsolationIntegrationTest {
             .where(APPLICATION_INTERVIEWS.APPLICATION_ID.eq(UUID.fromString(foreign)))
             .fetch();
 
-    mvc.perform(get("/api/applications").cookie(a))
+    mvc.perform(
+            get("/api/applications")
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.totalItems").value(2));
-    mvc.perform(get("/api/applications?search=SyntheticOwnerB").cookie(a))
+    mvc.perform(
+            get("/api/applications?search=SyntheticOwnerB")
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.totalItems").value(0));
-    mvc.perform(get("/api/applications?stage=applied&page=1&size=1").cookie(a))
+    mvc.perform(
+            get("/api/applications?stage=applied&page=1&size=1")
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.totalItems").value(2))
         .andExpect(jsonPath("$.items.length()").value(1));
@@ -72,7 +81,7 @@ class UserDataIsolationIntegrationTest {
             "/api/dashboard/upcoming-interviews",
             "/api/dashboard/interviews-to-follow-up")) {
       String body =
-          mvc.perform(get(path).cookie(a))
+          mvc.perform(get(path).cookie(a).header("X-Expected-User-Id", userIds.get(a).toString()))
               .andExpect(status().isOk())
               .andExpect(
                   header()
@@ -81,16 +90,38 @@ class UserDataIsolationIntegrationTest {
               .getResponse()
               .getContentAsString();
       assertThat(body.contains("SyntheticOwnerB") || body.contains(foreign)).isFalse();
-      mvc.perform(get(path).cookie(b)).andExpect(status().isOk());
+      mvc.perform(get(path).cookie(b).header("X-Expected-User-Id", userIds.get(b).toString()))
+          .andExpect(status().isOk());
     }
-    mvc.perform(get("/api/applications/" + foreign).cookie(b)).andExpect(status().isOk());
-    mvc.perform(get("/api/applications/" + foreign).cookie(a)).andExpect(status().isNotFound());
-    mvc.perform(get("/api/applications/" + UUID.randomUUID()).cookie(a))
+    mvc.perform(
+            get("/api/applications/" + foreign)
+                .cookie(b)
+                .header("X-Expected-User-Id", userIds.get(b).toString()))
+        .andExpect(status().isOk());
+    mvc.perform(
+            get("/api/applications/" + foreign)
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isNotFound());
-    mvc.perform(get("/api/applications/" + first).cookie(a)).andExpect(status().isOk());
-    mvc.perform(get("/api/applications/" + foreign + "/interviews").cookie(a))
+    mvc.perform(
+            get("/api/applications/" + UUID.randomUUID())
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isNotFound());
-    mvc.perform(get("/api/applications/" + foreign + "/interviews").cookie(b))
+    mvc.perform(
+            get("/api/applications/" + first)
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
+        .andExpect(status().isOk());
+    mvc.perform(
+            get("/api/applications/" + foreign + "/interviews")
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
+        .andExpect(status().isNotFound());
+    mvc.perform(
+            get("/api/applications/" + foreign + "/interviews")
+                .cookie(b)
+                .header("X-Expected-User-Id", userIds.get(b).toString()))
         .andExpect(status().isOk());
     mvc.perform(delete("/api/applications/" + foreign).cookie(a)).andExpect(status().isForbidden());
 
@@ -174,12 +205,51 @@ class UserDataIsolationIntegrationTest {
                 .contentType("application/json")
                 .content(settings.formatted("Role A")))
         .andExpect(status().isOk());
-    mvc.perform(get("/api/settings").cookie(a))
+    mvc.perform(
+            get("/api/settings").cookie(a).header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.targetRole").value("Role A"));
-    mvc.perform(get("/api/settings").cookie(b))
+    mvc.perform(
+            get("/api/settings").cookie(b).header("X-Expected-User-Id", userIds.get(b).toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.targetRole").value("Role B"));
+    // Cookies switch silently to B while the mounted UI still expects A.
+    for (String path :
+        List.of(
+            "/api/applications",
+            "/api/applications/board",
+            "/api/applications/board/columns/applied",
+            "/api/applications/" + foreign,
+            "/api/applications/" + foreign + "/interviews",
+            "/api/dashboard/summary",
+            "/api/dashboard/applications-to-follow-up",
+            "/api/dashboard/upcoming-interviews",
+            "/api/dashboard/interviews-to-follow-up",
+            "/api/settings")) {
+      var rejected =
+          mvc.perform(get(path).cookie(b).header("X-Expected-User-Id", userIds.get(a).toString()))
+              .andExpect(status().isForbidden())
+              .andExpect(jsonPath("$.code").value("AUTH_IDENTITY_MISMATCH"))
+              .andExpect(header().string("Cache-Control", "private, no-store"))
+              .andReturn()
+              .getResponse()
+              .getContentAsString();
+      assertThat(rejected).doesNotContain("SyntheticOwnerB", "Role B", foreignChild);
+      mvc.perform(get(path).cookie(b).header("X-Expected-User-Id", userIds.get(b).toString()))
+          .andExpect(status().isOk());
+    }
+    mvc.perform(get("/api/settings").cookie(b))
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.code").value("AUTH_IDENTITY_MISMATCH"));
+    mvc.perform(
+            get("/api/settings")
+                .cookie(b)
+                .header("X-Expected-User-Id", userIds.get(b).toString(), userIds.get(a).toString()))
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.code").value("AUTH_IDENTITY_MISMATCH"));
+    mvc.perform(get("/api/me").cookie(b))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.email").value("owner-b@example.com"));
   }
 
   @Test
@@ -203,7 +273,10 @@ class UserDataIsolationIntegrationTest {
           now.minusDays(40),
           now.minusDays(20));
     }
-    mvc.perform(get("/api/dashboard/summary").cookie(a))
+    mvc.perform(
+            get("/api/dashboard/summary")
+                .cookie(a)
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.activeProcesses").value(3))
         .andExpect(jsonPath("$.interviewing").value(2))
@@ -212,7 +285,7 @@ class UserDataIsolationIntegrationTest {
         List.of("applications-to-follow-up", "upcoming-interviews", "interviews-to-follow-up")) {
       String route = "/api/dashboard/" + path;
       var response =
-          mvc.perform(get(route).cookie(a))
+          mvc.perform(get(route).cookie(a).header("X-Expected-User-Id", userIds.get(a).toString()))
               .andExpect(status().isOk())
               .andExpect(jsonPath("$.totalCount").value(1))
               .andExpect(jsonPath("$.items.length()").value(1))
@@ -220,12 +293,15 @@ class UserDataIsolationIntegrationTest {
               .getResponse()
               .getContentAsString();
       assertThat(response).contains("Dashboard A").doesNotContain("Dashboard B");
-      mvc.perform(get(route + "?offset=1").cookie(a))
+      mvc.perform(
+              get(route + "?offset=1")
+                  .cookie(a)
+                  .header("X-Expected-User-Id", userIds.get(a).toString()))
           .andExpect(status().isOk())
           .andExpect(jsonPath("$.totalCount").value(1))
           .andExpect(jsonPath("$.items.length()").value(0));
       response =
-          mvc.perform(get(route).cookie(b))
+          mvc.perform(get(route).cookie(b).header("X-Expected-User-Id", userIds.get(b).toString()))
               .andExpect(status().isOk())
               .andExpect(jsonPath("$.totalCount").value(1))
               .andReturn()
@@ -290,7 +366,10 @@ class UserDataIsolationIntegrationTest {
 
   private String child(Cookie user, String parent) throws Exception {
     var response =
-        mvc.perform(get("/api/applications/" + parent + "/interviews").cookie(user))
+        mvc.perform(
+                get("/api/applications/" + parent + "/interviews")
+                    .cookie(user)
+                    .header("X-Expected-User-Id", userIds.get(user).toString()))
             .andExpect(status().isOk())
             .andReturn()
             .getResponse();

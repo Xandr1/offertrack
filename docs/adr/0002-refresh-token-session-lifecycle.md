@@ -111,10 +111,12 @@ through the tab-local queue. No distributed lock emulation or change to server
 replay detection. Ambiguous outcomes require reauthentication, never blind
 rotation retry. A confirmed refresh permits at most one replay, sharing the
 existing CSRF replay budget. A generation change discards late responses and
-prevents mutation replay under another account. Protected writes carry the
+prevents mutation replay under another account. Protected reads and writes carry the
 original mounted UI account ID on the initial request and each replay. Core
 checks the expected account against the authenticated principal before side
-effects, including logout-all. Missing or mismatched identities fail closed.
+effects, including logout-all. Missing or mismatched identities fail closed. GET /api/me remains available
+for initial authentication and revalidation. A mismatch discards the response,
+clears stale account state and revalidates the session.
 Logout/account change cancels
 and removes protected TanStack queries. Focus, reconnect, and reload revalidate
 through the server.

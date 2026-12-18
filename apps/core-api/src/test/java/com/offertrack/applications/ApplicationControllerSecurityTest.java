@@ -395,7 +395,10 @@ class ApplicationControllerSecurityTest {
         .thenReturn(sampleApplicationResponse(applicationId));
 
     mockMvc
-        .perform(get("/api/applications/{id}", applicationId).cookie(accessTokenCookie()))
+        .perform(
+            get("/api/applications/{id}", applicationId)
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.id").value(applicationId.toString()))
         .andExpect(jsonPath("$.companyName").value("Acme"))
@@ -409,7 +412,10 @@ class ApplicationControllerSecurityTest {
         .thenThrow(new ApplicationNotFoundException());
 
     mockMvc
-        .perform(get("/api/applications/{id}", applicationId).cookie(accessTokenCookie()))
+        .perform(
+            get("/api/applications/{id}", applicationId)
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isNotFound())
         .andExpect(jsonPath("$.status").value(404))
         .andExpect(jsonPath("$.code").value("APPLICATION_NOT_FOUND"))
@@ -419,7 +425,10 @@ class ApplicationControllerSecurityTest {
   @Test
   void getReturnsBadRequestForInvalidPathType() throws Exception {
     mockMvc
-        .perform(get("/api/applications/{id}", "not-a-uuid").cookie(accessTokenCookie()))
+        .perform(
+            get("/api/applications/{id}", "not-a-uuid")
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.status").value(400))
         .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
@@ -449,14 +458,16 @@ class ApplicationControllerSecurityTest {
             get("/api/applications")
                 .param("sort", "updatedAt")
                 .param("direction", "desc")
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk());
     mockMvc
         .perform(
             get("/api/applications")
                 .param("sort", "createdAt")
                 .param("direction", "asc")
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk());
   }
 
@@ -476,7 +487,8 @@ class ApplicationControllerSecurityTest {
                 .param("search", " acme ")
                 .param("sort", "createdAt")
                 .param("direction", "asc")
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.columns[0].stage").value("applied"))
         .andExpect(jsonPath("$.columns[0].totalCount").value(21))
@@ -504,7 +516,8 @@ class ApplicationControllerSecurityTest {
             get("/api/applications/board")
                 .param("sort", "updatedAt")
                 .param("direction", "desc")
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk());
 
     verify(applicationService)
@@ -530,7 +543,8 @@ class ApplicationControllerSecurityTest {
                 .param("offset", "20")
                 .param("sort", "createdAt")
                 .param("direction", "asc")
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.stage").value("offer"))
         .andExpect(jsonPath("$.totalCount").value(25))
@@ -588,7 +602,11 @@ class ApplicationControllerSecurityTest {
 
   private void expectInvalidListParam(String name, String value) throws Exception {
     mockMvc
-        .perform(get("/api/applications").param(name, value).cookie(accessTokenCookie()))
+        .perform(
+            get("/api/applications")
+                .param(name, value)
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.status").value(400))
         .andExpect(jsonPath("$.path").value("/api/applications"));
@@ -599,7 +617,8 @@ class ApplicationControllerSecurityTest {
         .perform(
             get("/api/applications/board/columns/{stage}", stage)
                 .param("offset", offset)
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.status").value(400))
         .andExpect(jsonPath("$.path").value("/api/applications/board/columns/" + stage));
@@ -607,7 +626,11 @@ class ApplicationControllerSecurityTest {
 
   private void expectInvalidBoardParam(String name, String value) throws Exception {
     mockMvc
-        .perform(get("/api/applications/board").param(name, value).cookie(accessTokenCookie()))
+        .perform(
+            get("/api/applications/board")
+                .param(name, value)
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.status").value(400))
         .andExpect(jsonPath("$.path").value("/api/applications/board"));
@@ -618,7 +641,8 @@ class ApplicationControllerSecurityTest {
         .perform(
             get("/api/applications/board/columns/applied")
                 .param(name, value)
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.status").value(400))
         .andExpect(jsonPath("$.path").value("/api/applications/board/columns/applied"));

@@ -251,7 +251,8 @@ def before_restart(base_url: str, cookie_path: Path, id_path: Path) -> None:
     assert_application(application, application_id)
 
     status, _, payload = request(
-        opener, base_url, f"/api/applications/{application_id}"
+        opener, base_url, f"/api/applications/{application_id}",
+        headers={"X-Expected-User-Id": USER_ID},
     )
     assert status == 200
     assert_application(json_body(payload), application_id)
@@ -270,7 +271,8 @@ def after_restart(base_url: str, cookie_path: Path, id_path: Path) -> None:
     assert application_id
 
     status, _, payload = request(
-        opener, base_url, f"/api/applications/{application_id}"
+        opener, base_url, f"/api/applications/{application_id}",
+        headers={"X-Expected-User-Id": USER_ID},
     )
     assert status == 200
     assert_application(json_body(payload), application_id)

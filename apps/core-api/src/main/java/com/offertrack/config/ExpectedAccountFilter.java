@@ -14,7 +14,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.UrlPathHelper;
 import tools.jackson.databind.ObjectMapper;
 
-/** Prevents a stale UI from writing through a different authenticated account. */
+/** Prevents a stale UI from accessing data through a different authenticated account. */
 final class ExpectedAccountFilter extends OncePerRequestFilter {
   static final String HEADER = "X-Expected-User-Id";
   private static final Set<String> SAFE_METHODS = Set.of("GET", "HEAD", "OPTIONS", "TRACE");
@@ -27,8 +27,11 @@ final class ExpectedAccountFilter extends OncePerRequestFilter {
   @Override
   protected boolean shouldNotFilter(HttpServletRequest request) {
     String path = UrlPathHelper.defaultInstance.getPathWithinApplication(request);
-    return SAFE_METHODS.contains(request.getMethod())
-        || !(path.startsWith("/api/") || path.equals("/auth/logout-all"));
+    if ("OPTIONS".equals(request.getMethod())) return true;
+    if (path.equals("/api/me") || path.equals("/auth/logout-all")) {
+      return SAFE_METHODS.contains(request.getMethod());
+    }
+    return !path.startsWith("/api/");
   }
 
   @Override

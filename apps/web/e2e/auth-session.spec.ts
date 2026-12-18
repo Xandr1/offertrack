@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page, type Response } from "@playwright/test";
 
 const api = process.env.E2E_API_URL ?? "http://127.0.0.1:18080";
 const staging = new URL(api).protocol === "https:";
@@ -383,8 +383,17 @@ test("local Mailpit registration and reset require committed links and explicit 
       await page.goto("/settings");
       const target = page.getByLabel("Target role");
       await expect(target).toBeVisible();
+      const accountId = async (session: BrowserContext): Promise<string> => {
+        const response = await session.request.get(api + "/api/me");
+        expect(response.status()).toBe(200);
+        return (await response.json()).id;
+      };
+      const aId = await accountId(another);
+      const bId = await accountId(control);
       const readSettings = async (session: BrowserContext) => {
-        const response = await session.request.get(api + "/api/settings");
+        const response = await session.request.get(api + "/api/settings", {
+          headers: { "X-Expected-User-Id": session === another ? aId : bId },
+        });
         expect(response.status()).toBe(200);
         return response.json();
       };
@@ -418,6 +427,40 @@ test("local Mailpit registration and reset require committed links and explicit 
         .toBe("Synthetic same account edit");
       expect(await readSettings(control)).toEqual(bSettings);
 
+      // A new filtered read from the mounted Applications page still belongs
+      // to A after a silent cookie switch. B may load only after revalidation.
+      const initialRead = page.waitForResponse(response => response.url() === api + "/api/applications" &&
+        response.status() === 200);
+      await page.goto("/applications");
+      expect((await (await initialRead).request().allHeaders())["x-expected-user-id"] === aId).toBe(true);
+      const search = page.getByRole("textbox", { name: "Search applications" });
+      await expect(search).toBeVisible();
+      await search.fill("Synthetic account switch probe");
+      const isSearchRead = (response: Response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/applications" &&
+          url.searchParams.get("search") === "Synthetic account switch probe";
+      };
+      const savedCookies = await context.cookies();
+      try {
+        await context.clearCookies();
+        await context.addCookies(await control.cookies());
+        const rejectedRead = page.waitForResponse(response => isSearchRead(response) && response.status() === 403);
+        const revalidated = page.waitForResponse(response => response.url() === api + "/api/me" &&
+          response.status() === 200);
+        const acceptedRead = page.waitForResponse(response => isSearchRead(response) && response.status() === 200);
+        await page.getByRole("button", { name: "Search applications", exact: true }).click();
+        const rejected = await rejectedRead;
+        expect((await rejected.request().allHeaders())["x-expected-user-id"] === aId).toBe(true);
+        expect((await rejected.json()).code).toBe("AUTH_IDENTITY_MISMATCH");
+        expect((await (await revalidated).json()).id === bId).toBe(true);
+        expect((await (await acceptedRead).request().allHeaders())["x-expected-user-id"] === bId).toBe(true);
+        await page.getByRole("link", { name: "Settings", exact: true }).click();
+        await expect(page.getByLabel("Target role")).toHaveValue(bSettings.targetRole ?? "");
+      } finally {
+        await context.clearCookies();
+        await context.addCookies(savedCookies);
+      }
       await page.goto("/forgot-password");
       await expect(page.getByRole("heading", { name: "Reset password" })).toBeVisible();
       await fillAuthFields(page, { "forgot-password-email": address });

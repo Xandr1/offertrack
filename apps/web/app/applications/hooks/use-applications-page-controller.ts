@@ -55,14 +55,17 @@ export const useApplicationsPageController = () => {
   const modalController = useApplicationModalController();
   const applicationsQuery = useApplicationsQuery(
     listParams,
+    expectedUserId,
     isViewInitialized && view === "list",
   );
   const applicationDetailQuery = useApplicationQuery(
     selectedApplicationId,
+    expectedUserId,
     selectedApplicationId !== null,
   );
   const interviewsQuery = useApplicationInterviewsQuery(
     modalController.selectedApplicationId,
+    expectedUserId,
     modalController.isApplicationModalOpen && modalController.isEditMode,
   );
 

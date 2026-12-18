@@ -5,17 +5,14 @@ import {
 import type {
   ApplicationBoard,
   ApplicationBoardColumn,
-  ApplicationBoardColumnParams,
   ApplicationStage,
   ApplicationsBoardParams,
 } from "@/lib/api";
 import { appendBoardColumn } from "../state/application-board-cache";
 
 type ApplicationsBoardRefreshDependencies = {
-  getBoard: (params: ApplicationsBoardParams) => Promise<ApplicationBoard>;
-  getColumn: (
-    params: ApplicationBoardColumnParams,
-  ) => Promise<ApplicationBoardColumn>;
+  getBoard: typeof getApplicationsBoard;
+  getColumn: typeof getApplicationBoardColumn;
 };
 
 type RefreshApplicationsBoardInput = ApplicationsBoardParams & {
@@ -32,6 +29,7 @@ const refreshColumn = async (
   previouslyLoadedCount: number,
   boardParams: ApplicationsBoardParams,
   getColumn: ApplicationsBoardRefreshDependencies["getColumn"],
+  expectedUserId: string,
 ): Promise<ApplicationBoardColumn> => {
   let refreshedColumn = initialColumn;
   const seenOffsets = new Set<number>();
@@ -54,7 +52,7 @@ const refreshColumn = async (
       columnStage: refreshedColumn.stage,
       ...boardParams,
       offset,
-    });
+    }, expectedUserId);
     const merged = appendBoardColumn({ columns: [refreshedColumn] }, page);
     refreshedColumn = merged.columns[0];
     if (page.nextOffset <= offset) {
@@ -67,13 +65,14 @@ const refreshColumn = async (
 
 export const refreshApplicationsBoardPreservingLoadedCounts = async (
   { currentBoard, search, stage, sort, direction }: RefreshApplicationsBoardInput,
+  expectedUserId: string,
   dependencies: ApplicationsBoardRefreshDependencies = defaultDependencies,
 ): Promise<ApplicationBoard> => {
   const previouslyLoadedByStage = new Map<ApplicationStage, number>(
     currentBoard?.columns.map((column) => [column.stage, column.items.length]) ?? [],
   );
   const boardParams = { search, stage, sort, direction };
-  const initialBoard = await dependencies.getBoard(boardParams);
+  const initialBoard = await dependencies.getBoard(boardParams, expectedUserId);
   const columns = await Promise.all(
     initialBoard.columns.map((column) =>
       refreshColumn(
@@ -81,6 +80,7 @@ export const refreshApplicationsBoardPreservingLoadedCounts = async (
         previouslyLoadedByStage.get(column.stage) ?? column.items.length,
         boardParams,
         dependencies.getColumn,
+        expectedUserId,
       ),
     ),
   );

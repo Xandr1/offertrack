@@ -94,7 +94,8 @@ class ApplicationInterviewControllerSecurityTest {
     mockMvc
         .perform(
             get("/api/applications/{applicationId}/interviews", applicationId)
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$[0].id").value(interviewId.toString()))
         .andExpect(jsonPath("$[0].applicationId").value(applicationId.toString()))
@@ -112,7 +113,8 @@ class ApplicationInterviewControllerSecurityTest {
     mockMvc
         .perform(
             get("/api/applications/{applicationId}/interviews", applicationId)
-                .cookie(accessTokenCookie()))
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isNotFound())
         .andExpect(jsonPath("$.status").value(404))
         .andExpect(jsonPath("$.code").value("APPLICATION_NOT_FOUND"))

@@ -124,7 +124,7 @@ export const useApplicationsBoardController = ({
 
   const boardQuery = useQuery({
     enabled,
-    queryFn: () => getApplicationsBoard(boardParams),
+    queryFn: () => getApplicationsBoard(boardParams, expectedUserId),
     queryKey: boardQueryKey,
     retry: false,
   });
@@ -140,7 +140,7 @@ export const useApplicationsBoardController = ({
     unknown,
     LoadMoreVariables
   >({
-    mutationFn: (variables) => getApplicationBoardColumn(variables),
+    mutationFn: (variables) => getApplicationBoardColumn(variables, expectedUserId),
     onMutate: (variables) => {
       loadingRequestKeysRef.current.add(toLoadRequestKey(variables));
       dispatchLoadState({ type: "start", stage: variables.columnStage });
@@ -252,14 +252,14 @@ export const useApplicationsBoardController = ({
         await refreshApplicationsBoardPreservingLoadedCounts({
           currentBoard,
           ...boardParams,
-        });
+        }, expectedUserId);
       queryClient.setQueryData(boardQueryKey, refreshedBoard);
       return true;
     } catch (error) {
       await onMutationError(error);
       return false;
     }
-  }, [boardParams, boardQueryKey, onMutationError, queryClient]);
+  }, [boardParams, boardQueryKey, expectedUserId, onMutationError, queryClient]);
 
   const removeApplication = useCallback(
     (applicationId: string) => {

@@ -130,7 +130,7 @@ describe("API client CSRF handling", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ ok: true }));
 
     await expect(
-      request("/api/example", z.object({ ok: z.boolean() })),
+      request("/api/example", z.object({ ok: z.boolean() }), { expectedUserId: "owner-a" }),
     ).resolves.toEqual({ ok: true });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -138,6 +138,38 @@ describe("API client CSRF handling", () => {
       "http://localhost:8080/api/example",
     );
     expect(requestHeaders(0).has("X-XSRF-TOKEN")).toBe(false);
+    expect(requestHeaders(0).get("X-Expected-User-Id")).toBe("owner-a");
+  });
+
+  it("fails closed on a silent cookie switch during a protected read and revalidates the new session", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "owner-a" }))
+      .mockResolvedValueOnce(jsonResponse({ code: "AUTH_IDENTITY_MISMATCH" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ id: "owner-b" }))
+      .mockResolvedValueOnce(jsonResponse({ marker: "B" }));
+    const me = z.object({ id: z.string() });
+    await request("/api/me", me);
+    const generation = authState().generation;
+    await expect(request("/api/settings", z.unknown(), { expectedUserId: "owner-a" }))
+      .rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    expect(authState().generation).toBe(generation + 1);
+    expect(requestHeaders(1).get("X-Expected-User-Id")).toBe("owner-a");
+    await expect(request("/api/me", me)).resolves.toEqual({ id: "owner-b" });
+    expect(requestHeaders(2).has("X-Expected-User-Id")).toBe(false);
+    await expect(request("/api/settings", z.unknown(), { expectedUserId: "owner-b" }))
+      .resolves.toEqual({ marker: "B" });
+    expect(requestHeaders(3).get("X-Expected-User-Id")).toBe("owner-b");
+  });
+
+  it("rejects reads without the mounted account and discards a changed /api/me response", async () => {
+    await expect(request("/api/settings", z.unknown())).rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const me = z.object({ id: z.string() });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "owner-a" }))
+      .mockResolvedValueOnce(jsonResponse({ id: "owner-b" }))
+      .mockResolvedValueOnce(jsonResponse({ id: "owner-b" }));
+    await request("/api/me", me);
+    await expect(request("/api/me", me)).rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    await expect(request("/api/me", me)).resolves.toEqual({ id: "owner-b" });
   });
 
   it("lazily obtains and sends the masked token for POST", async () => {

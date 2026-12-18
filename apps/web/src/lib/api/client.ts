@@ -281,15 +281,16 @@ export const request = async <T,>(
   const protectedRequest = !path.startsWith("/auth/") && !path.startsWith("/oauth2/") && !path.startsWith("/login/oauth2/");
   const method = (options.method ?? "GET").toUpperCase();
   const isUnsafe = unsafeMethods.has(method);
-  const protectedWrite = isUnsafe && (protectedRequest || path === "/auth/logout-all");
+  const accountBoundRequest = (protectedRequest && (path !== "/api/me" || isUnsafe)) ||
+    (isUnsafe && path === "/auth/logout-all");
   // The account comes from the mounted UI, and remains fixed through all retries.
-  const expectedUser = protectedWrite ? expectedUserId ?? null : observedUserId;
-  const writeAccount = protectedWrite ? expectedUserId : undefined;
-  if (protectedWrite && (!writeAccount || (observedUserId !== null && observedUserId !== writeAccount))) {
+  const expectedUser = accountBoundRequest ? expectedUserId ?? null : observedUserId;
+  const requestAccount = accountBoundRequest ? expectedUserId : undefined;
+  if (accountBoundRequest && (!requestAccount || (observedUserId !== null && observedUserId !== requestAccount))) {
     throw new AuthIdentityChangedError();
   }
   const assertCurrentIdentity = () => {
-    if (!protectedRequest && !protectedWrite) return;
+    if (!protectedRequest && !accountBoundRequest) return;
     if (authState().generation !== state.generation) throw new AuthIdentityChangedError();
     if (authState().signedOut) throw authenticationRequired();
   };
@@ -297,7 +298,7 @@ export const request = async <T,>(
   let retried = false;
   const requestCsrfToken = isUnsafe ? await fetchCsrfToken() : undefined;
   assertCurrentIdentity();
-  let response = await performRequest(path, options, requestCsrfToken, writeAccount);
+  let response = await performRequest(path, options, requestCsrfToken, requestAccount);
   let text = await response.text();
   assertCurrentIdentity();
 
@@ -315,7 +316,7 @@ export const request = async <T,>(
           assertCurrentIdentity();
           const refreshedToken = await fetchCsrfToken();
           assertCurrentIdentity();
-          return performRequest(path, options, refreshedToken, writeAccount);
+          return performRequest(path, options, refreshedToken, requestAccount);
         };
         response = protectedRequest
           ? await withAuthLock(replay, true) : await replay();
@@ -330,11 +331,11 @@ export const request = async <T,>(
     assertCurrentIdentity();
     const retryToken = isUnsafe ? await fetchCsrfToken() : undefined;
     assertCurrentIdentity();
-    response = await performRequest(path, options, retryToken, writeAccount);
+    response = await performRequest(path, options, retryToken, requestAccount);
     text = await response.text();
   }
   assertCurrentIdentity();
-  if (protectedWrite && response.status === 403 &&
+  if (accountBoundRequest && response.status === 403 &&
       getApiErrorCode(new ApiError(response.status, text)) === AUTH_IDENTITY_MISMATCH) {
     observedUserId = null;
     emitAuthEvent("signed-in");
@@ -346,7 +347,10 @@ export const request = async <T,>(
     if (current.success) {
       const changed = observedUserId !== null && observedUserId !== current.data.id;
       observedUserId = current.data.id;
-      if (changed) emitAuthEvent("signed-in");
+      if (changed) {
+        emitAuthEvent("signed-in");
+        throw new AuthIdentityChangedError();
+      }
     }
   }
   return result;

@@ -124,7 +124,7 @@ describe("useApplicationsBoardController", () => {
       columnStage: "applied",
       ...defaultBoardParams,
       offset: 20,
-    }));
+    }, "user-1"));
     await waitFor(() =>
       expect(
         queryClient
@@ -173,7 +173,7 @@ describe("useApplicationsBoardController", () => {
         stage: null,
         sort: "updatedAt",
         direction: "desc",
-      }),
+      }, "user-1"),
     );
 
     rerender({ sort: "createdAt", direction: "asc" });
@@ -184,7 +184,7 @@ describe("useApplicationsBoardController", () => {
         stage: null,
         sort: "createdAt",
         direction: "asc",
-      }),
+      }, "user-1"),
     );
     expect(
       queryClient.getQueryState(
@@ -309,7 +309,7 @@ describe("useApplicationsBoardController", () => {
 
     expect(refreshSucceeded).toBe(false);
     expect(onMutationError).toHaveBeenCalledWith(expect.any(Error));
-    expect(mockedGetBoard).toHaveBeenCalledWith(defaultBoardParams);
+    expect(mockedGetBoard).toHaveBeenCalledWith(defaultBoardParams, "user-1");
     expect(
       queryClient.getQueryData<ApplicationBoard>(
         queryKeys.applications.board(defaultBoardParams),

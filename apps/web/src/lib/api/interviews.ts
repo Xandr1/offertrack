@@ -7,10 +7,12 @@ import {
 
 export const listApplicationInterviews = (
   applicationId: string,
+  expectedUserId: string,
 ): Promise<ApplicationInterview[]> => {
   return request<ApplicationInterview[]>(
     `/api/applications/${applicationId}/interviews`,
     applicationInterviewsSchema,
+    { expectedUserId },
   );
 };
 

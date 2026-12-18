@@ -240,9 +240,9 @@ budget settings. Keep the migration job separate. No live trigger exists from
 this change.
 
 During maintenance stop incompatible producers and consumers before changing
-digests. Protected writes require the Web revision that sends the original
+digests. Protected reads and writes require the Web revision that sends the original
 UI account in X-Expected-User-Id on every attempt. Core rejects missing or
-mismatched values before a controller can make changes, including when a fresh
+mismatched values before a controller can access account data or make changes, including when a fresh
 CSRF token belongs to a different account. Deploy matching Core and Web
 revisions in the existing order and keep maintenance until both are ready. Preserve queued work, hashes, consumed links and session revocations.
 When OFF or maintenance requires suspension, pause the proposed scheduler and

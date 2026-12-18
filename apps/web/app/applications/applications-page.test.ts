@@ -524,7 +524,7 @@ describe("ApplicationsPage", () => {
       stage: "offer",
       sort: "updatedAt",
       direction: "desc",
-    });
+    }, "user-1");
     expect(mockedListApplications).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: "Applied" })).toBeTruthy();
     expect(screen.getByText("Backend Engineer")).toBeTruthy();
@@ -562,7 +562,7 @@ describe("ApplicationsPage", () => {
       stage: "interviewing",
       sort: "createdAt",
       direction: "asc",
-    });
+    }, "user-1");
     expect(mockedListApplications).not.toHaveBeenCalled();
   });
 
@@ -617,7 +617,7 @@ describe("ApplicationsPage", () => {
         search: "",
         sort: "updatedAt",
         stage: null,
-      });
+      }, "user-1");
     },
   );
 
@@ -674,7 +674,7 @@ describe("ApplicationsPage", () => {
       sort: "updatedAt",
       direction: "desc",
       offset: 1,
-    });
+    }, "user-1");
     expect(screen.getAllByText("No applications")).toHaveLength(4);
   });
 
@@ -708,7 +708,7 @@ describe("ApplicationsPage", () => {
         stage: "offer",
         sort: "createdAt",
         direction: "asc",
-      }),
+      }, "user-1"),
     );
   });
 
@@ -753,7 +753,7 @@ describe("ApplicationsPage", () => {
       stage: null,
       sort: "createdAt",
       direction: "asc",
-    });
+    }, "user-1");
     expect(screen.queryByText("Delete application?")).toBeNull();
   });
 
@@ -887,7 +887,7 @@ describe("ApplicationsPage", () => {
       stage: null,
       sort: "createdAt",
       direction: "asc",
-    });
+    }, "user-1");
     expect(screen.queryByRole("heading", { name: "Edit application" })).toBeNull();
   });
 

@@ -87,7 +87,7 @@ function DashboardPageContent() {
 
   const summaryQuery = useQuery({
     queryKey: queryKeys.dashboardSummary,
-    queryFn: getDashboardSummary,
+    queryFn: () => getDashboardSummary(expectedUserId),
     retry: false,
   });
   const isRedirectingToLogin = useRedirectToLoginOnProtectedError(
@@ -154,7 +154,7 @@ function DashboardPageContent() {
   });
 
   const applicationLoadMore = useMutation({
-    mutationFn: getDashboardApplicationsToFollowUp,
+    mutationFn: (offset: number) => getDashboardApplicationsToFollowUp(offset, expectedUserId),
     onSuccess: (page) => queryClient.setQueryData<DashboardSummary>(queryKeys.dashboardSummary, (current) => current && ({
       ...current,
       applicationsToFollowUp: { ...page, items: [...current.applicationsToFollowUp.items, ...page.items] },
@@ -164,7 +164,7 @@ function DashboardPageContent() {
     },
   });
   const upcomingLoadMore = useMutation({
-    mutationFn: getDashboardUpcomingInterviews,
+    mutationFn: (offset: number) => getDashboardUpcomingInterviews(offset, expectedUserId),
     onSuccess: (page) => queryClient.setQueryData<DashboardSummary>(queryKeys.dashboardSummary, (current) => current && ({
       ...current,
       upcomingInterviews: { ...page, items: [...current.upcomingInterviews.items, ...page.items] },
@@ -174,7 +174,7 @@ function DashboardPageContent() {
     },
   });
   const interviewLoadMore = useMutation({
-    mutationFn: getDashboardInterviewsToFollowUp,
+    mutationFn: (offset: number) => getDashboardInterviewsToFollowUp(offset, expectedUserId),
     onSuccess: (page) => queryClient.setQueryData<DashboardSummary>(queryKeys.dashboardSummary, (current) => current && ({
       ...current,
       interviewsToFollowUp: { ...page, items: [...current.interviewsToFollowUp.items, ...page.items] },

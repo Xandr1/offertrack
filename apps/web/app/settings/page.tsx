@@ -47,7 +47,7 @@ const SettingsPageContent = ({ user }: { user: UserSummary }) => {
   const settingsQuery = useQuery({
     enabled: !signedOut,
     queryKey: queryKeys.settings,
-    queryFn: getSettings,
+    queryFn: () => getSettings(user.id),
     retry: false,
   });
   const isRedirectingToLogin = useRedirectToLoginOnProtectedError(
