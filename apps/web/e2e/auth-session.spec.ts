@@ -415,8 +415,10 @@ test("local Mailpit registration and reset require committed links and explicit 
       await page.goto("/login");
       await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
       await fillAuthFields(page, { "login-email": address, "login-password": initialPassword });
+      const rejectedLogin = page.waitForResponse(response => response.url() === api + "/auth/login" && response.request().method() === "POST");
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
-      await expect(page.locator("form").getByRole("alert")).toBeVisible();
+      expect((await rejectedLogin).status()).toBe(401);
+      await expect(page.locator("form").getByText("Please sign in again.", { exact: true })).toBeVisible();
       await fillAuthFields(page, { "login-email": address, "login-password": newPassword });
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
