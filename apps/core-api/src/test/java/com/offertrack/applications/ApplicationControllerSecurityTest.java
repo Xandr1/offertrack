@@ -76,6 +76,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             patch("/api/applications/{id}/stage", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"stage\":\"applied\"}"))
@@ -102,6 +103,7 @@ class ApplicationControllerSecurityTest {
           .perform(
               builder
                   .with(csrf())
+                  .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                   .cookie(accessTokenCookie())
                   .contentType(MediaType.APPLICATION_JSON)
                   .content(body))
@@ -120,6 +122,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             patch("/api/applications/{id}/stage", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{}"))
@@ -138,6 +141,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             patch("/api/applications/{id}/stage", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"stage\":\"unknown-stage\"}"))
@@ -153,6 +157,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             patch("/api/applications/{id}/stage", "not-a-uuid")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"stage\":\"applied\"}"))
@@ -173,6 +178,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             patch("/api/applications/{id}/stage", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"stage\":\"applied\"}"))
@@ -210,6 +216,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             patch("/api/applications/{id}/follow-up", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.id").value(applicationId.toString()))
@@ -228,6 +235,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             patch("/api/applications/{id}/follow-up", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie()))
         .andExpect(status().isNotFound())
         .andExpect(jsonPath("$.code").value("APPLICATION_NOT_FOUND"));
@@ -244,6 +252,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             delete("/api/applications/{id}", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie()))
         .andExpect(status().isNotFound())
         .andExpect(jsonPath("$.status").value(404))
@@ -261,6 +270,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             put("/api/applications/{id}", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -285,6 +295,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             put("/api/applications/{id}", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -329,6 +340,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             put("/api/applications/{id}", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -356,6 +368,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             put("/api/applications/{id}", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -618,6 +631,7 @@ class ApplicationControllerSecurityTest {
         .perform(
             put("/api/applications/{id}", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(

@@ -603,11 +603,28 @@ class AuthSessionIntegrationTest {
         .andExpect(cookie().maxAge("refresh_token", 0));
     assertThat(sessions.refresh(first.refreshToken())).isEmpty();
     mvc.perform(get("/api/me").cookie(access(second))).andExpect(status().isOk());
-    var third = google("subject", "owner@example.com").tokens();
-    mvc.perform(post("/auth/logout-all").with(csrf()).cookie(access(second), refresh(second)))
+    var thirdLogin = google("subject", "owner@example.com");
+    var third = thirdLogin.tokens();
+    var control = google("control-subject", "control@example.com").tokens();
+    mvc.perform(
+            post("/auth/logout-all")
+                .with(csrf())
+                .cookie(access(control), refresh(control))
+                .header("X-Expected-User-Id", thirdLogin.response().user().id().toString()))
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.code").value("AUTH_IDENTITY_MISMATCH"));
+    mvc.perform(get("/api/me").cookie(access(control))).andExpect(status().isOk());
+    mvc.perform(get("/api/me").cookie(access(second))).andExpect(status().isOk());
+    mvc.perform(get("/api/me").cookie(access(third))).andExpect(status().isOk());
+    mvc.perform(
+            post("/auth/logout-all")
+                .with(csrf())
+                .cookie(access(second), refresh(second))
+                .header("X-Expected-User-Id", thirdLogin.response().user().id().toString()))
         .andExpect(status().isNoContent());
     assertThat(sessions.refresh(third.refreshToken())).isEmpty();
     mvc.perform(get("/api/me").cookie(access(third))).andExpect(status().isUnauthorized());
+    mvc.perform(get("/api/me").cookie(access(control))).andExpect(status().isOk());
   }
 
   @Test

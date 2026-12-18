@@ -131,6 +131,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     interviewId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{}"))
@@ -160,6 +161,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     interviewId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"status\":\"unknown-status\"}"))
@@ -187,6 +189,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     "not-a-uuid")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"status\":\"passed\"}"))
@@ -214,6 +217,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     interviewId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"status\":\"passed\"}"))
@@ -255,6 +259,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     interviewId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.id").value(interviewId.toString()))
@@ -276,6 +281,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     interviewId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie()))
         .andExpect(status().isNotFound())
         .andExpect(jsonPath("$.code").value("INTERVIEW_NOT_FOUND"));
@@ -290,6 +296,7 @@ class ApplicationInterviewControllerSecurityTest {
         .perform(
             post("/api/applications/{applicationId}/interviews", applicationId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"type\":\"technical\"}"))
@@ -302,6 +309,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     interviewId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"type\":\"technical\",\"status\":\"initial\"}"))
@@ -314,6 +322,7 @@ class ApplicationInterviewControllerSecurityTest {
                     applicationId,
                     interviewId)
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie()))
         .andExpect(status().is4xxClientError());
   }

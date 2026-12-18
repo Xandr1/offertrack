@@ -53,6 +53,7 @@ describe("AI draft client cache", () => {
     const hook = renderHook(() => {
       const modalController = useApplicationModalController();
       const flow = useCreateApplicationWithAiFlow({
+          expectedUserId: "user-1",
         modalController,
         clearPageError: jest.fn(),
         prepareCreateApplicationModal: jest.fn(),
@@ -74,7 +75,7 @@ describe("AI draft client cache", () => {
   it("reuses successful results by normalized URL across modal and hook lifetimes", async () => {
     const first = setup();
     await first.submit("  example.com/jobs/123  ");
-    expect(requestDraft).toHaveBeenCalledWith({ jobUrl: url });
+    expect(requestDraft).toHaveBeenCalledWith({ jobUrl: url }, "user-1");
     first.unmount();
     act(() => jest.advanceTimersByTime(599_999));
     const second = setup();

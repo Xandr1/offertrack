@@ -88,6 +88,7 @@ class SettingsControllerSecurityTest {
         .perform(
             put("/api/settings")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -114,6 +115,7 @@ class SettingsControllerSecurityTest {
         .perform(
             put("/api/settings")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -140,6 +142,7 @@ class SettingsControllerSecurityTest {
         .perform(
             put("/api/settings")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(

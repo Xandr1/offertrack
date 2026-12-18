@@ -84,13 +84,44 @@ it.each(["signed-in", "signed-out"] as const)("does not refresh or replay a muta
   } });
   fetchMock.mockResolvedValueOnce(json({ token: "masked", headerName: "X-XSRF-TOKEN" }))
     .mockResolvedValueOnce(required());
-  const pending = request("/api/a", schema, { method: "POST", body: "{}" });
+  const pending = request("/api/a", schema, { method: "POST", expectedUserId: "current-user", body: "{}" });
   await waiting;
   emitAuthEvent(event);
   release();
   await expect(pending).rejects.toBeInstanceOf(ApiError);
   expect(authState().signedOut).toBe(event === "signed-out");
   expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(["/auth/csrf", "/api/a"]);
+});
+
+it("keeps the UI account on refresh replay even if cookies changed after the successful probe", async () => {
+  fetchMock
+    .mockResolvedValueOnce(json({ token: "owner-a-token", headerName: "X-XSRF-TOKEN" }))
+    .mockResolvedValueOnce(required())
+    .mockResolvedValueOnce(json({ id: "owner-a" }))
+    .mockResolvedValueOnce(json({ code: "AUTH_IDENTITY_MISMATCH" }, 403));
+  await expect(request("/api/a", schema, { method: "POST", expectedUserId: "owner-a", body: "{}" }))
+    .rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+  expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+    "/auth/csrf", "/api/a", "/api/me", "/api/a",
+  ]);
+  for (const index of [1, 3]) {
+    expect(new Headers(fetchMock.mock.calls[index]?.[1]?.headers).get("X-Expected-User-Id")).toBe("owner-a");
+  }
+});
+
+it("retains the expected account after actual refresh and fresh CSRF issuance", async () => {
+  fetchMock
+    .mockResolvedValueOnce(json({ token: "old", headerName: "X-XSRF-TOKEN" }))
+    .mockResolvedValueOnce(required()).mockResolvedValueOnce(required())
+    .mockResolvedValueOnce(json({ token: "refresh", headerName: "X-XSRF-TOKEN" }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(json({ id: "owner-a" }))
+    .mockResolvedValueOnce(json({ ok: true }));
+  await expect(request("/api/a", schema, { method: "POST", expectedUserId: "owner-a", body: "{}" }))
+    .resolves.toEqual({ ok: true });
+  for (const index of [1, 6]) {
+    expect(new Headers(fetchMock.mock.calls[index]?.[1]?.headers).get("X-Expected-User-Id")).toBe("owner-a");
+  }
 });
 
 it("never retries an ambiguous refresh and discards later protected work", async () => {
@@ -117,7 +148,7 @@ it("shares the one replay budget with CSRF recovery", async () => {
     .mockResolvedValueOnce(json({ code: "CSRF_INVALID" }, 403))
     .mockResolvedValueOnce(json({ token: "new", headerName: "X-XSRF-TOKEN" }))
     .mockResolvedValueOnce(required());
-  await expect(request("/api/a", schema, { method: "POST", body: "{}" })).rejects.toBeInstanceOf(ApiError);
+  await expect(request("/api/a", schema, { method: "POST", expectedUserId: "current-user", body: "{}" })).rejects.toBeInstanceOf(ApiError);
   expect(fetchMock).toHaveBeenCalledTimes(4);
 });
 

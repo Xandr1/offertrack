@@ -32,7 +32,10 @@ public class AuthMailOutbox {
         active()
             .and(AUTH_MAIL_OUTBOX.USER_ID.eq(user.id()))
             .and(AUTH_MAIL_OUTBOX.PURPOSE.eq(purpose.name()));
-    var existing = dsl.selectFrom(AUTH_MAIL_OUTBOX).where(work).forUpdate().fetchOne();
+    var existing =
+        purpose == AuthMailPurpose.PASSWORD_CHANGED
+            ? null
+            : dsl.selectFrom(AUTH_MAIL_OUTBOX).where(work).forUpdate().fetchOne();
     OffsetDateTime now = OffsetDateTime.now(clock);
     String binding = binding(user, purpose);
     if (existing != null) {
@@ -68,6 +71,7 @@ public class AuthMailOutbox {
 
   AuthMailOutboxRecord claim() {
     OffsetDateTime now = OffsetDateTime.now(clock);
+    var earlier = AUTH_MAIL_OUTBOX.as("earlier");
     var row =
         dsl.selectFrom(AUTH_MAIL_OUTBOX)
             .where(
@@ -80,7 +84,15 @@ public class AuthMailOutbox {
                             .STATE
                             .eq("CLAIMED")
                             .and(AUTH_MAIL_OUTBOX.LEASE_UNTIL.le(now))))
-            .orderBy(AUTH_MAIL_OUTBOX.DUE_AT, AUTH_MAIL_OUTBOX.ID)
+            // Only the first outstanding event of a user and purpose may be claimed.
+            .andNotExists(
+                dsl.selectOne()
+                    .from(earlier)
+                    .where(earlier.USER_ID.eq(AUTH_MAIL_OUTBOX.USER_ID))
+                    .and(earlier.PURPOSE.eq(AUTH_MAIL_OUTBOX.PURPOSE))
+                    .and(earlier.STATE.in("PENDING", "CLAIMED"))
+                    .and(earlier.ENQUEUE_ORDER.lt(AUTH_MAIL_OUTBOX.ENQUEUE_ORDER)))
+            .orderBy(AUTH_MAIL_OUTBOX.DUE_AT, AUTH_MAIL_OUTBOX.ENQUEUE_ORDER)
             .limit(1)
             .forUpdate()
             .skipLocked()

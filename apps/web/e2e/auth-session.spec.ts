@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 const api = process.env.E2E_API_URL ?? "http://127.0.0.1:18080";
 const staging = new URL(api).protocol === "https:";
@@ -377,6 +377,46 @@ test("local Mailpit registration and reset require committed links and explicit 
       await expect(anotherPage.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
       const controlPage = await control.newPage();
       await login(controlPage);
+
+      // A's form remains mounted while its session cookies are replaced with B's.
+      // No login request or auth event runs in this page during the switch.
+      await page.goto("/settings");
+      const target = page.getByLabel("Target role");
+      await expect(target).toBeVisible();
+      const readSettings = async (session: BrowserContext) => {
+        const response = await session.request.get(api + "/api/settings");
+        expect(response.status()).toBe(200);
+        return response.json();
+      };
+      const aSettings = await readSettings(another);
+      const bSettings = await readSettings(control);
+      await target.fill("Synthetic stale account edit");
+      const originalCookies = await context.cookies();
+      try {
+        await context.clearCookies();
+        await context.addCookies(await control.cookies());
+        const freshCsrf = page.waitForResponse(response => response.url() === api + "/auth/csrf");
+        const rejectedWrite = page.waitForResponse(response => response.url() === api + "/api/settings" &&
+          response.request().method() === "PUT");
+        await page.getByRole("button", { name: "Save changes" }).click();
+        expect((await freshCsrf).status()).toBe(200);
+        const rejected = await rejectedWrite;
+        expect(rejected.status()).toBe(403);
+        expect((await rejected.json()).code).toBe("AUTH_IDENTITY_MISMATCH");
+        expect(await readSettings(another)).toEqual(aSettings);
+        expect(await readSettings(control)).toEqual(bSettings);
+      } finally {
+        await context.clearCookies();
+        await context.addCookies(originalCookies);
+      }
+      await page.reload();
+      await expect(target).toBeVisible();
+      await target.fill("Synthetic same account edit");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByRole("status")).toHaveText("Settings saved.");
+      expect((await readSettings(another)).targetRole)
+        .toBe("Synthetic same account edit");
+      expect(await readSettings(control)).toEqual(bSettings);
 
       await page.goto("/forgot-password");
       await expect(page.getByRole("heading", { name: "Reset password" })).toBeVisible();

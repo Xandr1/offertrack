@@ -69,6 +69,7 @@ describe("useApplicationSave", () => {
     const { result } = renderHook(
       () =>
         useApplicationSave({
+          expectedUserId: "user-1",
           onMutationError: jest.fn(),
           queryClient,
         }),

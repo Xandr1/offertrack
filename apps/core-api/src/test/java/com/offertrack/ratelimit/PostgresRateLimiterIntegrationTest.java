@@ -174,6 +174,32 @@ class PostgresRateLimiterIntegrationTest {
   }
 
   @Test
+  void sixIpDeniedRegistrationsDoNotConsumeVictimsRecoveryQuota() {
+    var guard = new RateLimitGuard(limiter(NOW), properties, Clock.fixed(NOW, ZoneOffset.UTC));
+    String blocked = "203.0.113.12";
+    String victim = "victim@example.com";
+    for (int i = 0; i < properties.getRegistrationIp().getMaxAttempts(); i++) {
+      guard.checkRegistration("other-" + i + "@example.com", blocked);
+    }
+    for (int i = 0; i < 6; i++) {
+      assertThatThrownBy(() -> guard.checkRegistration(victim, blocked))
+          .isInstanceOfSatisfying(
+              RateLimitExceededException.class,
+              rejected ->
+                  assertThat(rejected.deniedPolicies()).contains(RateLimitPolicy.REGISTRATION_IP));
+    }
+    assertThat(
+            dsl.fetchCount(
+                RATE_LIMIT_COUNTERS, RATE_LIMIT_COUNTERS.SUBJECT_HASH.eq(hasher.hash(victim))))
+        .isZero();
+    guard.checkForgotPassword(victim, "203.0.113.13");
+    assertThat(
+            dsl.fetchCount(
+                RATE_LIMIT_COUNTERS, RATE_LIMIT_COUNTERS.SUBJECT_HASH.eq(hasher.hash(victim))))
+        .isEqualTo(2);
+  }
+
+  @Test
   void deliveryBudgetReservesBothCountersAtomicallyAndRollsOver() throws Exception {
     var manager = new org.springframework.jdbc.datasource.DataSourceTransactionManager(dataSource);
     var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);

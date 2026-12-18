@@ -89,6 +89,7 @@ const renderController = () => {
   const hook = renderHook(
     () =>
       useApplicationsBoardController({
+          expectedUserId: "user-1",
         enabled: false,
         ...defaultBoardParams,
         onMutationError,
@@ -149,6 +150,7 @@ describe("useApplicationsBoardController", () => {
     const { rerender } = renderHook(
       ({ sort, direction }: { sort: "updatedAt" | "createdAt"; direction: "asc" | "desc" }) =>
         useApplicationsBoardController({
+          expectedUserId: "user-1",
           enabled: true,
           search: "acme",
           stage: null,
@@ -261,7 +263,7 @@ describe("useApplicationsBoardController", () => {
       ).toBe("interviewing"),
     );
     await waitFor(() =>
-      expect(mockedUpdateStage).toHaveBeenCalledWith("app-1", "interviewing"),
+      expect(mockedUpdateStage).toHaveBeenCalledWith("app-1", "interviewing", "user-1"),
     );
 
     act(() =>

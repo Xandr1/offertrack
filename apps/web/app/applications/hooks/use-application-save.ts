@@ -28,11 +28,13 @@ type SaveApplicationVariables =
   | EditApplicationSaveVariables;
 
 type UseApplicationSaveParams = {
+  expectedUserId: string;
   onMutationError: (error: unknown) => void | Promise<void>;
   queryClient: QueryClient;
 };
 
 export const useApplicationSave = ({
+  expectedUserId,
   onMutationError,
   queryClient,
 }: UseApplicationSaveParams) => {
@@ -41,7 +43,7 @@ export const useApplicationSave = ({
     unknown,
     SaveApplicationVariables
   >({
-    mutationFn: (variables) => saveApplicationWithInterviews(variables),
+    mutationFn: (variables) => saveApplicationWithInterviews(variables, expectedUserId),
     onError: (error) => {
       void onMutationError(error);
     },

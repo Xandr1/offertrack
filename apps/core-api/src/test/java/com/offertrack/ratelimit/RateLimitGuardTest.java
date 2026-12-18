@@ -41,6 +41,38 @@ class RateLimitGuardTest {
   }
 
   @Test
+  void rejectedIpNeverChargesRecipientForAnyRecoveryRoute() {
+    when(rateLimiter.consume(any()))
+        .thenAnswer(
+            invocation -> {
+              RateLimitAttempt attempt = invocation.getArgument(0);
+              assertThat(attempt.subjectType()).isEqualTo(RateLimitSubjectType.IP);
+              return new RateLimitDecision(
+                  false, attempt.policy() == RateLimitPolicy.AUTH_MAIL_REQUEST_IP ? 30 : 60);
+            });
+    for (Runnable request :
+        java.util.List.<Runnable>of(
+            () -> guard.checkRegistration("victim@example.com", "203.0.113.1"),
+            () -> guard.checkVerificationResend("victim@example.com", "203.0.113.1"),
+            () -> guard.checkForgotPassword("victim@example.com", "203.0.113.1"))) {
+      assertThatThrownBy(request::run)
+          .isInstanceOfSatisfying(
+              RateLimitExceededException.class,
+              rejected -> assertThat(rejected.retryAfterSeconds()).isEqualTo(60));
+    }
+    verify(rateLimiter, times(6)).consume(any());
+  }
+
+  @Test
+  void protectedIpStoreFailureDoesNotChargeRecipient() {
+    properties.setFailOpen(false);
+    when(rateLimiter.consume(any())).thenThrow(new RateLimitStoreUnavailableException());
+    assertThatThrownBy(() -> guard.checkRegistration("victim@example.com", "203.0.113.1"))
+        .isInstanceOf(RateLimitServiceUnavailableException.class);
+    verify(rateLimiter, times(2)).consume(any());
+  }
+
+  @Test
   void consumesEveryApplicablePolicyAndReturnsTheMaximumDeniedRetryAfter() {
     when(rateLimiter.consume(any()))
         .thenReturn(new RateLimitDecision(false, 15))
@@ -78,20 +110,20 @@ class RateLimitGuardTest {
         .containsExactly(
             RateLimitPolicy.LOGIN_EMAIL,
             RateLimitPolicy.LOGIN_IP,
-            RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
             RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
-            RateLimitPolicy.REGISTRATION_EMAIL,
             RateLimitPolicy.REGISTRATION_IP,
             RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+            RateLimitPolicy.REGISTRATION_EMAIL,
             RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
-            RateLimitPolicy.VERIFICATION_RESEND_EMAIL,
             RateLimitPolicy.VERIFICATION_RESEND_IP,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+            RateLimitPolicy.VERIFICATION_RESEND_EMAIL,
             RateLimitPolicy.EMAIL_VERIFICATION_TOKEN,
             RateLimitPolicy.EMAIL_VERIFICATION_IP,
-            RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
             RateLimitPolicy.AUTH_MAIL_REQUEST_IP,
-            RateLimitPolicy.FORGOT_PASSWORD_EMAIL,
             RateLimitPolicy.FORGOT_PASSWORD_IP,
+            RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL,
+            RateLimitPolicy.FORGOT_PASSWORD_EMAIL,
             RateLimitPolicy.RESET_PASSWORD_TOKEN,
             RateLimitPolicy.RESET_PASSWORD_IP,
             RateLimitPolicy.AI_USER_MINUTE,

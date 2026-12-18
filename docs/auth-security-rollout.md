@@ -202,8 +202,10 @@ alone cannot add an OfferTrack password.
 
 The additive V14 outbox holds the user reference, purpose, address HMAC, deadline,
 attempt, due time, lease and outcome. It holds no message body, address copy,
-URL or bearer. Pending and claimed work coalesces per user and purpose without
-extending the original deadline. Verification keeps multiple accepted links. Password recovery keeps one active reset link. User locks serialize activation, completion,
+URL or bearer. Pending and claimed verification and reset requests coalesce per
+user and purpose without extending the original deadline. Each password-change
+event has its own durable notice, deadline and retry budget. Workers process
+outstanding notices in enqueue order per user. Verification keeps multiple accepted links. Password recovery keeps one active reset link. User locks serialize activation, completion,
 Google claims and credential changes. A password change cancels obsolete link
 work and commits its notice independently of SMTP success.
 
@@ -213,7 +215,8 @@ transaction before mail delivery. A 120-second lease fences late attempts. The
 process handles up to 20 items, stops initiating work after 60 seconds, and has
 a 90-second deadline including startup. Delivery retries use bounded exponential
 backoff (60, 120, 240 and 480 seconds) with at most five SMTP attempts and the
-original deadline. Terminal rows are cleaned in batches of 100 after seven days.
+original deadline. Temporary SMTP AUTH failures, such as 454, and ambiguous
+outcomes are retried; a definitive 5xx AUTH rejection is terminal. Terminal rows are cleaned in batches of 100 after seven days.
 Verification and reset token TTLs remain 24 hours and one hour from activation.
 Token cleanup remains independent.
 
@@ -237,7 +240,11 @@ budget settings. Keep the migration job separate. No live trigger exists from
 this change.
 
 During maintenance stop incompatible producers and consumers before changing
-digests. Preserve queued work, hashes, consumed links and session revocations.
+digests. Protected writes require the Web revision that sends the original
+UI account in X-Expected-User-Id on every attempt. Core rejects missing or
+mismatched values before a controller can make changes, including when a fresh
+CSRF token belongs to a different account. Deploy matching Core and Web
+revisions in the existing order and keep maintenance until both are ready. Preserve queued work, hashes, consumed links and session revocations.
 When OFF or maintenance requires suspension, pause the proposed scheduler and
 stop incompatible executions. Resume once the database and matching Core
 and sender are ready. Verify a working trigger, backlog count, oldest-due age,

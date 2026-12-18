@@ -19,11 +19,13 @@ type DeleteMutationVariables = {
 };
 
 type UseApplicationMutationsParams = {
+  expectedUserId: string;
   onMutationError: (error: unknown) => void | Promise<void>;
   queryClient: QueryClient;
 };
 
 export const useApplicationMutations = ({
+  expectedUserId,
   onMutationError,
   queryClient,
 }: UseApplicationMutationsParams) => {
@@ -33,7 +35,7 @@ export const useApplicationMutations = ({
     StageMutationVariables
   >({
     mutationFn: ({ applicationId, stage }) =>
-      updateApplicationStage(applicationId, stage),
+      updateApplicationStage(applicationId, stage, expectedUserId),
     onError: (mutationError) => {
       void onMutationError(mutationError);
     },
@@ -46,7 +48,7 @@ export const useApplicationMutations = ({
 
   const deleteApplicationMutation = useMutation<void, unknown, DeleteMutationVariables>(
     {
-      mutationFn: ({ applicationId }) => deleteApplication(applicationId),
+      mutationFn: ({ applicationId }) => deleteApplication(applicationId, expectedUserId),
       onError: (mutationError) => {
         void onMutationError(mutationError);
       },

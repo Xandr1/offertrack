@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useProtectedUser } from "@/components/auth/protected-route";
 import { useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -74,6 +75,7 @@ const removeInterviewItem = (
 };
 
 function DashboardPageContent() {
+  const { id: expectedUserId } = useProtectedUser();
   const router = useRouter();
   const queryClient = useQueryClient();
   const timersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
@@ -109,7 +111,7 @@ function DashboardPageContent() {
   }, []);
 
   const applicationMutation = useMutation({
-    mutationFn: ({ applicationId }: PendingFollowUp) => markApplicationFollowedUp(applicationId),
+    mutationFn: ({ applicationId }: PendingFollowUp) => markApplicationFollowedUp(applicationId, expectedUserId),
     onSuccess: (_data, variables) => {
       queryClient.setQueryData<DashboardSummary>(queryKeys.dashboardSummary, (current) =>
         current ? removeApplicationItem(current, variables.applicationId) : current,
@@ -131,7 +133,7 @@ function DashboardPageContent() {
 
   const interviewMutation = useMutation({
     mutationFn: ({ applicationId, interviewId }: PendingFollowUp) =>
-      markInterviewFollowedUp(applicationId, interviewId!),
+      markInterviewFollowedUp(applicationId, interviewId!, expectedUserId),
     onSuccess: (_data, variables) => {
       queryClient.setQueryData<DashboardSummary>(queryKeys.dashboardSummary, (current) =>
         current ? removeInterviewItem(current, variables.interviewId!) : current,

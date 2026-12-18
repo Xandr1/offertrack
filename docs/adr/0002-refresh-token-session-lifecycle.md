@@ -88,7 +88,8 @@ and activation, and sends outside database transactions. A replacement reset
 hash becomes active only after SMTP acceptance and commit, atomically consuming
 the previous reset token. Completion and Google claims cancel obsolete intent,
 including attempts already claimed. A successful reset also enqueues a
-credential-free change notice in the same transaction. A crash between SMTP
+independent credential-free change notice in the same transaction. Every reset
+has its own notice deadline and retry budget. A crash between SMTP
 acceptance and commit may leave an unusable delivered link while an earlier
 reset link remains valid. See the [rollout runbook](../auth-security-rollout.md).
 
@@ -110,7 +111,11 @@ through the tab-local queue. No distributed lock emulation or change to server
 replay detection. Ambiguous outcomes require reauthentication, never blind
 rotation retry. A confirmed refresh permits at most one replay, sharing the
 existing CSRF replay budget. A generation change discards late responses and
-prevents mutation replay under another account. Logout/account change cancels
+prevents mutation replay under another account. Protected writes carry the
+original mounted UI account ID on the initial request and each replay. Core
+checks the expected account against the authenticated principal before side
+effects, including logout-all. Missing or mismatched identities fail closed.
+Logout/account change cancels
 and removes protected TanStack queries. Focus, reconnect, and reload revalidate
 through the server.
 

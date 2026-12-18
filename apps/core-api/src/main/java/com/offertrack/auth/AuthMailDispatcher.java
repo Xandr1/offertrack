@@ -164,7 +164,14 @@ public class AuthMailDispatcher {
   }
 
   static boolean isPermanent(MailException failure) {
-    if (failure instanceof MailAuthenticationException) return true;
+    if (failure instanceof MailAuthenticationException authentication) {
+      // Angus exposes an AUTH rejection as an AuthenticationFailedException without a
+      // structured reply code. Only an explicit permanent SMTP reply is definitive.
+      return authentication.getCause()
+              instanceof jakarta.mail.AuthenticationFailedException rejected
+          && rejected.getMessage() != null
+          && rejected.getMessage().matches("(?s)^5[0-9]{2}(?:[ -].*|$)");
+    }
     // JavaMail reports a positive DATA completion only by returning successfully.
     // A definitive SMTP 5xx rejection is permanent; disconnects and timeouts are unknown.
     if (failure instanceof org.springframework.mail.MailSendException send) {

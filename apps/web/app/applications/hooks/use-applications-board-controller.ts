@@ -80,6 +80,7 @@ type StageMutationContext = {
 };
 
 type UseApplicationsBoardControllerParams = {
+  expectedUserId: string;
   enabled: boolean;
   search: string;
   stage: ApplicationStage | null;
@@ -101,6 +102,7 @@ const toBoardScopeKey = (params: ApplicationsBoardParams): string =>
   JSON.stringify([params.search, params.stage, params.sort, params.direction]);
 
 export const useApplicationsBoardController = ({
+  expectedUserId,
   enabled,
   search,
   stage,
@@ -180,7 +182,7 @@ export const useApplicationsBoardController = ({
     StageMutationContext
   >({
     mutationFn: ({ applicationId, targetStage }) =>
-      updateApplicationStage(applicationId, targetStage),
+      updateApplicationStage(applicationId, targetStage, expectedUserId),
     onMutate: async ({ applicationId, targetStage }) => {
       await queryClient.cancelQueries({ queryKey: boardQueryKey, exact: true });
       const previousBoard =

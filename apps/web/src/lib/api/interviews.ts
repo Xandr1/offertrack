@@ -18,6 +18,7 @@ export const updateApplicationInterviewStatus = (
   applicationId: string,
   interviewId: string,
   status: UpdateInterviewStatusRequest["status"],
+  expectedUserId: string,
 ): Promise<ApplicationInterview> => {
   const payload: UpdateInterviewStatusRequest = { status };
 
@@ -26,6 +27,7 @@ export const updateApplicationInterviewStatus = (
     applicationInterviewSchema,
     {
       method: "PATCH",
+      expectedUserId,
       body: JSON.stringify(payload),
     },
   );
@@ -34,10 +36,11 @@ export const updateApplicationInterviewStatus = (
 export const markInterviewFollowedUp = (
   applicationId: string,
   interviewId: string,
+  expectedUserId: string,
 ): Promise<ApplicationInterview> => {
   return request<ApplicationInterview>(
     `/api/applications/${applicationId}/interviews/${interviewId}/follow-up`,
     applicationInterviewSchema,
-    { method: "PATCH" },
+    { method: "PATCH", expectedUserId },
   );
 };

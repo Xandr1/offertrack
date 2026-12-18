@@ -65,13 +65,14 @@ const buildReplaceInterviewsPayload = (
 
 export const saveApplicationWithInterviews = async (
   input: SaveApplicationWithInterviewsInput,
+  expectedUserId: string,
   deps: ApplicationSaveServiceDeps = defaultDeps,
 ): Promise<SaveApplicationWithInterviewsResult> => {
   if (input.mode === "create") {
     const response = await deps.createApplication({
       ...toCreatePayload(input.form),
       interviews: buildCreateInterviewsPayload(input.rows),
-    });
+    }, expectedUserId);
 
     return {
       application: response.application,
@@ -87,7 +88,7 @@ export const saveApplicationWithInterviews = async (
       input.rows,
       input.pendingUndoRowIds,
     ),
-  });
+  }, expectedUserId);
 
   return {
     application: response.application,

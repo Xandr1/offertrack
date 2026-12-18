@@ -78,12 +78,57 @@ class AuthMailTransportTest {
     }
   }
 
+  @Test
+  void temporaryAuthRejectionCanBeRetriedButDefinitiveRejectionIsPermanent() throws Exception {
+    var temporary =
+        exchange(
+            serverContext,
+            trustedContext,
+            true,
+            true,
+            "250 accepted",
+            "454 temporary authentication failure");
+    assertThat(temporary.failure())
+        .isInstanceOf(org.springframework.mail.MailAuthenticationException.class);
+    assertThat(temporary.authenticated()).isTrue();
+    assertThat(temporary.sentData()).isFalse();
+    assertThat(AuthMailDispatcher.isPermanent((MailException) temporary.failure())).isFalse();
+    var retried =
+        exchange(serverContext, trustedContext, true, true, "250 accepted", "235 authenticated");
+    assertThat(retried.failure()).isNull();
+    assertThat(retried.sentData()).isTrue();
+    var permanent =
+        exchange(
+            serverContext, trustedContext, true, true, "250 accepted", "535 credentials rejected");
+    assertThat(permanent.failure())
+        .isInstanceOf(org.springframework.mail.MailAuthenticationException.class);
+    assertThat(permanent.authenticated()).isTrue();
+    assertThat(permanent.sentData()).isFalse();
+    assertThat(AuthMailDispatcher.isPermanent((MailException) permanent.failure())).isTrue();
+    var unknown = exchange(serverContext, trustedContext, true, true, "250 accepted", "");
+    assertThat(unknown.failure())
+        .isInstanceOf(org.springframework.mail.MailAuthenticationException.class);
+    assertThat(unknown.sentData()).isFalse();
+    assertThat(AuthMailDispatcher.isPermanent((MailException) unknown.failure())).isFalse();
+  }
+
   private Result exchange(
       SSLContext serverTls,
       SSLContext clientTls,
       boolean starttls,
       boolean authenticate,
       String dataReply)
+      throws Exception {
+    return exchange(serverTls, clientTls, starttls, authenticate, dataReply, "235 authenticated");
+  }
+
+  private Result exchange(
+      SSLContext serverTls,
+      SSLContext clientTls,
+      boolean starttls,
+      boolean authenticate,
+      String dataReply,
+      String authReply)
       throws Exception {
     try (var listener = new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"));
         var threads = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -94,7 +139,7 @@ class AuthMailTransportTest {
               () -> {
                 try (Socket socket = listener.accept()) {
                   socket.setSoTimeout(5000);
-                  converse(socket, serverTls, starttls, dataReply, conversation);
+                  converse(socket, serverTls, starttls, dataReply, authReply, conversation);
                 } catch (java.io.IOException expectedForRejectedTlsOrDisconnect) {
                   conversation.commands.add(
                       expectedForRejectedTlsOrDisconnect.getClass().getSimpleName());
@@ -137,7 +182,12 @@ class AuthMailTransportTest {
   }
 
   private void converse(
-      Socket socket, SSLContext tls, boolean starttls, String dataReply, Conversation conversation)
+      Socket socket,
+      SSLContext tls,
+      boolean starttls,
+      String dataReply,
+      String authReply,
+      Conversation conversation)
       throws Exception {
     var io = new SmtpLines(socket);
     io.reply("220 loopback SMTP");
@@ -176,7 +226,8 @@ class AuthMailTransportTest {
             io.reply("334 ");
             io.read();
           }
-          io.reply("235 authenticated");
+          if (authReply.isEmpty()) return;
+          io.reply(authReply);
         } else if (line.startsWith("MAIL FROM:") || line.startsWith("RCPT TO:")) {
           io.reply("250 accepted");
         } else if (line.equals("DATA")) {

@@ -181,7 +181,10 @@ platform probes. Health details remain disabled.
 
 Protected profiles require both `mail.smtp.starttls.enable=true` and
 `mail.smtp.starttls.required=true` and `mail.smtp.ssl.checkserveridentity=true`
-for every SMTP connection, including an anonymous relay. The JavaMail transport
+for every SMTP connection, including an anonymous relay. Protected server and
+auth-mail startup require these actual JavaMail values to be the literal
+case-insensitive string true, with no surrounding whitespace or newlines.
+The JavaMail transport
 must validate the certificate chain and server hostname. Trust-all, custom
 socket factory overrides, JNDI mail sessions and plaintext fallback are rejected. SMTP username/password checks remain conditional: both may be
 absent, but providing only one fails startup. Local Mailpit defaults remain
@@ -201,6 +204,14 @@ invalidate the repository token, so the next mutation obtains one lazily.
 Bearer-only requests without the access cookie are exempt. Public auth
 mutations and every unsafe request containing the configured access cookie
 remain protected.
+
+Protected API writes and logout-all also require `X-Expected-User-Id` containing
+the account ID of the mounted UI. Core compares it to its authenticated principal
+after authentication and CSRF validation, returning a generic 403
+`AUTH_IDENTITY_MISMATCH` when absent or different. The header grants no authority.
+The Web client preserves the original ID across its single replay budget.
+Credentialed CORS permits this header only for the existing exact allowed origins.
+Core and Web must be rolled out together under maintenance.
 
 ## Rate limits
 
@@ -246,7 +257,9 @@ persistent cleanup failures can accumulate expired rows and should be monitored.
 
 Registration, verification resend and forgot-password share the two auth-mail
 request quotas in addition to existing per-route quotas. Normalized recipients
-retain aliases, and the server-resolved IP is charged before account eligibility.
+retain aliases. Both shared and route-specific server-resolved IP quotas are
+checked before either recipient quota, so IP-denied requests consume no
+recipient slots. All admitted requests are charged before account eligibility.
 The new request caps accept positive limits up to 1000 per recipient and 10000
 per IP, with windows from one second to 24 hours.
 

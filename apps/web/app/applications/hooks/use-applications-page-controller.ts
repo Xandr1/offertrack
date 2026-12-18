@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useProtectedUser } from "@/components/auth/protected-route";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { APPLICATIONS_LIST_DEFAULTS, getErrorMessage } from "@/lib/api";
@@ -26,6 +27,7 @@ import { useCreateApplicationWithAiFlow } from "./use-create-application-with-ai
 import { useInterviewMutations } from "./use-interview-mutations";
 
 export const useApplicationsPageController = () => {
+  const { id: expectedUserId } = useProtectedUser();
   const router = useRouter();
   const queryClient = useQueryClient();
   const [pageError, setPageError] = useState<string | null>(null);
@@ -153,6 +155,7 @@ export const useApplicationsPageController = () => {
   );
 
   const boardController = useApplicationsBoardController({
+    expectedUserId,
     enabled: isViewInitialized && view === "board",
     search: searchQuery,
     stage: stageFilter === "all" ? null : stageFilter,
@@ -174,14 +177,17 @@ export const useApplicationsPageController = () => {
   }, [boardController.boardQuery.error, queryClient, router]);
 
   const { deleteApplicationMutation, updateStageMutation } = useApplicationMutations({
+    expectedUserId,
     onMutationError: onPageMutationError,
     queryClient,
   });
   const { updateInterviewStatusMutation } = useInterviewMutations({
+    expectedUserId,
     onMutationError: onPageMutationError,
     queryClient,
   });
   const { saveApplicationMutation } = useApplicationSave({
+    expectedUserId,
     onMutationError: onSaveMutationError,
     queryClient,
   });
@@ -195,6 +201,7 @@ export const useApplicationsPageController = () => {
     openCreateApplicationModal,
     setCreateWithAiJobUrl,
   } = useCreateApplicationWithAiFlow({
+    expectedUserId,
     clearPageError,
     modalController,
     prepareCreateApplicationModal,

@@ -18,7 +18,6 @@ import com.offertrack.applications.dto.ApplicationDraftResponse;
 import com.offertrack.auth.CookieService;
 import com.offertrack.ratelimit.RateLimitGuard;
 import java.util.List;
-import java.util.UUID;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,8 +34,6 @@ import org.springframework.test.web.servlet.MockMvc;
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(TestcontainersConfiguration.class)
 class ApplicationDraftIntegrationTest {
-  private static final UUID AUTHENTICATED_USER_ID =
-      UUID.fromString("11111111-1111-1111-1111-111111111111");
   private static final String AUTHENTICATED_USER_EMAIL = "user@example.com";
 
   @Autowired private MockMvc mockMvc;
@@ -70,11 +67,18 @@ class ApplicationDraftIntegrationTest {
                 List.of(),
                 List.of()));
 
+    var login =
+        authService.loginWithGoogle(
+            new com.offertrack.auth.GoogleIdentity(
+                "draft-subject", AUTHENTICATED_USER_EMAIL, "User", true, "example.com"));
     mockMvc
         .perform(
             post("/api/applications/draft")
                 .with(csrf())
-                .cookie(accessTokenCookie())
+                .cookie(
+                    new jakarta.servlet.http.Cookie(
+                        CookieService.ACCESS_TOKEN_COOKIE_NAME, login.accessToken()))
+                .header("X-Expected-User-Id", login.response().user().id().toString())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"jobUrl\":\"example.com/jobs/123\"}"))
         .andExpect(status().isOk())
@@ -144,6 +148,7 @@ class ApplicationDraftIntegrationTest {
             post("/api/applications/draft")
                 .with(csrf())
                 .cookie(aCookie)
+                .header("X-Expected-User-Id", a.response().user().id().toString())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(body))
         .andExpect(status().isOk())
@@ -153,6 +158,7 @@ class ApplicationDraftIntegrationTest {
             post("/api/applications/draft")
                 .with(csrf())
                 .cookie(bCookie)
+                .header("X-Expected-User-Id", b.response().user().id().toString())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(body))
         .andExpect(status().isOk())
@@ -160,15 +166,5 @@ class ApplicationDraftIntegrationTest {
     verify(rateLimitGuard).checkAiDraft(a.response().user().id());
     verify(rateLimitGuard).checkAiDraft(b.response().user().id());
     assertThat(dsl.fetchCount(JOB_APPLICATIONS)).isZero();
-  }
-
-  private jakarta.servlet.http.Cookie accessTokenCookie() {
-    return new jakarta.servlet.http.Cookie(
-        CookieService.ACCESS_TOKEN_COOKIE_NAME,
-        authService
-            .loginWithGoogle(
-                new com.offertrack.auth.GoogleIdentity(
-                    "draft-subject", AUTHENTICATED_USER_EMAIL, "User", true, "example.com"))
-            .accessToken());
   }
 }

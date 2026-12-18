@@ -1,7 +1,6 @@
 package com.offertrack.config;
 
 import static com.offertrack.config.ConfigurationRuleSupport.invalid;
-import static com.offertrack.config.ConfigurationRuleSupport.requireBoolean;
 import static com.offertrack.config.ConfigurationRuleSupport.requireCredential;
 import static com.offertrack.config.ConfigurationRuleSupport.requirePort;
 import static com.offertrack.config.ConfigurationRuleSupport.requireText;
@@ -49,20 +48,11 @@ final class InfrastructureConfigurationRules {
     if (hasUsername != hasPassword) {
       invalid(hasUsername ? "spring.mail.password" : "spring.mail.username");
     }
-    requireBoolean(
-        configuration.smtpStarttlsEnabled(), "spring.mail.properties.mail.smtp.starttls.enable");
-    if (!Boolean.parseBoolean(configuration.smtpStarttlsEnabled().trim())) {
+    if (!"true".equalsIgnoreCase(configuration.smtpStarttlsEnabled()))
       invalid("spring.mail.properties.mail.smtp.starttls.enable");
-    }
-    requireBoolean(
-        configuration.smtpStarttlsRequired(), "spring.mail.properties.mail.smtp.starttls.required");
-    if (!Boolean.parseBoolean(configuration.smtpStarttlsRequired().trim())) {
+    if (!"true".equalsIgnoreCase(configuration.smtpStarttlsRequired()))
       invalid("spring.mail.properties.mail.smtp.starttls.required");
-    }
-    requireBoolean(
-        configuration.smtpCheckServerIdentity(),
-        "spring.mail.properties.mail.smtp.ssl.checkserveridentity");
-    if (!Boolean.parseBoolean(configuration.smtpCheckServerIdentity().trim()))
+    if (!"true".equalsIgnoreCase(configuration.smtpCheckServerIdentity()))
       invalid("spring.mail.properties.mail.smtp.ssl.checkserveridentity");
     if (StringUtils.hasText(configuration.smtpTrust()))
       invalid("spring.mail.properties.mail.smtp.ssl.trust");

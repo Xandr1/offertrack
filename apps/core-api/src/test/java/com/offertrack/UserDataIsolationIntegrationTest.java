@@ -32,6 +32,7 @@ class UserDataIsolationIntegrationTest {
   @Autowired AuthService auth;
   @Autowired DSLContext dsl;
   @Autowired JsonMapper json;
+  private final java.util.Map<Cookie, UUID> userIds = new java.util.HashMap<>();
 
   @Test
   void ownedApplicationsAndInterviewsAreIsolatedAcrossHttpRoutes() throws Exception {
@@ -115,7 +116,11 @@ class UserDataIsolationIntegrationTest {
             patch(interviewPath(first, foreignChild) + "/follow-up"),
             patch(interviewPath(foreign, ownChild) + "/follow-up"),
             patch(interviewPath(first, otherChild) + "/follow-up"))) {
-      mvc.perform(rejected.cookie(a).with(csrf()))
+      mvc.perform(
+              rejected
+                  .cookie(a)
+                  .with(csrf())
+                  .header("X-Expected-User-Id", userIds.get(a).toString()))
           .andExpect(status().isNotFound())
           .andExpect(
               header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")));
@@ -130,12 +135,17 @@ class UserDataIsolationIntegrationTest {
                   .fetch())
           .isEqualTo(baselineChildren);
     }
-    mvc.perform(interviewStatusRequest(first, ownChild).cookie(a).with(csrf()))
+    mvc.perform(
+            interviewStatusRequest(first, ownChild)
+                .cookie(a)
+                .with(csrf())
+                .header("X-Expected-User-Id", userIds.get(a).toString()))
         .andExpect(status().isOk());
     mvc.perform(
             patch("/api/applications/" + first + "/stage")
                 .cookie(a)
                 .with(csrf())
+                .header("X-Expected-User-Id", userIds.get(a).toString())
                 .contentType("application/json")
                 .content("{\"stage\":\"offer\"}"))
         .andExpect(status().isOk());
@@ -152,6 +162,7 @@ class UserDataIsolationIntegrationTest {
             put("/api/settings")
                 .cookie(b)
                 .with(csrf())
+                .header("X-Expected-User-Id", userIds.get(b).toString())
                 .contentType("application/json")
                 .content(settings.formatted("Role B")))
         .andExpect(status().isOk());
@@ -159,6 +170,7 @@ class UserDataIsolationIntegrationTest {
             put("/api/settings")
                 .cookie(a)
                 .with(csrf())
+                .header("X-Expected-User-Id", userIds.get(a).toString())
                 .contentType("application/json")
                 .content(settings.formatted("Role A")))
         .andExpect(status().isOk());
@@ -238,6 +250,7 @@ class UserDataIsolationIntegrationTest {
             post("/api/applications")
                 .cookie(user)
                 .with(csrf())
+                .header("X-Expected-User-Id", userIds.get(user).toString())
                 .contentType("application/json")
                 .content(
                     """
@@ -248,11 +261,12 @@ class UserDataIsolationIntegrationTest {
   }
 
   private Cookie signIn(String marker) {
-    return new Cookie(
-        CookieService.ACCESS_TOKEN_COOKIE_NAME,
+    var login =
         auth.loginWithGoogle(
-                new GoogleIdentity(marker, marker + "@example.com", marker, true, "example.com"))
-            .accessToken());
+            new GoogleIdentity(marker, marker + "@example.com", marker, true, "example.com"));
+    Cookie cookie = new Cookie(CookieService.ACCESS_TOKEN_COOKIE_NAME, login.accessToken());
+    userIds.put(cookie, login.response().user().id());
+    return cookie;
   }
 
   private String create(Cookie user, String marker) throws Exception {
@@ -261,6 +275,7 @@ class UserDataIsolationIntegrationTest {
                 post("/api/applications")
                     .cookie(user)
                     .with(csrf())
+                    .header("X-Expected-User-Id", userIds.get(user).toString())
                     .contentType("application/json")
                     .content(
                         """

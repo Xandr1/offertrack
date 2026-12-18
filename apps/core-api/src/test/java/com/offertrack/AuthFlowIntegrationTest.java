@@ -1,5 +1,6 @@
 package com.offertrack;
 
+import static com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX;
 import static com.offertrack.jooq.generated.tables.AuthSessions.AUTH_SESSIONS;
 import static com.offertrack.jooq.generated.tables.UserAuthTokens.USER_AUTH_TOKENS;
 import static com.offertrack.jooq.generated.tables.Users.USERS;
@@ -1271,6 +1272,111 @@ class AuthFlowIntegrationTest {
     expectInvalidPasswordResetToken(old);
     resetPasswordViaApi(candidate.get(), NEW_PASSWORD);
     assertThat(countActivePasswordResetTokens(user.id())).isZero();
+  }
+
+  @Test
+  void smtpAuthenticationTemporaryFailureRetriesAndPermanentFailurePreservesActiveLink()
+      throws Exception {
+    User user = createVerifiedUser("smtp-auth-retry@example.com");
+    String old = authTokenService.createPasswordResetToken(user.id());
+    authService.forgotPassword(new com.offertrack.auth.dto.ForgotPasswordRequest(user.email()));
+    doThrow(
+            new org.springframework.mail.MailAuthenticationException(
+                new jakarta.mail.AuthenticationFailedException("454 synthetic transient reply")))
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    var intent = dsl.selectFrom(AUTH_MAIL_OUTBOX).fetchSingle();
+    assertThat(intent.getState()).isEqualTo("PENDING");
+    assertThat(intent.getAttempts()).isEqualTo(1);
+    assertThat(intent.getDueAt()).isAfter(intent.getCreatedAt());
+    String failedCandidate = extractToken(captureOnlyMessage());
+    expectInvalidPasswordResetToken(failedCandidate);
+    assertThat(authTokenService.findUser(old, AuthTokenPurpose.PASSWORD_RESET))
+        .isEqualTo(user.id());
+    dsl.update(AUTH_MAIL_OUTBOX)
+        .set(AUTH_MAIL_OUTBOX.DUE_AT, OffsetDateTime.now().minusSeconds(1))
+        .where(AUTH_MAIL_OUTBOX.ID.eq(intent.getId()))
+        .execute();
+    reset(mailSender);
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    String active = extractToken(captureOnlyMessage());
+    assertThat(active.equals(failedCandidate)).isFalse();
+    expectInvalidPasswordResetToken(old);
+    assertThat(authTokenService.findUser(active, AuthTokenPurpose.PASSWORD_RESET))
+        .isEqualTo(user.id());
+
+    authService.forgotPassword(new com.offertrack.auth.dto.ForgotPasswordRequest(user.email()));
+    reset(mailSender);
+    doThrow(
+            new org.springframework.mail.MailAuthenticationException(
+                new jakarta.mail.AuthenticationFailedException("535 synthetic permanent reply")))
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    assertThat(dsl.fetchCount(AUTH_MAIL_OUTBOX, AUTH_MAIL_OUTBOX.STATE.eq("FAILED"))).isEqualTo(1);
+    assertThat(dispatcher.dispatchOne()).isFalse();
+    expectInvalidPasswordResetToken(extractToken(captureOnlyMessage()));
+    assertThat(authTokenService.findUser(active, AuthTokenPurpose.PASSWORD_RESET))
+        .isEqualTo(user.id());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void twoPasswordChangesRetainIndependentNotices(boolean claimFirst) throws Exception {
+    User user = createVerifiedUser("notice-independent@example.com");
+    resetPasswordViaApi(authTokenService.createPasswordResetToken(user.id()), NEW_PASSWORD);
+    var first = dsl.selectFrom(AUTH_MAIL_OUTBOX).fetchSingle();
+    // Make the first event's original deadline distinct without sleeping or changing its validity.
+    dsl.update(AUTH_MAIL_OUTBOX)
+        .set(AUTH_MAIL_OUTBOX.EXPIRES_AT, first.getExpiresAt().minusMinutes(1))
+        .where(AUTH_MAIL_OUTBOX.ID.eq(first.getId()))
+        .execute();
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    if (claimFirst) {
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                entered.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                return null;
+              })
+          .when(mailSender)
+          .send(any(SimpleMailMessage.class));
+    }
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      Future<Boolean> delivery = claimFirst ? pool.submit(dispatcher::dispatchOne) : null;
+      try {
+        if (claimFirst) assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        resetPasswordViaApi(authTokenService.createPasswordResetToken(user.id()), PASSWORD);
+        var notices =
+            dsl.selectFrom(AUTH_MAIL_OUTBOX).orderBy(AUTH_MAIL_OUTBOX.ENQUEUE_ORDER).fetch();
+        assertThat(notices).hasSize(2);
+        assertThat(notices.get(0).getId()).isEqualTo(first.getId());
+        assertThat(notices.get(0).getState()).isEqualTo(claimFirst ? "CLAIMED" : "PENDING");
+        assertThat(notices.get(1).getState()).isEqualTo("PENDING");
+        assertThat(notices.get(1).getAttempts()).isZero();
+        assertThat(notices.get(1).getExpiresAt()).isAfter(notices.get(0).getExpiresAt());
+        if (claimFirst) assertThat(dispatcher.dispatchOne()).isFalse();
+      } finally {
+        release.countDown();
+      }
+      if (claimFirst) assertThat(delivery.get(10, TimeUnit.SECONDS)).isTrue();
+      else assertThat(dispatcher.dispatchOne()).isTrue();
+    }
+    assertThat(dsl.fetchCount(AUTH_MAIL_OUTBOX, AUTH_MAIL_OUTBOX.STATE.eq("COMPLETE")))
+        .isEqualTo(1);
+    assertThat(dsl.fetchCount(AUTH_MAIL_OUTBOX, AUTH_MAIL_OUTBOX.STATE.eq("PENDING"))).isEqualTo(1);
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    assertThat(dsl.fetchCount(AUTH_MAIL_OUTBOX, AUTH_MAIL_OUTBOX.STATE.eq("COMPLETE")))
+        .isEqualTo(2);
+    assertThat(dispatcher.dispatchOne()).isFalse();
+    var messages = ArgumentCaptor.forClass(SimpleMailMessage.class);
+    verify(mailSender, times(2)).send(messages.capture());
+    for (var message : messages.getAllValues()) {
+      assertThat(message.getSubject()).isEqualTo("Your OfferTrack password changed");
+      assertThat(message.getText()).doesNotContain("token=", PASSWORD, NEW_PASSWORD);
+    }
   }
 
   @Test
