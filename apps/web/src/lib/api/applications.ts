@@ -67,10 +67,12 @@ const buildApplicationsListPath = (params: ApplicationsListParams): string => {
 
 export const listApplications = (
   params: ApplicationsListParams,
+  expectedUserId: string,
 ): Promise<ApplicationsPage> => {
   return request<ApplicationsPage>(
     buildApplicationsListPath(params),
     applicationsPageSchema,
+    { expectedUserId },
   );
 };
 
@@ -91,6 +93,7 @@ const appendBoardParams = (
 
 export const getApplicationsBoard = (
   params: ApplicationsBoardParams,
+  expectedUserId: string,
 ): Promise<ApplicationBoard> => {
   const searchParams = new URLSearchParams();
   appendBoardParams(searchParams, params);
@@ -98,6 +101,7 @@ export const getApplicationsBoard = (
   return request<ApplicationBoard>(
     `/api/applications/board?${searchParams.toString()}`,
     applicationBoardSchema,
+    { expectedUserId },
   );
 };
 
@@ -108,7 +112,7 @@ export const getApplicationBoardColumn = ({
   sort,
   direction,
   offset,
-}: ApplicationBoardColumnParams): Promise<ApplicationBoardColumn> => {
+}: ApplicationBoardColumnParams, expectedUserId: string): Promise<ApplicationBoardColumn> => {
   const searchParams = new URLSearchParams();
   appendBoardParams(searchParams, { search, stage, sort, direction });
   searchParams.set("offset", String(offset));
@@ -116,21 +120,24 @@ export const getApplicationBoardColumn = ({
   return request<ApplicationBoardColumn>(
     `/api/applications/board/columns/${columnStage}?${searchParams.toString()}`,
     applicationBoardColumnSchema,
+    { expectedUserId },
   );
 };
 
-export const getApplication = (id: string): Promise<Application> => {
-  return request<Application>(`/api/applications/${id}`, applicationSchema);
+export const getApplication = (id: string, expectedUserId: string): Promise<Application> => {
+  return request<Application>(`/api/applications/${id}`, applicationSchema, { expectedUserId });
 };
 
 export const createApplication = (
   payload: CreateApplicationRequest,
+  expectedUserId: string,
 ): Promise<ApplicationWithInterviews> => {
   return request<ApplicationWithInterviews>(
     "/api/applications",
     applicationWithInterviewsSchema,
     {
       method: "POST",
+      expectedUserId,
       body: JSON.stringify(payload),
     },
   );
@@ -138,12 +145,14 @@ export const createApplication = (
 
 export const createApplicationDraft = (
   payload: ApplicationDraftRequest,
+  expectedUserId: string,
 ): Promise<ApplicationDraftResponse> => {
   return request<ApplicationDraftResponse>(
     "/api/applications/draft",
     applicationDraftResponseSchema,
     {
       method: "POST",
+      expectedUserId,
       body: JSON.stringify(payload),
     },
   );
@@ -152,12 +161,14 @@ export const createApplicationDraft = (
 export const replaceApplication = (
   id: string,
   payload: ReplaceApplicationRequest,
+  expectedUserId: string,
 ): Promise<ApplicationWithInterviews> => {
   return request<ApplicationWithInterviews>(
     `/api/applications/${id}`,
     applicationWithInterviewsSchema,
     {
       method: "PUT",
+      expectedUserId,
       body: JSON.stringify(payload),
     },
   );
@@ -166,25 +177,28 @@ export const replaceApplication = (
 export const updateApplicationStage = (
   id: string,
   stage: UpdateApplicationStageRequest["stage"],
+  expectedUserId: string,
 ): Promise<Application> => {
   const payload: UpdateApplicationStageRequest = { stage };
 
   return request<Application>(`/api/applications/${id}/stage`, applicationSchema, {
     method: "PATCH",
+    expectedUserId,
     body: JSON.stringify(payload),
   });
 };
 
-export const deleteApplication = (id: string): Promise<void> => {
+export const deleteApplication = (id: string, expectedUserId: string): Promise<void> => {
   return request<void>(`/api/applications/${id}`, z.undefined(), {
     method: "DELETE",
+    expectedUserId,
   });
 };
 
-export const markApplicationFollowedUp = (id: string): Promise<Application> => {
+export const markApplicationFollowedUp = (id: string, expectedUserId: string): Promise<Application> => {
   return request<Application>(
     `/api/applications/${id}/follow-up`,
     applicationSchema,
-    { method: "PATCH" },
+    { method: "PATCH", expectedUserId },
   );
 };

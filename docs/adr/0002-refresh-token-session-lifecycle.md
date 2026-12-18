@@ -82,6 +82,17 @@ successful revocation. Logout-all rechecks the authenticated session under user
 locking. Successful password reset changes the password, consumes recovery
 tokens, and revokes all sessions atomically.
 
+Auth-mail intent commits with the corresponding registration or password change.
+The delivery process claims committed work, obtains the user lock for eligibility
+and activation, and sends outside database transactions. A replacement reset
+hash becomes active only after SMTP acceptance and commit, atomically consuming
+the previous reset token. Completion and Google claims cancel obsolete intent,
+including attempts already claimed. A successful reset also enqueues a
+independent credential-free change notice in the same transaction. Every reset
+has its own notice deadline and retry budget. A crash between SMTP
+acceptance and commit may leave an unusable delivered link while an earlier
+reset link remains valid. See the [rollout runbook](../auth-security-rollout.md).
+
 ## Browser contract
 
 See [ADR 0003](0003-same-site-browser-auth.md) for HTTPS topology and cookie flags.
@@ -100,7 +111,13 @@ through the tab-local queue. No distributed lock emulation or change to server
 replay detection. Ambiguous outcomes require reauthentication, never blind
 rotation retry. A confirmed refresh permits at most one replay, sharing the
 existing CSRF replay budget. A generation change discards late responses and
-prevents mutation replay under another account. Logout/account change cancels
+prevents mutation replay under another account. Protected reads and writes carry the
+original mounted UI account ID on the initial request and each replay. Core
+checks the expected account against the authenticated principal before side
+effects, including logout-all. Missing or mismatched identities fail closed. GET /api/me remains available
+for initial authentication and revalidation. A mismatch discards the response,
+clears stale account state and revalidates the session.
+Logout/account change cancels
 and removes protected TanStack queries. Focus, reconnect, and reload revalidate
 through the server.
 

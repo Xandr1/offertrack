@@ -1,10 +1,8 @@
 package com.offertrack.config;
 
 import static com.offertrack.config.ConfigurationRuleSupport.invalid;
-import static com.offertrack.config.ConfigurationRuleSupport.requireBoolean;
 import static com.offertrack.config.ConfigurationRuleSupport.requireCredential;
 import static com.offertrack.config.ConfigurationRuleSupport.requirePort;
-import static com.offertrack.config.ConfigurationRuleSupport.requirePositiveDuration;
 import static com.offertrack.config.ConfigurationRuleSupport.requireText;
 
 import java.util.Locale;
@@ -40,7 +38,9 @@ final class InfrastructureConfigurationRules {
     }
   }
 
-  private static void validateMail(ProtectedConfigurationSnapshot configuration) {
+  static void validateMail(ProtectedConfigurationSnapshot configuration) {
+    if (!"smtp".equals(configuration.smtpProtocol())) invalid("spring.mail.protocol");
+    if (StringUtils.hasText(configuration.smtpJndiName())) invalid("spring.mail.jndi-name");
     HostValidation.requireExplicitNonLoopbackHost(configuration.smtpHost(), "spring.mail.host");
     requirePort(configuration.smtpPort(), "spring.mail.port");
     boolean hasUsername = StringUtils.hasText(configuration.smtpUsername());
@@ -48,32 +48,51 @@ final class InfrastructureConfigurationRules {
     if (hasUsername != hasPassword) {
       invalid(hasUsername ? "spring.mail.password" : "spring.mail.username");
     }
-    requireBoolean(
-        configuration.smtpStarttlsEnabled(), "spring.mail.properties.mail.smtp.starttls.enable");
-    if (!Boolean.parseBoolean(configuration.smtpStarttlsEnabled().trim())) {
+    if (!"true".equalsIgnoreCase(configuration.smtpStarttlsEnabled()))
       invalid("spring.mail.properties.mail.smtp.starttls.enable");
-    }
-    requireBoolean(
-        configuration.smtpStarttlsRequired(), "spring.mail.properties.mail.smtp.starttls.required");
-    if (!Boolean.parseBoolean(configuration.smtpStarttlsRequired().trim())) {
+    if (!"true".equalsIgnoreCase(configuration.smtpStarttlsRequired()))
       invalid("spring.mail.properties.mail.smtp.starttls.required");
-    }
+    if (!"true".equalsIgnoreCase(configuration.smtpCheckServerIdentity()))
+      invalid("spring.mail.properties.mail.smtp.ssl.checkserveridentity");
+    if (StringUtils.hasText(configuration.smtpTrust()))
+      invalid("spring.mail.properties.mail.smtp.ssl.trust");
+    if (StringUtils.hasText(configuration.smtpSocketFactory()))
+      invalid("spring.mail.properties.mail.smtp.socketFactory");
+    if (StringUtils.hasText(configuration.smtpSocketFactoryClass()))
+      invalid("spring.mail.properties.mail.smtp.socketFactory.class");
+    if (StringUtils.hasText(configuration.smtpSslSocketFactory()))
+      invalid("spring.mail.properties.mail.smtp.ssl.socketFactory");
+    if (StringUtils.hasText(configuration.smtpSslSocketFactoryClass()))
+      invalid("spring.mail.properties.mail.smtp.ssl.socketFactory.class");
+    if (Boolean.parseBoolean(configuration.smtpSslEnable()))
+      invalid("spring.mail.properties.mail.smtp.ssl.enable");
+    if (Boolean.parseBoolean(configuration.mailDebug()))
+      invalid("spring.mail.properties.mail.debug");
     if (hasUsername) {
       requireCredential(
           configuration.smtpUsername(), "spring.mail.username", 1, "username", "changeme");
       requireCredential(
           configuration.smtpPassword(), "spring.mail.password", 12, "password", "changeme");
     }
-    requirePositiveDuration(
+    requireSmtpTimeout(
         configuration.smtpConnectionTimeout(),
         "spring.mail.properties.mail.smtp.connectiontimeout");
-    requirePositiveDuration(
-        configuration.smtpReadTimeout(), "spring.mail.properties.mail.smtp.timeout");
-    requirePositiveDuration(
+    requireSmtpTimeout(configuration.smtpReadTimeout(), "spring.mail.properties.mail.smtp.timeout");
+    requireSmtpTimeout(
         configuration.smtpWriteTimeout(), "spring.mail.properties.mail.smtp.writetimeout");
     requireText(configuration.mailFrom(), "app.mail.from");
     if (!configuration.mailFrom().contains("@")) {
       invalid("app.mail.from");
+    }
+  }
+
+  private static void requireSmtpTimeout(String value, String property) {
+    requireText(value, property);
+    try {
+      int millis = Integer.parseInt(value);
+      if (millis < 1 || millis > 30_000) invalid(property);
+    } catch (NumberFormatException exception) {
+      invalid(property);
     }
   }
 

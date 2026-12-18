@@ -62,8 +62,10 @@ The cutover requires a maintenance window and reauthentication. Follow
    `X-OfferTrack-Route: candidate` header only selects these probe routes; it
    grants no authentication or maintenance exemption for application routes.
 5. Confirm serving revisions, immutable digests, migration success, and matching
-   Web/Core configuration. Web's public API URL is compiled into its image;
-   changing runtime environment alone is insufficient. Run staging smoke while
+   Web/Core/sender configuration. Before reopening, the separate mail trigger
+   must be operational under an approved rollout, with backlog checks and
+   controlled end-to-end delivery. Web's public API URL is compiled into its image,
+   so a runtime environment change alone is insufficient. Run staging smoke while
    maintenance remains active.
 6. Review and apply the Terraform plan setting
    `auth_maintenance_enabled=false`. Confirm normal routes reopen, then
@@ -101,9 +103,9 @@ Each staged browser project submits five policy-rejected passwords to each
 verification and reset form. Request validation precedes both token and IP
 quotas, so these submissions consume zero of the ten token and twenty IP
 attempts per policy per hour. The five policy-valid
-submissions per form run only against the isolated local stack, where each
-matrix consumes five of the default ten token attempts and five of the twenty
-IP attempts per hour. The same-tab and Mailpit scenarios also remain local,
+submissions per form run only against the isolated local stack, where verification uses the default ten token and twenty IP attempts per hour.
+The reset-token and reset-IP limits in `application-e2e.yml` are both 10000
+per hour for the synthetic suite. The same-tab and Mailpit scenarios also remain local,
 adding one admitted verification attempt each using their own links.
 The normal staged session flow budgets one cross-tab rotation and up to two
 rejected refresh attempts after logout-all and credential removal per project.
@@ -117,8 +119,8 @@ logins). Across Chromium, Firefox, and WebKit, the shared staging account
 would need fifteen login attempts within one window, exceeding the default
 five-per-email limit per 15 minutes. Fifteen of the twenty IP attempts
 would leave five in a clean IP window.
-Treat this shared-account quota issue as a separate acceptance constraint when
-planning authorized staging runs.
+Use separate staging accounts for each browser project and confirm that the
+shared source IP has adequate remaining quota before authorized acceptance.
 
 Run `E2E_RATE_LIMIT_PROBE=true` separately when consuming that source IP's login
 window is acceptable; forged forwarding headers must not select a different
@@ -146,11 +148,10 @@ links. Google claims discard pending credentials and use Google's display name
 when supplied. Established accounts retain their sign-in methods.
 
 Registration returns the same HTTP 200 response for new, pending, verified,
-and Google-linked addresses. Registration and resend send mail synchronously
-for eligible pending users. SMTP timings and failures can still differ by
-account state. On a verification delivery failure, Core returns a sanitized
-503 and rolls back the new token and any newly inserted user. Earlier links
-remain usable.
+and Google-linked addresses. Registration and resend commit an auth-mail intent
+for eligible pending users in the account transaction. The response is independent
+of SMTP. If the intent cannot commit, the account change rolls back and the API
+returns a sanitized 503. SMTP failure after commit leaves earlier links usable.
 
 During acceptance, confirm that opening or reloading a verification link sends
 no verification request, a valid submission sets the initial password, and a
@@ -184,16 +185,80 @@ identity can still use either sign-in method.
 
 Forgot-password returns the same HTTP 200 response for unknown, pending, and
 passwordless accounts. Only verified accounts with a local password receive
-reset mail. Eligible mail delivery is synchronous, so response times can
-differ. An outstanding reset link for an ineligible account returns
+reset mail intent. The sender activates a replacement only after positive SMTP
+completion of message data and a successful database commit. Earlier unexpired
+reset links remain usable until replacement commits or they are consumed.
+An outstanding reset link for an ineligible account returns
 `INVALID_AUTH_TOKEN` and leaves the account and its sessions intact.
 
 A successful reset invalidates all outstanding reset links and revokes all
-existing sessions, including Google sessions. Users sign in again after reset.
+existing sessions, including Google sessions, and enqueues a token-free password-change notice in the same transaction. Users sign in again after reset.
 Google-only users must recover access through Google. An older passwordless
 account without a linked subject needs a valid verified Gmail address or a
 valid Workspace hosted-domain claim for its first link. Access to the mailbox
 alone cannot add an OfferTrack password.
+
+## Auth mail delivery and rollout gate
+
+The additive V14 outbox holds the user reference, purpose, address HMAC, deadline,
+attempt, due time, lease and outcome. It holds no message body, address copy,
+URL or bearer. Pending and claimed verification and reset requests coalesce per
+user and purpose without extending the original deadline. Each password-change
+event has its own durable notice, deadline and retry budget. Workers process
+outstanding notices in enqueue order per user. Verification keeps multiple accepted links. Password recovery keeps one active reset link. User locks serialize activation, completion,
+Google claims and credential changes. A password change cancels obsolete link
+work and commits its notice independently of SMTP success.
+
+The Core image with `OFFERTRACK_RUN_MODE=auth-mail` claims committed due rows
+with skip-locked locking, reserves shared SMTP capacity, and releases every
+transaction before mail delivery. A 120-second lease fences late attempts. The
+process handles up to 20 items, stops initiating work after 60 seconds, and has
+a 90-second deadline including startup. Delivery retries use bounded exponential
+backoff (60, 120, 240 and 480 seconds) with at most five SMTP attempts and the
+original deadline. Temporary SMTP AUTH failures, such as 454, and ambiguous
+outcomes are retried; a definitive 5xx AUTH rejection is terminal. Terminal rows are cleaned in batches of 100 after seven days.
+Verification and reset token TTLs remain 24 hours and one hour from activation.
+Token cleanup remains independent.
+
+Positive SMTP acceptance means the server accepted message data. The recipient
+may still experience an unusable briefly delivered link during activation or
+after acceptance followed by a crash or rollback. The previous reset link
+remains valid until it expires, is consumed, or the replacement commits.
+Request a fresh link if the received link fails. An expired lease can produce
+a duplicate message with a different token. A committed completion is durable
+and is excluded from further claims. Exactly-once delivery is impossible.
+
+A proposed independent Cloud Run Job awaits approval. Schedule it using
+[Cloud Scheduler](https://docs.cloud.google.com/run/docs/execute/jobs-on-schedule)
+with the same compatible immutable Core digest. Begin with a one-minute cadence
+and measure idle job/startup and database costs as well as oldest-due latency.
+Attempt IDs and leases fence overlapping executions. Scheduler retries may create
+overlapping executions. The scheduler identity needs invocation permission on
+that job alone. The sender uses a runtime database role with only required
+table access, SMTP and rate-limit HMAC secret references, trusted Web URL and
+budget settings. Keep the migration job separate. No live trigger exists from
+this change.
+
+During maintenance stop incompatible producers and consumers before changing
+digests. Protected reads and writes require the Web revision that sends the original
+UI account in X-Expected-User-Id on every attempt. Core rejects missing or
+mismatched values before a controller can access account data or make changes, including when a fresh
+CSRF token belongs to a different account. Deploy matching Core and Web
+revisions in the existing order and keep maintenance until both are ready. Preserve queued work, hashes, consumed links and session revocations.
+When OFF or maintenance requires suspension, pause the proposed scheduler and
+stop incompatible executions. Resume once the database and matching Core
+and sender are ready. Verify a working trigger, backlog count, oldest-due age,
+failure and expired-lease categories and controlled delivery before user traffic.
+If any gate fails, retain maintenance and roll forward or use a tested compatible
+session-aware release. No destructive cleanup or backup restore is part of rollout.
+
+Use only authorized test recipients for real-browser, Google, SMTP/TLS,
+SPF/DKIM/DMARC, bounce and link-rewriting checks. Verify sanitized log sinks
+including edge, Core, SQL, SMTP, AI, Web and retained CI artifacts for identifiers,
+link fragments, credentials, bind values and vacancy contents. Review private
+no-store responses, exact credentialed CORS, frame denial, referrer policy and
+edge HSTS in real browsers. CSP changes require separate compatibility testing. Review account
+deletion and database backup retention separately before destructive changes.
 
 ## Google ownership and password policy cutover
 

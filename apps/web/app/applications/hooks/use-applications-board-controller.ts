@@ -80,6 +80,7 @@ type StageMutationContext = {
 };
 
 type UseApplicationsBoardControllerParams = {
+  expectedUserId: string;
   enabled: boolean;
   search: string;
   stage: ApplicationStage | null;
@@ -101,6 +102,7 @@ const toBoardScopeKey = (params: ApplicationsBoardParams): string =>
   JSON.stringify([params.search, params.stage, params.sort, params.direction]);
 
 export const useApplicationsBoardController = ({
+  expectedUserId,
   enabled,
   search,
   stage,
@@ -122,7 +124,7 @@ export const useApplicationsBoardController = ({
 
   const boardQuery = useQuery({
     enabled,
-    queryFn: () => getApplicationsBoard(boardParams),
+    queryFn: () => getApplicationsBoard(boardParams, expectedUserId),
     queryKey: boardQueryKey,
     retry: false,
   });
@@ -138,7 +140,7 @@ export const useApplicationsBoardController = ({
     unknown,
     LoadMoreVariables
   >({
-    mutationFn: (variables) => getApplicationBoardColumn(variables),
+    mutationFn: (variables) => getApplicationBoardColumn(variables, expectedUserId),
     onMutate: (variables) => {
       loadingRequestKeysRef.current.add(toLoadRequestKey(variables));
       dispatchLoadState({ type: "start", stage: variables.columnStage });
@@ -180,7 +182,7 @@ export const useApplicationsBoardController = ({
     StageMutationContext
   >({
     mutationFn: ({ applicationId, targetStage }) =>
-      updateApplicationStage(applicationId, targetStage),
+      updateApplicationStage(applicationId, targetStage, expectedUserId),
     onMutate: async ({ applicationId, targetStage }) => {
       await queryClient.cancelQueries({ queryKey: boardQueryKey, exact: true });
       const previousBoard =
@@ -250,14 +252,14 @@ export const useApplicationsBoardController = ({
         await refreshApplicationsBoardPreservingLoadedCounts({
           currentBoard,
           ...boardParams,
-        });
+        }, expectedUserId);
       queryClient.setQueryData(boardQueryKey, refreshedBoard);
       return true;
     } catch (error) {
       await onMutationError(error);
       return false;
     }
-  }, [boardParams, boardQueryKey, onMutationError, queryClient]);
+  }, [boardParams, boardQueryKey, expectedUserId, onMutationError, queryClient]);
 
   const removeApplication = useCallback(
     (applicationId: string) => {

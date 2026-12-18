@@ -61,7 +61,12 @@ public class SecurityConfig {
   private static final List<String> CORS_METHODS =
       List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS");
   private static final List<String> CORS_HEADERS =
-      List.of("Content-Type", "Authorization", "X-XSRF-TOKEN", "X-Request-Id");
+      List.of(
+          "Content-Type",
+          "Authorization",
+          "X-XSRF-TOKEN",
+          "X-Request-Id",
+          ExpectedAccountFilter.HEADER);
   private static final List<String> CORS_EXPOSED_HEADERS = List.of("Retry-After", "X-Request-Id");
 
   private final JwtAuthenticationFilter jwtAuthenticationFilter;
@@ -175,6 +180,13 @@ public class SecurityConfig {
                       "Permissions-Policy",
                       "camera=(), microphone=(), geolocation=(), payment=(), usb=()"));
 
+          headers.addHeaderWriter(
+              (request, response) -> {
+                if (request.getRequestURI().startsWith("/api/")) {
+                  response.setHeader("Cache-Control", "private, no-store");
+                }
+              });
+
           if (ProtectedProfiles.isProtected(environment)) {
             headers.httpStrictTransportSecurity(
                 hsts ->
@@ -201,6 +213,9 @@ public class SecurityConfig {
             new RequestBodyLimitFilter(httpRequestProperties, objectMapper),
             org.springframework.web.filter.CorsFilter.class)
         .addFilterBefore(jwtAuthenticationFilter, CsrfFilter.class)
+        .addFilterAfter(
+            new ExpectedAccountFilter(objectMapper),
+            org.springframework.security.web.access.intercept.AuthorizationFilter.class)
         .build();
   }
 

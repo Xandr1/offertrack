@@ -69,7 +69,10 @@ class SettingsControllerSecurityTest {
         .thenReturn(new UserSettings(AUTHENTICATED_USER_ID, 8, 9, 3, "Platform Engineer"));
 
     mockMvc
-        .perform(get("/api/settings").cookie(accessTokenCookie()))
+        .perform(
+            get("/api/settings")
+                .cookie(accessTokenCookie())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.followUpAfterApplyingDays").value(8))
         .andExpect(jsonPath("$.upcomingInterviewDays").value(9))
@@ -88,6 +91,7 @@ class SettingsControllerSecurityTest {
         .perform(
             put("/api/settings")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -114,6 +118,7 @@ class SettingsControllerSecurityTest {
         .perform(
             put("/api/settings")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(
@@ -140,6 +145,7 @@ class SettingsControllerSecurityTest {
         .perform(
             put("/api/settings")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content(

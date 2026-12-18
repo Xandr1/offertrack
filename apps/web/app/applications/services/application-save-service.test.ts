@@ -72,6 +72,7 @@ describe("application-save-service", () => {
         mode: "create",
         rows: [makeInterviewRow(null, "row-1", { type: "technical" })],
       },
+      "user-1",
       deps,
     );
 
@@ -93,7 +94,7 @@ describe("application-save-service", () => {
       positionTitle: "Engineer",
       stage: "applied",
       workMode: null,
-    });
+    }, "user-1");
     expect(result).toEqual({
       application: makeApplication("app-1"),
       applicationId: "app-1",
@@ -129,6 +130,7 @@ describe("application-save-service", () => {
           makeInterviewRow(null, "row-2", { type: "hr" }),
         ],
       },
+      "user-1",
       deps,
     );
 
@@ -156,7 +158,7 @@ describe("application-save-service", () => {
       positionTitle: "Engineer",
       stage: "interviewing",
       workMode: null,
-    });
+    }, "user-1");
     expect(result).toEqual({
       application: makeApplication("app-1"),
       applicationId: "app-1",
@@ -193,6 +195,7 @@ describe("application-save-service", () => {
           makeInterviewRow("int-2", "row-omit", { status: "scheduled" }),
         ],
       },
+      "user-1",
       deps,
     );
 
@@ -213,7 +216,7 @@ describe("application-save-service", () => {
       positionTitle: "Engineer",
       stage: "interviewing",
       workMode: null,
-    });
+    }, "user-1");
   });
 
   it("includes undo-restored rows in final PUT payload", async () => {
@@ -241,6 +244,7 @@ describe("application-save-service", () => {
         pendingUndoRowIds: [],
         rows: [makeInterviewRow("int-3", "row-restored", { type: "hr" })],
       },
+      "user-1",
       deps,
     );
 
@@ -261,7 +265,7 @@ describe("application-save-service", () => {
       positionTitle: "Engineer",
       stage: "interviewing",
       workMode: null,
-    });
+    }, "user-1");
   });
 
   it("propagates errors from aggregate save", async () => {
@@ -289,6 +293,7 @@ describe("application-save-service", () => {
           mode: "edit",
           rows: [],
         },
+        "user-1",
         deps,
       ),
     ).rejects.toThrow("replaceApplication failed");

@@ -45,6 +45,7 @@ printf '%s\n' \
   'redis_uri=rediss://cache-user:redis-password@cache.example.test:6380/0' \
   'upstream=https://uri-user:uri-password@example.test/private' \
   'callback=https://example.test/callback?password=query-password&client_secret=query-secret&email=query@example.test' \
+  'X-Expected-User-Id: disposable-expected-account' \
   'X-Internal-API-Key: disposable-internal-header-key' \
   'X-Serverless-Authorization: Bearer disposable-google-identity-token' \
   'AI_SERVICE_INTERNAL_API_KEY=disposable-ai-service-key' \
@@ -90,6 +91,7 @@ for sensitive_value in \
   'query-password' \
   'query-secret' \
   'query@example.test' \
+  'disposable-expected-account' \
   'disposable-internal-header-key' \
   'disposable-google-identity-token' \
   'disposable-ai-service-key' \

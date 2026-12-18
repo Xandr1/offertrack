@@ -26,6 +26,14 @@ export class ApiError extends Error {
   }
 }
 
+/** A previous identity owns this request; its handlers must not redirect the current user. */
+export class AuthIdentityChangedError extends ApiError {
+  constructor() {
+    super(401, "");
+    this.name = "AuthIdentityChangedError";
+  }
+}
+
 export class NetworkError extends Error {
   constructor() {
     super("Cannot connect to the server.");

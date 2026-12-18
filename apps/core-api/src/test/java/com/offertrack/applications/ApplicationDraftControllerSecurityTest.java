@@ -98,6 +98,7 @@ class ApplicationDraftControllerSecurityTest {
         .perform(
             post("/api/applications/draft")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"jobUrl\":\"example.com/jobs/123\"}"))
@@ -122,6 +123,7 @@ class ApplicationDraftControllerSecurityTest {
         .perform(
             post("/api/applications/draft")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"jobUrl\":\"ftp://example.com/jobs/123\"}"))
@@ -142,6 +144,7 @@ class ApplicationDraftControllerSecurityTest {
         .perform(
             post("/api/applications/draft")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"jobUrl\":\"https://example.com/jobs/123\"}"))
@@ -159,6 +162,7 @@ class ApplicationDraftControllerSecurityTest {
         .perform(
             post("/api/applications/draft")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"jobUrl\":\"https://example.com/jobs/123\"}"))
@@ -176,6 +180,7 @@ class ApplicationDraftControllerSecurityTest {
         .perform(
             post("/api/applications/draft")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .contentType(MediaType.APPLICATION_JSON_VALUE)
                 .content("{\"jobUrl\":\"https://example.com/jobs/123\"}"))
@@ -200,6 +205,7 @@ class ApplicationDraftControllerSecurityTest {
         .perform(
             post("/api/applications/draft")
                 .with(csrf())
+                .header("X-Expected-User-Id", AUTHENTICATED_USER_ID.toString())
                 .cookie(accessTokenCookie())
                 .header("X-Request-Id", "draft-correlation-id")
                 .contentType(MediaType.APPLICATION_JSON_VALUE)

@@ -1,6 +1,7 @@
 package com.offertrack.ratelimit;
 
 public enum RateLimitSubjectType {
+  GLOBAL("global"),
   EMAIL("email"),
   IP("ip"),
   TOKEN("token"),

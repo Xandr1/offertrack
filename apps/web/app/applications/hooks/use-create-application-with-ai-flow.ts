@@ -24,6 +24,7 @@ import type { useApplicationModalController } from "./use-application-modal-cont
 type ApplicationModalController = ReturnType<typeof useApplicationModalController>;
 
 type UseCreateApplicationWithAiFlowParams = {
+  expectedUserId: string;
   clearPageError: () => void;
   modalController: ApplicationModalController;
   prepareCreateApplicationModal: () => void;
@@ -67,6 +68,7 @@ const toInitialDraftRows = (
 };
 
 export const useCreateApplicationWithAiFlow = ({
+  expectedUserId,
   clearPageError,
   modalController,
   prepareCreateApplicationModal,
@@ -80,7 +82,7 @@ export const useCreateApplicationWithAiFlow = ({
     mutationFn: (payload: ApplicationDraftRequest) =>
       queryClient.fetchQuery({
         queryKey: queryKeys.applications.aiDraft(payload.jobUrl),
-        queryFn: () => createApplicationDraft(payload),
+        queryFn: () => createApplicationDraft(payload, expectedUserId),
         staleTime: 600_000,
         gcTime: 600_000,
         retry: false,

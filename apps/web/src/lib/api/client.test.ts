@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { emitAuthEvent } from "../auth-coordinator";
-import { login, logout } from "./auth";
+import { authState, emitAuthEvent } from "../auth-coordinator";
+import { login, logout, logoutAll } from "./auth";
 import { ApiError } from "./errors";
 import { clearCsrfToken, request } from "./client";
 
@@ -21,6 +21,9 @@ const requestHeaders = (callIndex: number): Headers => {
 
 describe("API client CSRF handling", () => {
   beforeAll(() => {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+      locks: { request: async (_name: string, _options: unknown, work: () => Promise<unknown>) => work() },
+    } });
     Object.defineProperty(globalThis, "fetch", {
       configurable: true,
       value: fetchMock,
@@ -31,14 +34,103 @@ describe("API client CSRF handling", () => {
   beforeEach(() => {
     fetchMock.mockReset();
     clearCsrfToken();
+    emitAuthEvent("signed-out");
     emitAuthEvent("signed-in");
+  });
+
+  it("does not send an A mutation when the identity changes during its CSRF request", async () => {
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = request("/api/applications", z.unknown(), {
+      method: "POST", expectedUserId: "owner-a", body: JSON.stringify({ marker: "private application A" }),
+    });
+    emitAuthEvent("signed-out");
+    emitAuthEvent("signed-in");
+    finish(jsonResponse({ token: "old-token", headerName: "X-XSRF-TOKEN" }));
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replay an old mutation after a late CSRF rejection", async () => {
+    let rejectOld!: (response: Response) => void;
+    let sent!: () => void;
+    const issued = new Promise<void>(resolve => { sent = resolve; });
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ token: "old-token", headerName: "X-XSRF-TOKEN" }))
+      .mockImplementationOnce(() => new Promise(resolve => { rejectOld = resolve; sent(); }));
+    const pending = request("/api/applications", z.unknown(), {
+      method: "POST", expectedUserId: "owner-a", body: JSON.stringify({ marker: "private application A" }),
+    });
+    await issued;
+    emitAuthEvent("signed-out");
+    emitAuthEvent("signed-in");
+    rejectOld(jsonResponse({ code: "CSRF_INVALID" }, 403));
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends the original UI account even when the first CSRF token is already B's", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ token: "owner-b-token", headerName: "X-XSRF-TOKEN" }))
+      .mockResolvedValueOnce(jsonResponse({ code: "AUTH_IDENTITY_MISMATCH" }, 403));
+    const generation = authState().generation;
+    await expect(request("/api/applications", z.unknown(), {
+      method: "POST", expectedUserId: "owner-a", body: JSON.stringify({ marker: "private application A" }),
+      headers: { "X-Expected-User-Id": "owner-b" },
+    })).rejects.toMatchObject({ name: "AuthIdentityChangedError", status: 401 });
+    expect(authState().generation).toBe(generation + 1);
+    expect(authState().signedOut).toBe(false);
+    expect(requestHeaders(1).get("X-XSRF-TOKEN")).toBe("owner-b-token");
+    expect(requestHeaders(1).get("X-Expected-User-Id")).toBe("owner-a");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the original UI account on CSRF replay when cookies change without an auth event", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ token: "owner-a-token", headerName: "X-XSRF-TOKEN" }))
+      .mockResolvedValueOnce(jsonResponse({ code: "CSRF_INVALID" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ token: "owner-b-token", headerName: "X-XSRF-TOKEN" }))
+      .mockResolvedValueOnce(jsonResponse({ code: "AUTH_IDENTITY_MISMATCH" }, 403));
+    await expect(request("/api/applications", z.unknown(), {
+      method: "POST", expectedUserId: "owner-a", body: "{}",
+    })).rejects.toMatchObject({ name: "AuthIdentityChangedError", status: 401 });
+    expect(requestHeaders(1).get("X-Expected-User-Id")).toBe("owner-a");
+    expect(requestHeaders(3).get("X-Expected-User-Id")).toBe("owner-a");
+    expect(requestHeaders(3).get("X-XSRF-TOKEN")).toBe("owner-b-token");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("fails closed before fetching CSRF if the UI account is missing", async () => {
+    await expect(request("/api/applications", z.unknown(), {
+      method: "POST", headers: { "X-Expected-User-Id": "owner-b" },
+    })).rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stale UI account even if a later /api/me already observed B", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "owner-b" }));
+    await request("/api/me", z.object({ id: z.string() }));
+    await expect(request("/api/applications", z.unknown(), {
+      method: "POST", expectedUserId: "owner-a",
+    })).rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("binds logout-all to the UI account even if cookies change after freshness probe", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ id: "owner-a" }))
+      .mockResolvedValueOnce(jsonResponse({ token: "owner-b-token", headerName: "X-XSRF-TOKEN" }))
+      .mockResolvedValueOnce(jsonResponse({ code: "AUTH_IDENTITY_MISMATCH" }, 403));
+    await expect(logoutAll("owner-a")).rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    expect(requestHeaders(2).get("X-Expected-User-Id")).toBe("owner-a");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("does not fetch or send a CSRF token for GET", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ ok: true }));
 
     await expect(
-      request("/api/example", z.object({ ok: z.boolean() })),
+      request("/api/example", z.object({ ok: z.boolean() }), { expectedUserId: "owner-a" }),
     ).resolves.toEqual({ ok: true });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -46,6 +138,38 @@ describe("API client CSRF handling", () => {
       "http://localhost:8080/api/example",
     );
     expect(requestHeaders(0).has("X-XSRF-TOKEN")).toBe(false);
+    expect(requestHeaders(0).get("X-Expected-User-Id")).toBe("owner-a");
+  });
+
+  it("fails closed on a silent cookie switch during a protected read and revalidates the new session", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "owner-a" }))
+      .mockResolvedValueOnce(jsonResponse({ code: "AUTH_IDENTITY_MISMATCH" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ id: "owner-b" }))
+      .mockResolvedValueOnce(jsonResponse({ marker: "B" }));
+    const me = z.object({ id: z.string() });
+    await request("/api/me", me);
+    const generation = authState().generation;
+    await expect(request("/api/settings", z.unknown(), { expectedUserId: "owner-a" }))
+      .rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    expect(authState().generation).toBe(generation + 1);
+    expect(requestHeaders(1).get("X-Expected-User-Id")).toBe("owner-a");
+    await expect(request("/api/me", me)).resolves.toEqual({ id: "owner-b" });
+    expect(requestHeaders(2).has("X-Expected-User-Id")).toBe(false);
+    await expect(request("/api/settings", z.unknown(), { expectedUserId: "owner-b" }))
+      .resolves.toEqual({ marker: "B" });
+    expect(requestHeaders(3).get("X-Expected-User-Id")).toBe("owner-b");
+  });
+
+  it("rejects reads without the mounted account and discards a changed /api/me response", async () => {
+    await expect(request("/api/settings", z.unknown())).rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const me = z.object({ id: z.string() });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "owner-a" }))
+      .mockResolvedValueOnce(jsonResponse({ id: "owner-b" }))
+      .mockResolvedValueOnce(jsonResponse({ id: "owner-b" }));
+    await request("/api/me", me);
+    await expect(request("/api/me", me)).rejects.toMatchObject({ name: "AuthIdentityChangedError" });
+    await expect(request("/api/me", me)).resolves.toEqual({ id: "owner-b" });
   });
 
   it("lazily obtains and sends the masked token for POST", async () => {
@@ -56,7 +180,7 @@ describe("API client CSRF handling", () => {
       .mockResolvedValueOnce(jsonResponse({ ok: true }));
 
     await request("/api/example", z.object({ ok: z.boolean() }), {
-      method: "POST",
+      method: "POST", expectedUserId: "owner-a",
       body: JSON.stringify({ value: 1 }),
     });
 
@@ -65,6 +189,7 @@ describe("API client CSRF handling", () => {
       "http://localhost:8080/auth/csrf",
     );
     expect(requestHeaders(1).get("X-XSRF-TOKEN")).toBe("masked-token");
+    expect(requestHeaders(1).get("X-Expected-User-Id")).toBe("owner-a");
   });
 
   it("coalesces parallel token requests", async () => {
@@ -75,8 +200,8 @@ describe("API client CSRF handling", () => {
       .mockImplementation(() => Promise.resolve(jsonResponse({ ok: true })));
 
     await Promise.all([
-      request("/api/one", z.object({ ok: z.boolean() }), { method: "POST" }),
-      request("/api/two", z.object({ ok: z.boolean() }), { method: "POST" }),
+      request("/api/one", z.object({ ok: z.boolean() }), { method: "POST", expectedUserId: "owner-a" }),
+      request("/api/two", z.object({ ok: z.boolean() }), { method: "POST", expectedUserId: "owner-a" }),
     ]);
 
     const csrfCalls = fetchMock.mock.calls.filter(([url]) =>
@@ -105,7 +230,7 @@ describe("API client CSRF handling", () => {
 
     await expect(
       request("/api/example", z.object({ ok: z.boolean() }), {
-        method: "PATCH",
+        method: "PATCH", expectedUserId: "owner-a",
         body: JSON.stringify({ value: 1 }),
       }),
     ).resolves.toEqual({ ok: true });
@@ -113,6 +238,8 @@ describe("API client CSRF handling", () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(requestHeaders(1).get("X-XSRF-TOKEN")).toBe("stale-token");
     expect(requestHeaders(3).get("X-XSRF-TOKEN")).toBe("fresh-token");
+    expect(requestHeaders(1).get("X-Expected-User-Id")).toBe("owner-a");
+    expect(requestHeaders(3).get("X-Expected-User-Id")).toBe("owner-a");
   });
 
   it("coalesces a parallel CSRF_INVALID refresh", async () => {
@@ -134,8 +261,8 @@ describe("API client CSRF handling", () => {
       .mockImplementation(() => Promise.resolve(jsonResponse({ ok: true })));
 
     await Promise.all([
-      request("/api/one", z.object({ ok: z.boolean() }), { method: "POST" }),
-      request("/api/two", z.object({ ok: z.boolean() }), { method: "POST" }),
+      request("/api/one", z.object({ ok: z.boolean() }), { method: "POST", expectedUserId: "owner-a" }),
+      request("/api/two", z.object({ ok: z.boolean() }), { method: "POST", expectedUserId: "owner-a" }),
     ]);
 
     const csrfCalls = fetchMock.mock.calls.filter(([url]) =>
@@ -157,7 +284,7 @@ describe("API client CSRF handling", () => {
       );
 
     await expect(
-      request("/api/example", z.unknown(), { method: "POST" }),
+      request("/api/example", z.unknown(), { method: "POST", expectedUserId: "owner-a" }),
     ).rejects.toBeInstanceOf(ApiError);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -176,7 +303,7 @@ describe("API client CSRF handling", () => {
 
     await expect(
       request("/api/example", z.unknown(), {
-        method: "POST",
+        method: "POST", expectedUserId: "owner-a",
         body: new ReadableStream(),
       }),
     ).rejects.toBeInstanceOf(ApiError);
@@ -197,7 +324,7 @@ describe("API client CSRF handling", () => {
 
     await expect(
       request("/api/example", z.unknown(), {
-        method: "POST",
+        method: "POST", expectedUserId: "owner-a",
         headers: { "Content-Type": "text/plain" },
         body: "not-json",
       }),

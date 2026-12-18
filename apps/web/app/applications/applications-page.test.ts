@@ -524,7 +524,7 @@ describe("ApplicationsPage", () => {
       stage: "offer",
       sort: "updatedAt",
       direction: "desc",
-    });
+    }, "user-1");
     expect(mockedListApplications).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: "Applied" })).toBeTruthy();
     expect(screen.getByText("Backend Engineer")).toBeTruthy();
@@ -562,7 +562,7 @@ describe("ApplicationsPage", () => {
       stage: "interviewing",
       sort: "createdAt",
       direction: "asc",
-    });
+    }, "user-1");
     expect(mockedListApplications).not.toHaveBeenCalled();
   });
 
@@ -617,7 +617,7 @@ describe("ApplicationsPage", () => {
         search: "",
         sort: "updatedAt",
         stage: null,
-      });
+      }, "user-1");
     },
   );
 
@@ -674,7 +674,7 @@ describe("ApplicationsPage", () => {
       sort: "updatedAt",
       direction: "desc",
       offset: 1,
-    });
+    }, "user-1");
     expect(screen.getAllByText("No applications")).toHaveLength(4);
   });
 
@@ -708,7 +708,7 @@ describe("ApplicationsPage", () => {
         stage: "offer",
         sort: "createdAt",
         direction: "asc",
-      }),
+      }, "user-1"),
     );
   });
 
@@ -746,14 +746,14 @@ describe("ApplicationsPage", () => {
     );
     await user.click(screen.getByRole("button", { name: "Delete application" }));
 
-    await waitFor(() => expect(mockedDeleteApplication).toHaveBeenCalledWith("app-1"));
+    await waitFor(() => expect(mockedDeleteApplication).toHaveBeenCalledWith("app-1", "user-1"));
     await waitFor(() => expect(mockedGetApplicationsBoard).toHaveBeenCalledTimes(2));
     expect(mockedGetApplicationsBoard).toHaveBeenLastCalledWith({
       search: "",
       stage: null,
       sort: "createdAt",
       direction: "asc",
-    });
+    }, "user-1");
     expect(screen.queryByText("Delete application?")).toBeNull();
   });
 
@@ -852,7 +852,7 @@ describe("ApplicationsPage", () => {
     expect(
       await screen.findByText("Something went wrong. Please try again."),
     ).toBeTruthy();
-    expect(mockedDeleteApplication).toHaveBeenCalledWith("app-1");
+    expect(mockedDeleteApplication).toHaveBeenCalledWith("app-1", "user-1");
     expect(screen.queryByText("Delete application?")).toBeNull();
     expect(
       screen.queryByRole("button", {
@@ -887,7 +887,7 @@ describe("ApplicationsPage", () => {
       stage: null,
       sort: "createdAt",
       direction: "asc",
-    });
+    }, "user-1");
     expect(screen.queryByRole("heading", { name: "Edit application" })).toBeNull();
   });
 
@@ -1173,7 +1173,7 @@ describe("ApplicationsPage", () => {
     await user.click(screen.getAllByRole("button", { name: "Delete" })[0]);
     await user.click(screen.getByRole("button", { name: "Delete application" }));
 
-    await waitFor(() => expect(mockedDeleteApplication).toHaveBeenCalledWith("app-1"));
+    await waitFor(() => expect(mockedDeleteApplication).toHaveBeenCalledWith("app-1", "user-1"));
     await waitFor(() =>
       expect(screen.queryByRole("heading", { name: "Edit application" })).toBeNull(),
     );

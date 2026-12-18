@@ -25,6 +25,7 @@ public class CoreApiApplication {
         reportMigrationResult(result.migrationResult());
         System.exit(result.exitCode());
       }
+      if (result.kind() == CoreProcessResult.Kind.AUTH_MAIL_EXIT) System.exit(result.exitCode());
     } catch (CoreStartupException exception) {
       log.error(
           "core_startup_failed error_category={} property={}",

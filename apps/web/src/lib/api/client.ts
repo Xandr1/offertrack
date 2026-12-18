@@ -3,6 +3,7 @@ import { authState, emitAuthEvent, withAuthLock, subscribeAuthEvents } from "../
 import { getPublicApiUrl } from "../web-environment";
 import {
   ApiError,
+  AuthIdentityChangedError,
   getApiErrorCode,
   NetworkError,
   ResponseValidationError,
@@ -12,6 +13,8 @@ export const API_URL = getPublicApiUrl();
 
 const CSRF_INVALID_ERROR_CODE = "CSRF_INVALID";
 const AUTHENTICATION_REQUIRED = "AUTHENTICATION_REQUIRED";
+const EXPECTED_USER_HEADER = "X-Expected-User-Id";
+const AUTH_IDENTITY_MISMATCH = "AUTH_IDENTITY_MISMATCH";
 let refreshRequest: Promise<void> | null = null;
 let observedUserId: string | null = null;
 const csrfResponseSchema = z.object({
@@ -125,6 +128,7 @@ const fetchCsrfToken = (): Promise<string> => {
 const buildHeaders = (
   options: RequestInit,
   requestCsrfToken?: string,
+  expectedUserId?: string,
 ): Headers => {
   const headers = new Headers(options.headers);
 
@@ -140,6 +144,9 @@ const buildHeaders = (
     headers.set("X-XSRF-TOKEN", requestCsrfToken);
   }
 
+  if (expectedUserId) {
+    headers.set(EXPECTED_USER_HEADER, expectedUserId);
+  }
   return headers;
 };
 
@@ -147,10 +154,11 @@ const performRequest = (
   path: string,
   options: RequestInit,
   requestCsrfToken?: string,
+  expectedUserId?: string,
 ): Promise<Response> => {
   return fetchWithNetworkError(path, {
     ...options,
-    headers: buildHeaders(options, requestCsrfToken),
+    headers: buildHeaders(options, requestCsrfToken, expectedUserId),
   });
 };
 
@@ -176,7 +184,7 @@ const isReplayableRequest = (options: RequestInit): boolean => {
 };
 
 export const requiresAuthentication = (error: unknown): error is ApiError =>
-  error instanceof ApiError && error.status === 401 &&
+  error instanceof ApiError && !(error instanceof AuthIdentityChangedError) && error.status === 401 &&
   getApiErrorCode(error) === AUTHENTICATION_REQUIRED;
 
 const authenticationRequired = (): ApiError =>
@@ -186,6 +194,7 @@ const authenticationRequired = (): ApiError =>
 subscribeAuthEvents(event => {
   if (event !== "refreshed") {
     clearCsrfToken();
+    refreshRequest = null;
     if (event === "signed-out") observedUserId = null;
   }
 });
@@ -200,10 +209,12 @@ export const probeAuthentication = async (): Promise<string> => {
 };
 
 const refreshAuthentication = (expectedGeneration: number, expectedUser: string | null): Promise<void> => {
-  if (authState().signedOut || authState().generation !== expectedGeneration) return Promise.reject(authenticationRequired());
+  if (authState().generation !== expectedGeneration) return Promise.reject(new AuthIdentityChangedError());
+  if (authState().signedOut) return Promise.reject(authenticationRequired());
   if (refreshRequest) return refreshRequest;
   const pending = withAuthLock(async () => {
-    if (authState().signedOut || authState().generation !== expectedGeneration) throw authenticationRequired();
+    if (authState().generation !== expectedGeneration) throw new AuthIdentityChangedError();
+    if (authState().signedOut) throw authenticationRequired();
     let userId: string;
     try {
       userId = await probeAuthentication();
@@ -211,6 +222,7 @@ const refreshAuthentication = (expectedGeneration: number, expectedUser: string 
       if (!requiresAuthentication(error)) throw error;
       clearCsrfToken();
       const token = await fetchCsrfToken();
+      if (authState().generation !== expectedGeneration) throw new AuthIdentityChangedError();
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 10_000);
       try {
@@ -223,11 +235,11 @@ const refreshAuthentication = (expectedGeneration: number, expectedUser: string 
       userId = await probeAuthentication();
       emitAuthEvent("refreshed");
     }
-    if (authState().generation !== expectedGeneration) throw authenticationRequired();
+    if (authState().generation !== expectedGeneration) throw new AuthIdentityChangedError();
     if (expectedUser && userId !== expectedUser) {
       observedUserId = userId;
       emitAuthEvent("signed-in");
-      throw authenticationRequired();
+      throw new AuthIdentityChangedError();
     }
     observedUserId = userId;
   }, true).catch(error => {
@@ -242,30 +254,53 @@ const refreshAuthentication = (expectedGeneration: number, expectedUser: string 
 };
 
 /** Used by logout-all: its request itself is excluded from automatic refresh. */
-export const ensureFreshAuthentication = async (): Promise<void> => {
-  try { observedUserId = await probeAuthentication(); }
-  catch (error) {
+export const ensureFreshAuthentication = async (expectedUserId: string): Promise<void> => {
+  if (!expectedUserId) throw new AuthIdentityChangedError();
+  const generation = authState().generation;
+  try {
+    const currentUserId = await probeAuthentication();
+    if (authState().generation !== generation) throw new AuthIdentityChangedError();
+    if (currentUserId !== expectedUserId) {
+      observedUserId = currentUserId;
+      emitAuthEvent("signed-in");
+      throw new AuthIdentityChangedError();
+    }
+  } catch (error) {
     if (!requiresAuthentication(error)) throw error;
-    await refreshAuthentication(authState().generation, observedUserId);
+    await refreshAuthentication(generation, expectedUserId);
   }
 };
 
 export const request = async <T,>(
   path: string,
   schema: z.ZodType<T>,
-  options: RequestInit = {},
+  { expectedUserId, ...options }: RequestInit & { expectedUserId?: string } = {},
   allowRefresh = true,
 ): Promise<T> => {
   const state = authState();
-  const expectedUser = observedUserId;
   const protectedRequest = !path.startsWith("/auth/") && !path.startsWith("/oauth2/") && !path.startsWith("/login/oauth2/");
-  if (protectedRequest && state.signedOut) throw authenticationRequired();
-  let retried = false;
   const method = (options.method ?? "GET").toUpperCase();
   const isUnsafe = unsafeMethods.has(method);
+  const accountBoundRequest = (protectedRequest && (path !== "/api/me" || isUnsafe)) ||
+    (isUnsafe && path === "/auth/logout-all");
+  // The account comes from the mounted UI, and remains fixed through all retries.
+  const expectedUser = accountBoundRequest ? expectedUserId ?? null : observedUserId;
+  const requestAccount = accountBoundRequest ? expectedUserId : undefined;
+  if (accountBoundRequest && (!requestAccount || (observedUserId !== null && observedUserId !== requestAccount))) {
+    throw new AuthIdentityChangedError();
+  }
+  const assertCurrentIdentity = () => {
+    if (!protectedRequest && !accountBoundRequest) return;
+    if (authState().generation !== state.generation) throw new AuthIdentityChangedError();
+    if (authState().signedOut) throw authenticationRequired();
+  };
+  assertCurrentIdentity();
+  let retried = false;
   const requestCsrfToken = isUnsafe ? await fetchCsrfToken() : undefined;
-  let response = await performRequest(path, options, requestCsrfToken);
+  assertCurrentIdentity();
+  let response = await performRequest(path, options, requestCsrfToken, requestAccount);
   let text = await response.text();
+  assertCurrentIdentity();
 
   if (!response.ok && isUnsafe) {
     const error = new ApiError(response.status, text);
@@ -277,8 +312,14 @@ export const request = async <T,>(
 
       if (isReplayableRequest(options)) {
         retried = true;
-        const refreshedToken = await fetchCsrfToken();
-        response = await performRequest(path, options, refreshedToken);
+        const replay = async () => {
+          assertCurrentIdentity();
+          const refreshedToken = await fetchCsrfToken();
+          assertCurrentIdentity();
+          return performRequest(path, options, refreshedToken, requestAccount);
+        };
+        response = protectedRequest
+          ? await withAuthLock(replay, true) : await replay();
         text = await response.text();
       }
     }
@@ -287,18 +328,29 @@ export const request = async <T,>(
   if (allowRefresh && protectedRequest && !retried && isReplayableRequest(options) &&
       !response.ok && requiresAuthentication(new ApiError(response.status, text))) {
     await refreshAuthentication(state.generation, expectedUser);
-    if (authState().generation !== state.generation) throw authenticationRequired();
-    response = await performRequest(path, options, isUnsafe ? await fetchCsrfToken() : undefined);
+    assertCurrentIdentity();
+    const retryToken = isUnsafe ? await fetchCsrfToken() : undefined;
+    assertCurrentIdentity();
+    response = await performRequest(path, options, retryToken, requestAccount);
     text = await response.text();
   }
-  if (protectedRequest && authState().generation !== state.generation) throw authenticationRequired();
+  assertCurrentIdentity();
+  if (accountBoundRequest && response.status === 403 &&
+      getApiErrorCode(new ApiError(response.status, text)) === AUTH_IDENTITY_MISMATCH) {
+    observedUserId = null;
+    emitAuthEvent("signed-in");
+    throw new AuthIdentityChangedError();
+  }
   const result = readSuccessfulJson(response, text, schema);
   if (path === "/api/me") {
     const current = currentUserSchema.safeParse(result);
     if (current.success) {
       const changed = observedUserId !== null && observedUserId !== current.data.id;
       observedUserId = current.data.id;
-      if (changed) emitAuthEvent("signed-in");
+      if (changed) {
+        emitAuthEvent("signed-in");
+        throw new AuthIdentityChangedError();
+      }
     }
   }
   return result;

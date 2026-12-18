@@ -38,6 +38,7 @@ from app.settings import Settings
 def _suppress_http_client_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("openai").setLevel(logging.WARNING)
 
 
 _suppress_http_client_logging()
@@ -261,7 +262,7 @@ def _log_failure(
 
     reason = _safe_log_value(getattr(exception, "reason", None))
     status_code = _safe_status_code(getattr(exception, "status_code", None))
-    content_type = _safe_log_value(getattr(exception, "content_type", None))
+    content_type = _safe_content_type(getattr(exception, "content_type", None))
     redirect_target_host = _safe_log_host(getattr(exception, "redirect_target_host", None))
     redirect_count = _safe_redirect_count(getattr(exception, "redirect_count", None))
 
@@ -308,6 +309,13 @@ def _safe_log_value(value: object) -> str:
     return text[:120] if text else "-"
 
 
+def _safe_content_type(value: object) -> str:
+    media_type = str(value).split(";", maxsplit=1)[0].strip().lower()
+    if media_type in {"text/html", "application/xhtml+xml", "text/plain", "application/json"}:
+        return media_type
+    return "-" if value is None else "other"
+
+
 def _safe_log_host(value: object) -> str:
     host = _safe_log_value(value)
     address_candidate = host.removeprefix("[").removesuffix("]").split("%", maxsplit=1)[0]
@@ -316,7 +324,7 @@ def _safe_log_host(value: object) -> str:
         ipaddress.ip_address(address_candidate)
     except ValueError:
         if re.fullmatch(r"[0-9.]+", address_candidate) is None and ":" not in address_candidate:
-            return host
+            return "hostname" if host != "-" else "-"
 
     return "ip-literal"
 

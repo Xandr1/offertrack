@@ -13,6 +13,7 @@ LOG_SANITIZER="$REPO_ROOT/scripts/e2e/sanitize-service-log.py"
 RUNTIME_ROOT="${TMPDIR:-/tmp}"
 RUNTIME_DIR="$(mktemp -d "$RUNTIME_ROOT/offertrack-e2e.XXXXXX")"
 API_PID=""
+MAIL_PID=""
 WEB_PID=""
 PYTHON_BIN=""
 
@@ -51,6 +52,7 @@ collect_failure_diagnostics() {
 
   local api_log="$SERVICE_LOG_DIR/core-api.log"
   local web_log="$SERVICE_LOG_DIR/web.log"
+  local mail_log="$SERVICE_LOG_DIR/auth-mail.log"
   local compose_status="$SERVICE_LOG_DIR/compose-status.txt"
   local raw_compose_status="$RUNTIME_DIR/compose-status.txt"
 
@@ -62,6 +64,11 @@ collect_failure_diagnostics() {
     "$RUNTIME_DIR/web.log" \
     "$web_log" \
     "Next.js log was not created."
+
+  sanitize_service_log \
+    "$RUNTIME_DIR/auth-mail.log" \
+    "$mail_log" \
+    "Auth mail worker log was not created."
 
   if compose ps --all \
     --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' \
@@ -76,6 +83,8 @@ collect_failure_diagnostics() {
 
   echo "Core API log (last 250 sanitized lines):"
   tail -n 250 "$api_log"
+  echo "Auth mail worker log (last 100 sanitized lines):"
+  tail -n 100 "$mail_log"
   echo "Next.js log (last 250 sanitized lines):"
   tail -n 250 "$web_log"
   echo "Docker Compose service status (address fields excluded):"
@@ -94,6 +103,11 @@ cleanup() {
   if [[ -n "$WEB_PID" ]]; then
     kill "$WEB_PID" >/dev/null 2>&1 || true
     wait "$WEB_PID" >/dev/null 2>&1 || true
+  fi
+
+  if [[ -n "$MAIL_PID" ]]; then
+    kill "$MAIL_PID" >/dev/null 2>&1 || true
+    wait "$MAIL_PID" >/dev/null 2>&1 || true
   fi
 
   if [[ -n "$API_PID" ]]; then
@@ -174,6 +188,10 @@ API_PID=$!
 
 wait_for_url "Core API readiness" \
   "http://127.0.0.1:18080/actuator/health/readiness" "$API_PID" 120
+
+bash "$REPO_ROOT/scripts/auth-mail-loop.sh" "$REPO_ROOT/apps/core-api/target/core-api-0.0.1-SNAPSHOT.jar" \
+  >"$RUNTIME_DIR/auth-mail.log" 2>&1 &
+MAIL_PID=$!
 
 cd "$REPO_ROOT"
 pnpm --dir "$WEB_ROOT" run build

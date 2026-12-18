@@ -29,6 +29,11 @@ public final class CoreProcessDispatcher {
       return CoreProcessResult.serverStarted();
     }
 
+    if (runtimeMode == CoreRuntimeMode.AUTH_MAIL) {
+      migrationConfigurationResolver.resolve(environment, System.getProperties(), arguments);
+      return CoreProcessResult.authMailCompleted(AuthMailProcess.run(arguments));
+    }
+
     DatabaseConfiguration databaseConfiguration =
         migrationConfigurationResolver.resolve(environment, System.getProperties(), arguments);
     return CoreProcessResult.migrationCompleted(migrationRunner.run(databaseConfiguration));

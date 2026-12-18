@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -33,7 +34,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 @SpringBootTest(properties = "management.health.mail.enabled=false")
-@AutoConfigureMockMvc
+@AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(TestcontainersConfiguration.class)
 class CsrfFlowIntegrationTest {
   @Autowired private MockMvc mockMvc;
@@ -51,6 +52,38 @@ class CsrfFlowIntegrationTest {
     dsl.execute("delete from application_interviews");
     dsl.execute("delete from job_applications");
     dsl.execute("delete from users");
+  }
+
+  @Test
+  void publicMailRequestRequiresRealCsrfBeforeAnyIntentIsCommitted() throws Exception {
+    var issued = issueCsrf();
+    String body = "{\"email\":\"csrf-mail@example.com\"}";
+    for (String token : java.util.List.of("", "invalid")) {
+      mockMvc
+          .perform(
+              post("/auth/register")
+                  .cookie(issued.repositoryCookie())
+                  .header("X-XSRF-TOKEN", token)
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(body))
+          .andExpect(status().isForbidden())
+          .andExpect(jsonPath("$.code").value("CSRF_INVALID"));
+    }
+    assertThat(userRepository.findByEmail("csrf-mail@example.com")).isEmpty();
+    org.mockito.Mockito.verifyNoInteractions(rateLimitGuard);
+    mockMvc
+        .perform(
+            post("/auth/register")
+                .cookie(issued.repositoryCookie())
+                .header("X-XSRF-TOKEN", issued.maskedToken())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.emailVerificationRequired").value(true));
+    assertThat(dsl.fetchCount(com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX))
+        .isEqualTo(1);
+    assertThat(dsl.fetchCount(com.offertrack.jooq.generated.tables.UserAuthTokens.USER_AUTH_TOKENS))
+        .isZero();
   }
 
   @Test
@@ -82,6 +115,7 @@ class CsrfFlowIntegrationTest {
     mockMvc
         .perform(
             put("/api/settings")
+                .header("X-Expected-User-Id", user.id().toString())
                 .cookie(
                     new Cookie(CookieService.ACCESS_TOKEN_COOKIE_NAME, accessToken),
                     repositoryCookie)
@@ -100,6 +134,75 @@ class CsrfFlowIntegrationTest {
         .andExpect(jsonPath("$.targetRole").value("Platform Engineer"));
 
     assertThat(dsl.fetchCount(USER_SETTINGS)).isEqualTo(1);
+  }
+
+  @Test
+  void switchedCookiesAndValidCsrfCannotWriteForEitherAccount() throws Exception {
+    var a =
+        authService.loginWithGoogle(
+            new com.offertrack.auth.GoogleIdentity(
+                "form-owner", "form-owner@example.com", null, true, "example.com"));
+    var b =
+        authService.loginWithGoogle(
+            new com.offertrack.auth.GoogleIdentity(
+                "switched-owner", "switched-owner@example.com", null, true, "example.com"));
+    var aCookie = new Cookie(CookieService.ACCESS_TOKEN_COOKIE_NAME, a.accessToken());
+    var bCookie = new Cookie(CookieService.ACCESS_TOKEN_COOKIE_NAME, b.accessToken());
+    var aId = a.response().user().id();
+    var bId = b.response().user().id();
+    var aCsrf = issueCsrf(aCookie);
+    var bCsrf = issueCsrf(bCookie);
+    performSettingsMutation(aId, aCookie, aCsrf.repositoryCookie(), aCsrf.maskedToken())
+        .andExpect(status().isOk());
+    performSettingsMutation(bId, bCookie, bCsrf.repositoryCookie(), bCsrf.maskedToken())
+        .andExpect(status().isOk());
+    var baseline = dsl.selectFrom(USER_SETTINGS).orderBy(USER_SETTINGS.USER_ID).fetch();
+
+    // A rendered the form. Another tab replaced the cookies, and B obtained valid CSRF.
+    var fresh = issueCsrf(bCookie);
+    String body =
+        """
+        {"followUpAfterApplyingDays":9,"upcomingInterviewDays":8,
+         "followUpAfterInterviewDays":4,"targetRole":"Synthetic stale A form"}
+        """;
+    for (String[] expected :
+        java.util.List.of(
+            new String[] {aId.toString()},
+            new String[0],
+            new String[] {bId.toString(), aId.toString()})) {
+      var write =
+          put("/api/settings")
+              .cookie(bCookie, fresh.repositoryCookie())
+              .header("X-XSRF-TOKEN", fresh.maskedToken())
+              .contentType(MediaType.APPLICATION_JSON)
+              .content(body);
+      if (expected.length > 0) write.header("X-Expected-User-Id", (Object[]) expected);
+      mockMvc
+          .perform(write)
+          .andExpect(status().isForbidden())
+          .andExpect(jsonPath("$.code").value("AUTH_IDENTITY_MISMATCH"))
+          .andExpect(header().string("Cache-Control", "private, no-store"));
+      assertThat(dsl.selectFrom(USER_SETTINGS).orderBy(USER_SETTINGS.USER_ID).fetch())
+          .isEqualTo(baseline);
+    }
+    mockMvc
+        .perform(
+            put("/api/settings")
+                .cookie(bCookie, fresh.repositoryCookie())
+                .header("X-XSRF-TOKEN", fresh.maskedToken())
+                .header("X-Expected-User-Id", bId.toString())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+        .andExpect(status().isOk());
+    assertThat(dsl.selectFrom(USER_SETTINGS).where(USER_SETTINGS.USER_ID.eq(aId)).fetchSingle())
+        .isEqualTo(
+            baseline.stream().filter(row -> row.getUserId().equals(aId)).findFirst().orElseThrow());
+    assertThat(
+            dsl.selectFrom(USER_SETTINGS)
+                .where(USER_SETTINGS.USER_ID.eq(bId))
+                .fetchSingle()
+                .getTargetRole())
+        .isEqualTo("Synthetic stale A form");
   }
 
   @Test
@@ -136,11 +239,13 @@ class CsrfFlowIntegrationTest {
     IssuedCsrf postLogin = issueCsrf(accessCookie);
     assertRotated(initial, postLogin);
 
-    performSettingsMutation(accessCookie, postLogin.repositoryCookie(), initial.maskedToken())
+    performSettingsMutation(
+            user.id(), accessCookie, postLogin.repositoryCookie(), initial.maskedToken())
         .andExpect(status().isForbidden())
         .andExpect(jsonPath("$.code").value("CSRF_INVALID"));
 
-    performSettingsMutation(accessCookie, postLogin.repositoryCookie(), postLogin.maskedToken())
+    performSettingsMutation(
+            user.id(), accessCookie, postLogin.repositoryCookie(), postLogin.maskedToken())
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.targetRole").value("Platform Engineer"));
     assertThat(dsl.fetchCount(USER_SETTINGS)).isEqualTo(1);
@@ -194,9 +299,11 @@ class CsrfFlowIntegrationTest {
   }
 
   private ResultActions performSettingsMutation(
-      Cookie accessCookie, Cookie repositoryCookie, String maskedToken) throws Exception {
+      java.util.UUID userId, Cookie accessCookie, Cookie repositoryCookie, String maskedToken)
+      throws Exception {
     return mockMvc.perform(
         put("/api/settings")
+            .header("X-Expected-User-Id", userId.toString())
             .cookie(accessCookie, repositoryCookie)
             .header("X-XSRF-TOKEN", maskedToken)
             .contentType(MediaType.APPLICATION_JSON)

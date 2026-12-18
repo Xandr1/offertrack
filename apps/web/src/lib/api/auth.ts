@@ -61,13 +61,13 @@ export const logout = async (): Promise<void> => {
   });
 };
 
-export const logoutAll = async (): Promise<void> => {
+export const logoutAll = async (expectedUserId: string): Promise<void> => {
   // Refresh takes the lifecycle lock itself; never nest Web Locks.
   const generation = authState().generation;
-  await ensureFreshAuthentication();
+  await ensureFreshAuthentication(expectedUserId);
   return withAuthLock(async () => {
     if (authState().generation !== generation) throw new AuthCoordinationError();
-    await request<void>("/auth/logout-all", z.undefined(), { method: "POST" });
+    await request<void>("/auth/logout-all", z.undefined(), { method: "POST", expectedUserId });
     clearCsrfToken();
     emitAuthEvent("signed-out");
   });

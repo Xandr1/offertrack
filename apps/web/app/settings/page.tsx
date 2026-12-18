@@ -47,7 +47,7 @@ const SettingsPageContent = ({ user }: { user: UserSummary }) => {
   const settingsQuery = useQuery({
     enabled: !signedOut,
     queryKey: queryKeys.settings,
-    queryFn: getSettings,
+    queryFn: () => getSettings(user.id),
     retry: false,
   });
   const isRedirectingToLogin = useRedirectToLoginOnProtectedError(
@@ -61,7 +61,7 @@ const SettingsPageContent = ({ user }: { user: UserSummary }) => {
     setSigningOut(true);
     setLogoutError(null);
     try {
-      await (all ? logoutAll() : logout());
+      await (all ? logoutAll(user.id) : logout());
       setSignedOut(true);
       clearAuthSessionQueries(queryClient);
       router.replace("/login");
@@ -102,7 +102,7 @@ const SettingsPageContent = ({ user }: { user: UserSummary }) => {
               </Button>
             </Card>
           ) : settingsQuery.data ? (
-            <SettingsEditor settings={settingsQuery.data} />
+            <SettingsEditor settings={settingsQuery.data} expectedUserId={user.id} />
           ) : (
             <Card>
               <div className={pageStyles.statusMessage}>Loading settings...</div>
@@ -148,9 +148,10 @@ const SettingsPageContent = ({ user }: { user: UserSummary }) => {
 
 type SettingsEditorProps = {
   settings: Settings;
+  expectedUserId: string;
 };
 
-const SettingsEditor = ({ settings }: SettingsEditorProps) => {
+const SettingsEditor = ({ settings, expectedUserId }: SettingsEditorProps) => {
   const router = useRouter();
   const queryClient = useQueryClient();
   const [form, setForm] = useState<SettingsFormState>(() =>
@@ -160,7 +161,7 @@ const SettingsEditor = ({ settings }: SettingsEditorProps) => {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   const saveSettingsMutation = useMutation({
-    mutationFn: updateSettings,
+    mutationFn: (payload: Parameters<typeof updateSettings>[0]) => updateSettings(payload, expectedUserId),
     onError: (error) => {
       void handleMutationError(error);
     },

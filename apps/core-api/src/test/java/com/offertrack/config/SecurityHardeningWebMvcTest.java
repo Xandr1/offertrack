@@ -159,6 +159,7 @@ class SecurityHardeningWebMvcTest {
     mockMvc
         .perform(
             put("/api/settings")
+                .header("X-Expected-User-Id", USER_ID.toString())
                 .cookie(accessCookie(), issued.repositoryCookie())
                 .header("X-XSRF-TOKEN", issued.maskedToken())
                 .contentType(MediaType.APPLICATION_JSON)
@@ -178,6 +179,7 @@ class SecurityHardeningWebMvcTest {
     mockMvc
         .perform(
             put("/api/settings")
+                .header("X-Expected-User-Id", USER_ID.toString())
                 .cookie(new Cookie(CookieService.ACCESS_TOKEN_COOKIE_NAME, "invalid-access-token"))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(SETTINGS_JSON))
@@ -186,13 +188,17 @@ class SecurityHardeningWebMvcTest {
 
     mockMvc
         .perform(
-            put("/api/settings").contentType(MediaType.APPLICATION_JSON).content(SETTINGS_JSON))
+            put("/api/settings")
+                .header("X-Expected-User-Id", USER_ID.toString())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(SETTINGS_JSON))
         .andExpect(status().isUnauthorized())
         .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
 
     mockMvc
         .perform(
             put("/api/settings")
+                .header("X-Expected-User-Id", USER_ID.toString())
                 .header(HttpHeaders.AUTHORIZATION, "Bearer invalid-token")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(SETTINGS_JSON))
@@ -202,6 +208,7 @@ class SecurityHardeningWebMvcTest {
     mockMvc
         .perform(
             put("/api/settings")
+                .header("X-Expected-User-Id", USER_ID.toString())
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + ACCESS_TOKEN)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(SETTINGS_JSON))
@@ -210,6 +217,7 @@ class SecurityHardeningWebMvcTest {
     mockMvc
         .perform(
             put("/api/settings")
+                .header("X-Expected-User-Id", USER_ID.toString())
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + ACCESS_TOKEN)
                 .cookie(accessCookie())
                 .contentType(MediaType.APPLICATION_JSON)
@@ -295,7 +303,7 @@ class SecurityHardeningWebMvcTest {
                 .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "PUT")
                 .header(
                     HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS,
-                    "Content-Type,X-XSRF-TOKEN,X-Request-Id"))
+                    "Content-Type,X-XSRF-TOKEN,X-Request-Id,X-Expected-User-Id"))
         .andExpect(status().isOk())
         .andExpect(
             header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "http://localhost:3000"))

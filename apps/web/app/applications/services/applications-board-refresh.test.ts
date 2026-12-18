@@ -80,6 +80,7 @@ describe("applications board refresh", () => {
         sort: "createdAt",
         direction: "asc",
       },
+      "user-1",
       {
         getBoard,
         getColumn,
@@ -93,7 +94,7 @@ describe("applications board refresh", () => {
       stage: null,
       sort: "createdAt",
       direction: "asc",
-    });
+    }, "user-1");
     expect(getColumn.mock.calls).toEqual([
       [
         {
@@ -104,6 +105,7 @@ describe("applications board refresh", () => {
           direction: "asc",
           offset: 20,
         },
+        "user-1",
       ],
       [
         {
@@ -114,6 +116,7 @@ describe("applications board refresh", () => {
           direction: "asc",
           offset: 40,
         },
+        "user-1",
       ],
     ]);
   });
@@ -130,6 +133,7 @@ describe("applications board refresh", () => {
 
     const result = await refreshApplicationsBoardPreservingLoadedCounts(
       { currentBoard, search: "", stage: null, sort: "updatedAt", direction: "desc" },
+      "user-1",
       {
         getBoard: jest.fn().mockResolvedValue({
           columns: [
@@ -160,6 +164,7 @@ describe("applications board refresh", () => {
 
     const result = await refreshApplicationsBoardPreservingLoadedCounts(
       { currentBoard, search: "", stage: null, sort: "updatedAt", direction: "desc" },
+      "user-1",
       {
         getBoard: jest.fn().mockResolvedValue({
           columns: [makeColumn("applied", initialItems, 80, 20, true)],
@@ -184,6 +189,7 @@ describe("applications board refresh", () => {
 
     const result = await refreshApplicationsBoardPreservingLoadedCounts(
       { currentBoard, search: "", stage: null, sort: "updatedAt", direction: "desc" },
+      "user-1",
       {
         getBoard: jest.fn().mockResolvedValue({
           columns: [makeColumn("applied", initialItems, 80, 20, true)],

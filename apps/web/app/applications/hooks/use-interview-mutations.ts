@@ -15,11 +15,13 @@ type UpdateInterviewStatusVariables = {
 };
 
 type UseInterviewMutationsParams = {
+  expectedUserId: string;
   onMutationError: (error: unknown) => void | Promise<void>;
   queryClient: QueryClient;
 };
 
 export const useInterviewMutations = ({
+  expectedUserId,
   onMutationError,
   queryClient,
 }: UseInterviewMutationsParams) => {
@@ -29,7 +31,7 @@ export const useInterviewMutations = ({
     UpdateInterviewStatusVariables
   >({
     mutationFn: ({ applicationId, interviewId, status }) =>
-      updateApplicationInterviewStatus(applicationId, interviewId, status),
+      updateApplicationInterviewStatus(applicationId, interviewId, status, expectedUserId),
     onError: (mutationError) => {
       void onMutationError(mutationError);
     },

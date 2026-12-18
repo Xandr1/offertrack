@@ -87,6 +87,7 @@ class PostgresRateLimiterIntegrationTest {
   void persistsOnlyHmacDerivedSubjectMaterial(RateLimitSubjectType type) {
     String raw =
         switch (type) {
+          case GLOBAL -> "auth-mail-global";
           case EMAIL -> "sensitive@example.com";
           case IP -> "203.0.113.42";
           case TOKEN -> "raw-password-reset-token-marker";
@@ -145,6 +146,97 @@ class PostgresRateLimiterIntegrationTest {
                 assertThat(rejected.deniedPolicies())
                     .containsExactly(RateLimitPolicy.EMAIL_VERIFICATION_IP));
     guard.checkPasswordReset(token, ip);
+  }
+
+  @Test
+  void sharedRecoveryQuotaSpansRoutesAndPreservesAliases() {
+    properties.getAuthMailRequestEmail().setMaxAttempts(3);
+    properties.getAuthMailRequestIp().setMaxAttempts(3);
+    var guard = new RateLimitGuard(limiter(NOW), properties, Clock.fixed(NOW, ZoneOffset.UTC));
+    guard.checkRegistration(" USER@example.com ", "203.0.113.1");
+    guard.checkVerificationResend("user@example.com", "203.0.113.2");
+    guard.checkForgotPassword("user@example.com", "203.0.113.3");
+    assertThatThrownBy(() -> guard.checkForgotPassword("user@example.com", "203.0.113.4"))
+        .isInstanceOfSatisfying(
+            RateLimitExceededException.class,
+            rejected ->
+                assertThat(rejected.deniedPolicies())
+                    .contains(RateLimitPolicy.AUTH_MAIL_REQUEST_EMAIL));
+    guard.checkRegistration("user+alias@example.com", "203.0.113.1");
+    guard.checkForgotPassword("second@example.com", "203.0.113.1");
+    assertThatThrownBy(() -> guard.checkVerificationResend("third@example.com", "203.0.113.1"))
+        .isInstanceOfSatisfying(
+            RateLimitExceededException.class,
+            rejected ->
+                assertThat(rejected.deniedPolicies())
+                    .contains(RateLimitPolicy.AUTH_MAIL_REQUEST_IP));
+    guard.checkLogin("user@example.com", "203.0.113.1");
+  }
+
+  @Test
+  void sixIpDeniedRegistrationsDoNotConsumeVictimsRecoveryQuota() {
+    var guard = new RateLimitGuard(limiter(NOW), properties, Clock.fixed(NOW, ZoneOffset.UTC));
+    String blocked = "203.0.113.12";
+    String victim = "victim@example.com";
+    for (int i = 0; i < properties.getRegistrationIp().getMaxAttempts(); i++) {
+      guard.checkRegistration("other-" + i + "@example.com", blocked);
+    }
+    for (int i = 0; i < 6; i++) {
+      assertThatThrownBy(() -> guard.checkRegistration(victim, blocked))
+          .isInstanceOfSatisfying(
+              RateLimitExceededException.class,
+              rejected ->
+                  assertThat(rejected.deniedPolicies()).contains(RateLimitPolicy.REGISTRATION_IP));
+    }
+    assertThat(
+            dsl.fetchCount(
+                RATE_LIMIT_COUNTERS, RATE_LIMIT_COUNTERS.SUBJECT_HASH.eq(hasher.hash(victim))))
+        .isZero();
+    guard.checkForgotPassword(victim, "203.0.113.13");
+    assertThat(
+            dsl.fetchCount(
+                RATE_LIMIT_COUNTERS, RATE_LIMIT_COUNTERS.SUBJECT_HASH.eq(hasher.hash(victim))))
+        .isEqualTo(2);
+  }
+
+  @Test
+  void deliveryBudgetReservesBothCountersAtomicallyAndRollsOver() throws Exception {
+    var manager = new org.springframework.jdbc.datasource.DataSourceTransactionManager(dataSource);
+    var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);
+    var transactionalDsl =
+        DSL.using(
+            new org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy(dataSource),
+            SQLDialect.POSTGRES);
+    Clock clock = mock(Clock.class);
+    setTime(clock, NOW);
+    var budget =
+        new AuthMailBudget(
+            transactionalDsl,
+            new PostgresRateLimiter(transactionalDsl, hasher, clock),
+            manager,
+            3,
+            1,
+            1);
+    assertThat(transaction.<Long>execute(status -> budget.reserve("recipient@example.com", false)))
+        .isZero();
+    assertThat(transaction.<Long>execute(status -> budget.reserve("recipient@example.com", false)))
+        .isPositive();
+    assertThat(transaction.<Long>execute(status -> budget.reserve("recipient@example.com", true)))
+        .isZero();
+    List<Callable<RateLimitDecision>> calls = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      String email = "other" + i + "@example.com";
+      calls.add(
+          () -> {
+            Long delay = transaction.execute(status -> budget.reserve(email, false));
+            return new RateLimitDecision(delay == 0, delay);
+          });
+    }
+    assertThat(runConcurrent(calls).stream().filter(RateLimitDecision::allowed).count())
+        .isEqualTo(1);
+    setTime(clock, NOW.plusSeconds(600));
+    assertThat(transaction.<Long>execute(status -> budget.reserve("recipient@example.com", false)))
+        .isZero();
   }
 
   @Test

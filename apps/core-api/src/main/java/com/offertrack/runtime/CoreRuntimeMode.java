@@ -4,7 +4,8 @@ import java.util.Map;
 
 public enum CoreRuntimeMode {
   SERVER("server"),
-  MIGRATE("migrate");
+  MIGRATE("migrate"),
+  AUTH_MAIL("auth-mail");
 
   public static final String ENVIRONMENT_VARIABLE = "OFFERTRACK_RUN_MODE";
 

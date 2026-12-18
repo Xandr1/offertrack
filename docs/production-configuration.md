@@ -78,7 +78,7 @@ the independent internal key at the application layer.
 
 ## Core runtime and migrations
 
-`OFFERTRACK_RUN_MODE` accepts exactly `server` or `migrate`. Omission defaults
+`OFFERTRACK_RUN_MODE` accepts exactly `server`, `migrate`, or `auth-mail`. Omission defaults
 to `server`; an explicit blank or any other value fails before Spring starts.
 Normal server behavior is unchanged. Server-mode automatic Flyway startup can
 be controlled with `SPRING_FLYWAY_ENABLED` and remains enabled by default.
@@ -144,6 +144,17 @@ Migration mode is selected before the regular Spring application is created.
 It does not initialize an HTTP listener, rate limiting, Spring Security,
 Google OAuth, SMTP, JWT configuration, AI clients, controllers, or web filters.
 
+Auth-mail mode is a separate one-shot process using the same image. Supply the
+database runtime credentials, `SMTP_HOST`, `SMTP_PORT`, paired optional SMTP
+credentials, `MAIL_FROM`, `APP_WEB_URL`, `RATE_LIMIT_KEY_SECRET` (the same
+value as Core), and protected STARTTLS properties. It initializes only mail
+and PostgreSQL dependencies. HTTP and automatic migration are disabled in this mode.
+Use the runtime DML role after V14 has been migrated. Empty queue and durable
+message outcomes exit zero. Configuration, database and fatal failures exit
+nonzero. See the [auth rollout runbook](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate)
+for scheduling prerequisites. Rotating the HMAC key invalidates queued address
+bindings. Coordinate this change with the sender and request new links if needed.
+
 Keep `SERVER_FORWARD_HEADERS_STRATEGY=none` unless the API is behind a trusted
 ingress that strips client-supplied forwarded headers and supplies its own.
 Staging Cloud Run explicitly uses `framework` because the managed HTTPS proxy is
@@ -169,10 +180,17 @@ application readiness and the database so a scaled-to-zero AI instance is not ke
 platform probes. Health details remain disabled.
 
 Protected profiles require both `mail.smtp.starttls.enable=true` and
-`mail.smtp.starttls.required=true` for every SMTP connection, including an
-anonymous relay. SMTP username/password checks remain conditional: both may be
+`mail.smtp.starttls.required=true` and `mail.smtp.ssl.checkserveridentity=true`
+for every SMTP connection, including an anonymous relay. Protected server and
+auth-mail startup require these actual JavaMail values to be the literal
+case-insensitive string true, with no surrounding whitespace or newlines.
+The JavaMail transport
+must validate the certificate chain and server hostname. Trust-all, custom
+socket factory overrides, JNDI mail sessions and plaintext fallback are rejected. SMTP username/password checks remain conditional: both may be
 absent, but providing only one fails startup. Local Mailpit defaults remain
-non-TLS unless explicitly configured.
+non-TLS unless explicitly configured. Connection, read and write timeouts accept
+positive integer milliseconds up to 30000 in protected profiles, with defaults
+of 5000, 10000 and 10000 respectively.
 
 ## CSRF contract
 
@@ -187,10 +205,22 @@ Bearer-only requests without the access cookie are exempt. Public auth
 mutations and every unsafe request containing the configured access cookie
 remain protected.
 
+Protected API reads and writes, and logout-all, require `X-Expected-User-Id` containing
+the account ID of the mounted UI. Core compares it to its authenticated principal
+after authentication and CSRF validation, returning a generic 403
+`AUTH_IDENTITY_MISMATCH` when absent or different. The header grants no authority.
+The Web client preserves the original UI account ID across its single replay budget.
+GET /api/me is exempt so the UI can establish and revalidate identity. Account
+mismatch discards the response and clears protected caches before revalidation.
+Credentialed CORS permits this header only for the existing exact allowed origins.
+Core and Web must be rolled out together under maintenance.
+
 ## Rate limits
 
 Every limit and window is configurable using the following pairs:
 
+- `RATE_LIMIT_AUTH_MAIL_REQUEST_EMAIL_MAX_ATTEMPTS` / `RATE_LIMIT_AUTH_MAIL_REQUEST_EMAIL_WINDOW` — 6/1h
+- `RATE_LIMIT_AUTH_MAIL_REQUEST_IP_MAX_ATTEMPTS` / `RATE_LIMIT_AUTH_MAIL_REQUEST_IP_WINDOW` — 25/1h
 - `RATE_LIMIT_LOGIN_EMAIL_MAX_ATTEMPTS` / `RATE_LIMIT_LOGIN_EMAIL_WINDOW` — 5/15m
 - `RATE_LIMIT_LOGIN_IP_MAX_ATTEMPTS` / `RATE_LIMIT_LOGIN_IP_WINDOW` — 20/15m
 - `RATE_LIMIT_REGISTRATION_EMAIL_MAX_ATTEMPTS` / `RATE_LIMIT_REGISTRATION_EMAIL_WINDOW` — 3/1h
@@ -227,6 +257,29 @@ not affect allowed or denied decisions. Failed cleanup retains the one-minute
 interval. This bounds cleanup work, not total table size: sustained churn or
 persistent cleanup failures can accumulate expired rows and should be monitored.
 
+Registration, verification resend and forgot-password share the two auth-mail
+request quotas in addition to existing per-route quotas. Normalized recipients
+retain aliases. Both shared and route-specific server-resolved IP quotas are
+checked before either recipient quota, so IP-denied requests consume no
+recipient slots. All admitted requests are charged before account eligibility.
+The new request caps accept positive limits up to 1000 per recipient and 10000
+per IP, with windows from one second to 24 hours.
+
+Delivery has a separate fixed ten-minute window. `AUTH_MAIL_GLOBAL_ATTEMPTS`
+defaults to 60 (maximum 10000), `AUTH_MAIL_LINK_ATTEMPTS` to 6 and
+`AUTH_MAIL_NOTICE_ATTEMPTS` to 6 (each maximum 100). A send reserves both its
+recipient and global slots atomically, including retry attempts. Security notices
+have their own recipient quota within the shared global capacity. Throttled
+work is deferred only within its deadline and never generates a bearer.
+These are launch defaults, independent of provider quotas and AI limits.
+
+The AI extractor requests `store=False` on Responses API calls and submits only
+bounded readable vacancy text, the extraction instructions and schema. Readable
+text can itself contain identifying or sensitive material. Provider abuse
+monitoring and approved retention controls determine further retention. This request
+parameter alone cannot establish zero retention. See
+[OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data).
+
 ## AI draft caching
 
 Core calls the AI service for every `/api/applications/draft` request after its
@@ -245,7 +298,7 @@ in [Production container images](container-images.md).
 
 `.env.e2e.example` contains only fixed test values. `pnpm run e2e` removes the
 isolated Compose volumes, migrates a fresh database, seeds six dedicated verified
-fake users, starts the API and built web app, runs all seven Chromium smoke
+fake users, starts the API, independent packaged mail worker and built Web app, runs all seven Chromium smoke
 scenarios with one worker, and always cleans up. Each state-mutating scenario
 uses its own account. It does not call Google or OpenAI. On failure, the harness
 prints sanitized service-log tails and preserves sanitized service logs plus the

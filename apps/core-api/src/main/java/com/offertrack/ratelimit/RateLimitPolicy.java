@@ -1,6 +1,11 @@
 package com.offertrack.ratelimit;
 
 public enum RateLimitPolicy {
+  AUTH_MAIL_REQUEST_EMAIL("auth-mail-request-email"),
+  AUTH_MAIL_REQUEST_IP("auth-mail-request-ip"),
+  AUTH_MAIL_GLOBAL("auth-mail-global"),
+  AUTH_MAIL_LINK("auth-mail-link"),
+  AUTH_MAIL_NOTICE("auth-mail-notice"),
   LOGIN_EMAIL("login-email"),
   LOGIN_IP("login-ip"),
   REGISTRATION_EMAIL("registration-email"),

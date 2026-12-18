@@ -1,5 +1,7 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { expect, test, type Page } from "@playwright/test";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+import { expect, test, type BrowserContext, type Page, type Response } from "@playwright/test";
 
 const api = process.env.E2E_API_URL ?? "http://127.0.0.1:18080";
 const staging = new URL(api).protocol === "https:";
@@ -252,9 +254,10 @@ test("verification replaces a link on the same document without carrying credent
   }
 });
 
-test("local Mailpit registration requires explicit completion before sign-in", async ({ page, context, request, baseURL }) => {
+test("local Mailpit registration and reset require committed links and explicit submission", async ({ page, context, request, baseURL, browser }) => {
   test.skip(process.env.APP_ENV !== "e2e" || baseURL !== "http://127.0.0.1:13000" ||
     api !== "http://127.0.0.1:18080", "Requires the isolated local E2E services.");
+  test.setTimeout(120_000);
   const address = "registration-" + randomUUID() + "@e2e.invalid";
   const initialPassword = "E2e-" + randomUUID() + "-1a";
   const mailpit = "http://127.0.0.1:58025/api/v1";
@@ -271,21 +274,54 @@ test("local Mailpit registration requires explicit completion before sign-in", a
     await page.getByRole("button", { name: "Send verification link", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
 
-    let link: string;
-    try {
-      // SMTP delivery completes before the successful registration response.
-      const inbox = await request.get(mailpit + "/messages");
-      const { messages } = await inbox.json() as { messages: { ID: string; To: { Address: string }[] }[] };
-      const received = messages.find(message => message.To.some(recipient => recipient.Address === address));
-      if (!inbox.ok() || !received) throw new Error();
-      const message = await request.get(mailpit + "/message/" + encodeURIComponent(received.ID));
-      const { Text } = await message.json() as { Text: string };
-      const token = Text.match(/^http:\/\/127\.0\.0\.1:13000\/verify-email#token=([\w-]{43})\r?$/m)?.[1];
-      if (!message.ok() || !token) throw new Error();
-      link = baseURL + "/verify-email#token=" + token;
-    } catch {
-      throw new Error("Could not retrieve the local verification email.");
+    const seenMessages = new Set<string>();
+    async function receiveMail(subject: string, purpose?: "email_verification" | "password_reset"): Promise<string> {
+      let result: string | undefined;
+      try {
+        await expect.poll(async () => {
+          const inbox = await request.get(mailpit + "/messages", { timeout: 2000 });
+          if (!inbox.ok()) return false;
+          const { messages } = await inbox.json() as { messages: { ID: string; Subject: string; To: { Address: string }[] }[] };
+          const received = messages.find(message => !seenMessages.has(message.ID) && message.Subject === subject &&
+            message.To.some(recipient => recipient.Address === address));
+          if (!received) return false;
+          const message = await request.get(mailpit + "/message/" + encodeURIComponent(received.ID), { timeout: 2000 });
+          if (!message.ok()) return false;
+          const { Text } = await message.json() as { Text: string };
+          if (!purpose) {
+            if (Text.includes("token=") || Text.includes(initialPassword) || /https?:\/\//.test(Text)) return false;
+            result = Text;
+            seenMessages.add(received.ID);
+            return true;
+          }
+          const match = Text.match(/^http:\/\/127\.0\.0\.1:13000\/(verify-email|reset-password)#token=([\w-]{43})\r?$/m);
+          const path = purpose === "email_verification" ? "verify-email" : "reset-password";
+          if (!match || match[1] !== path) return false;
+          const hash = createHash("sha256").update(match[2]).digest("hex");
+          const committed = spawnSync("docker", [
+            "compose", "--project-name", "offertrack-e2e", "--file", resolve("../../docker-compose.e2e.yml"),
+            "exec", "-T", "postgres", "psql", "-U", "offertrack_e2e", "-d", "offertrack_e2e", "-At",
+          ], {
+            input: "select exists(select 1 from user_auth_tokens where token_hash = '" + hash +
+              "' and purpose = '" + purpose + "' and consumed_at is null);",
+            encoding: "utf8", timeout: 3000,
+          });
+          if (committed.status !== 0 || committed.stdout?.trim() !== "t") return false;
+          result = baseURL + "/" + path + "#token=" + match[2];
+          seenMessages.add(received.ID);
+          return true;
+        }, { timeout: 20_000, message: "Expected mail and durable completion" }).toBe(true);
+        if (!result) throw new Error();
+        return result;
+      } catch {
+        throw new Error("Could not retrieve committed local mail.");
+      }
     }
+
+    const link = await receiveMail("Verify your OfferTrack email", "email_verification");
+    await page.getByRole("button", { name: "Resend verification link" }).click();
+    const resent = await receiveMail("Verify your OfferTrack email", "email_verification");
+    expect(resent !== link).toBe(true);
 
     async function openVerificationLink() {
       try {
@@ -330,6 +366,150 @@ test("local Mailpit registration requires explicit completion before sign-in", a
     await fillAuthFields(page, { "login-email": address, "login-password": initialPassword });
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+    const another = await browser.newContext({ baseURL });
+    const control = await browser.newContext({ baseURL });
+    try {
+      const anotherPage = await another.newPage();
+      await anotherPage.goto("/login");
+      await expect(anotherPage.getByRole("heading", { name: "Sign in" })).toBeVisible();
+      await fillAuthFields(anotherPage, { "login-email": address, "login-password": initialPassword });
+      await anotherPage.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(anotherPage.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+      const controlPage = await control.newPage();
+      await login(controlPage);
+
+      // A's form remains mounted while its session cookies are replaced with B's.
+      // No login request or auth event runs in this page during the switch.
+      await page.goto("/settings");
+      const target = page.getByLabel("Target role");
+      await expect(target).toBeVisible();
+      const accountId = async (session: BrowserContext): Promise<string> => {
+        const response = await session.request.get(api + "/api/me");
+        expect(response.status()).toBe(200);
+        return (await response.json()).id;
+      };
+      const aId = await accountId(another);
+      const bId = await accountId(control);
+      const readSettings = async (session: BrowserContext) => {
+        const response = await session.request.get(api + "/api/settings", {
+          headers: { "X-Expected-User-Id": session === another ? aId : bId },
+        });
+        expect(response.status()).toBe(200);
+        return response.json();
+      };
+      const aSettings = await readSettings(another);
+      const bSettings = await readSettings(control);
+      await target.fill("Synthetic stale account edit");
+      const originalCookies = await context.cookies();
+      try {
+        await context.clearCookies();
+        await context.addCookies(await control.cookies());
+        const freshCsrf = page.waitForResponse(response => response.url() === api + "/auth/csrf");
+        const rejectedWrite = page.waitForResponse(response => response.url() === api + "/api/settings" &&
+          response.request().method() === "PUT");
+        await page.getByRole("button", { name: "Save changes" }).click();
+        expect((await freshCsrf).status()).toBe(200);
+        const rejected = await rejectedWrite;
+        expect(rejected.status()).toBe(403);
+        expect((await rejected.json()).code).toBe("AUTH_IDENTITY_MISMATCH");
+        expect(await readSettings(another)).toEqual(aSettings);
+        expect(await readSettings(control)).toEqual(bSettings);
+      } finally {
+        await context.clearCookies();
+        await context.addCookies(originalCookies);
+      }
+      await page.reload();
+      await expect(target).toBeVisible();
+      await target.fill("Synthetic same account edit");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByRole("status")).toHaveText("Settings saved.");
+      expect((await readSettings(another)).targetRole)
+        .toBe("Synthetic same account edit");
+      expect(await readSettings(control)).toEqual(bSettings);
+
+      // A new filtered read from the mounted Applications page still belongs
+      // to A after a silent cookie switch. B may load only after revalidation.
+      const initialRead = page.waitForResponse(response => response.url() === api + "/api/applications" &&
+        response.status() === 200);
+      await page.goto("/applications");
+      expect((await (await initialRead).request().allHeaders())["x-expected-user-id"] === aId).toBe(true);
+      const search = page.getByRole("textbox", { name: "Search applications" });
+      await expect(search).toBeVisible();
+      await search.fill("Synthetic account switch probe");
+      const isSearchRead = (response: Response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/applications" &&
+          url.searchParams.get("search") === "Synthetic account switch probe";
+      };
+      const savedCookies = await context.cookies();
+      try {
+        await context.clearCookies();
+        await context.addCookies(await control.cookies());
+        const rejectedRead = page.waitForResponse(response => isSearchRead(response) && response.status() === 403);
+        const revalidated = page.waitForResponse(response => response.url() === api + "/api/me" &&
+          response.status() === 200);
+        const acceptedRead = page.waitForResponse(response => isSearchRead(response) && response.status() === 200);
+        await page.getByRole("button", { name: "Search applications", exact: true }).click();
+        const rejected = await rejectedRead;
+        expect((await rejected.request().allHeaders())["x-expected-user-id"] === aId).toBe(true);
+        expect((await rejected.json()).code).toBe("AUTH_IDENTITY_MISMATCH");
+        expect((await (await revalidated).json()).id === bId).toBe(true);
+        expect((await (await acceptedRead).request().allHeaders())["x-expected-user-id"] === bId).toBe(true);
+        await page.getByRole("link", { name: "Settings", exact: true }).click();
+        await expect(page.getByLabel("Target role")).toHaveValue(bSettings.targetRole ?? "");
+      } finally {
+        await context.clearCookies();
+        await context.addCookies(savedCookies);
+      }
+      await page.goto("/forgot-password");
+      await expect(page.getByRole("heading", { name: "Reset password" })).toBeVisible();
+      await fillAuthFields(page, { "forgot-password-email": address });
+      await page.getByRole("button", { name: "Send reset link" }).click();
+      await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
+      const resetLink = await receiveMail("Reset your OfferTrack password", "password_reset");
+      let resetSubmissions = 0;
+      page.on("request", sent => {
+        if (sent.method() === "POST" && sent.url() === api + "/auth/password/reset") resetSubmissions++;
+      });
+      await page.evaluate(url => { window.location.assign(url); }, resetLink);
+      await expect(page.getByRole("heading", { name: "Choose a new password" })).toBeVisible();
+      expect(await page.evaluate(() => location.hash === "")).toBe(true);
+      expect(resetSubmissions).toBe(0);
+      const newPassword = "E2e-" + randomUUID() + "-2b";
+      await fillAuthFields(page, { "reset-password-new": newPassword, "reset-password-confirm": newPassword });
+      await page.getByRole("button", { name: "Reset password", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Password reset" })).toBeVisible();
+      expect(resetSubmissions).toBe(1);
+      const notice = await receiveMail("Your OfferTrack password changed");
+      expect(notice.includes(newPassword)).toBe(false);
+      for (const session of [context, another]) {
+        expect((await session.request.get(api + "/api/me")).status()).toBe(401);
+      }
+      expect((await control.request.get(api + "/api/me")).status()).toBe(200);
+      await anotherPage.reload();
+      await expect(anotherPage).toHaveURL(/\/login$/);
+      await controlPage.reload();
+      await expect(controlPage.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+      await page.evaluate(url => { window.location.assign(url); }, resetLink);
+      await expect(page.getByRole("heading", { name: "Choose a new password" })).toBeVisible();
+      await fillAuthFields(page, { "reset-password-new": newPassword, "reset-password-confirm": newPassword });
+      await page.getByRole("button", { name: "Reset password", exact: true }).click();
+      await expect(page.locator("form").getByRole("alert")).toBeVisible();
+      await page.goto("/login");
+      await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+      await fillAuthFields(page, { "login-email": address, "login-password": initialPassword });
+      const rejectedLogin = page.waitForResponse(response => response.url() === api + "/auth/login" && response.request().method() === "POST");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      expect((await rejectedLogin).status()).toBe(401);
+      await expect(page.locator("form").getByText("Please sign in again.", { exact: true })).toBeVisible();
+      await fillAuthFields(page, { "login-email": address, "login-password": newPassword });
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+    } finally {
+      await another.close();
+      await control.close();
+    }
+
   } finally {
     // Close before teardown can include auth form values in a failure snapshot.
     await context.close();

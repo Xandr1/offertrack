@@ -8,8 +8,6 @@ import java.time.OffsetDateTime;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -20,13 +18,12 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 10)
 public class AuthService {
-  private static final Logger log = LoggerFactory.getLogger(AuthService.class);
   private final UserRepository userRepository;
   private final PasswordService passwordService;
   private final AuthSessionService sessions;
   private final UserIdentityRepository identities;
   private final AuthTokenService authTokenService;
-  private final AuthEmailService authEmailService;
+  private final AuthMailOutbox outbox;
   private final Clock clock;
 
   public AuthService(
@@ -35,21 +32,21 @@ public class AuthService {
       AuthSessionService sessions,
       UserIdentityRepository identities,
       AuthTokenService authTokenService,
-      AuthEmailService authEmailService,
+      AuthMailOutbox outbox,
       Clock clock) {
     this.userRepository = userRepository;
     this.passwordService = passwordService;
     this.sessions = sessions;
     this.identities = identities;
     this.authTokenService = authTokenService;
-    this.authEmailService = authEmailService;
+    this.outbox = outbox;
     this.clock = clock;
   }
 
   public RegisterResponse register(RegisterRequest request) {
     String email = normalizeEmail(request.email());
     userRepository.insertPendingIfAbsent(email, OffsetDateTime.now(clock));
-    sendVerificationIfPending(email);
+    enqueueVerificationIfPending(email);
     return new RegisterResponse(true);
   }
 
@@ -83,6 +80,7 @@ public class AuthService {
       user = userRepository.claimUnverified(user.id(), displayName, now);
       sessions.revokeAllLocked(user.id(), SessionRevocationReason.OAUTH_ACCOUNT_CLAIM);
       authTokenService.consumeAllForUser(user.id());
+      outbox.cancelLinks(user.id());
     }
     if (!identities.linkGoogle(user.id(), identity.subject(), now))
       throw new AuthenticationRequiredException();
@@ -102,19 +100,20 @@ public class AuthService {
         userId, request.token(), AuthTokenPurpose.EMAIL_VERIFICATION, now);
     userRepository.completeRegistration(userId, passwordHash, request.name(), now);
     authTokenService.consumeAllForUser(userId);
+    outbox.cancelLinks(userId);
     return new VerifyEmailResponse(true);
   }
 
   public GenericSuccessResponse resendVerificationEmail(ResendVerificationRequest request) {
-    sendVerificationIfPending(normalizeEmail(request.email()));
+    enqueueVerificationIfPending(normalizeEmail(request.email()));
     return new GenericSuccessResponse(true);
   }
 
-  private void sendVerificationIfPending(String email) {
+  private void enqueueVerificationIfPending(String email) {
     userRepository
         .lockByEmail(email)
         .filter(this::isPendingRegistration)
-        .ifPresent(this::sendEmailVerification);
+        .ifPresent(user -> outbox.enqueue(user, AuthMailPurpose.EMAIL_VERIFICATION));
   }
 
   private boolean isPendingRegistration(User user) {
@@ -129,23 +128,26 @@ public class AuthService {
     userRepository
         .lockByEmail(normalizeEmail(request.email()))
         .filter(AuthService::canResetPassword)
-        .ifPresent(this::sendPasswordResetEmail);
+        .ifPresent(user -> outbox.enqueue(user, AuthMailPurpose.PASSWORD_RESET));
     return new GenericSuccessResponse(true);
   }
 
   public GenericSuccessResponse resetPassword(ResetPasswordRequest request) {
     UUID userId = authTokenService.findUser(request.token(), AuthTokenPurpose.PASSWORD_RESET);
     String passwordHash = passwordService.hash(request.newPassword());
-    userRepository
-        .lockById(userId)
-        .filter(AuthService::canResetPassword)
-        .orElseThrow(InvalidAuthTokenException::new);
+    User user =
+        userRepository
+            .lockById(userId)
+            .filter(AuthService::canResetPassword)
+            .orElseThrow(InvalidAuthTokenException::new);
     // Session locks precede recovery-token writes, consistently with Google claiming.
     sessions.revokeAllLocked(userId, SessionRevocationReason.PASSWORD_RESET);
     OffsetDateTime now = OffsetDateTime.now(clock);
     authTokenService.consumeToken(userId, request.token(), AuthTokenPurpose.PASSWORD_RESET, now);
     userRepository.updatePasswordHash(userId, passwordHash, now);
     authTokenService.consumeActivePasswordResetTokens(userId);
+    outbox.cancelLinks(userId);
+    outbox.enqueue(user, AuthMailPurpose.PASSWORD_CHANGED);
     return new GenericSuccessResponse(true);
   }
 
@@ -168,26 +170,6 @@ public class AuthService {
     if (!StringUtils.hasText(name)) return null;
     String normalized = name.trim();
     return normalized.substring(0, Math.min(normalized.length(), 255));
-  }
-
-  private void sendEmailVerification(User user) {
-    String token = authTokenService.createEmailVerificationToken(user.id());
-    try {
-      authEmailService.sendVerificationEmail(user, token);
-    } catch (RuntimeException exception) {
-      log.warn(
-          "email_verification_send_failed error_type={}", exception.getClass().getSimpleName());
-      throw new AuthServiceUnavailableException();
-    }
-  }
-
-  private void sendPasswordResetEmail(User user) {
-    String token = authTokenService.createPasswordResetToken(user.id());
-    try {
-      authEmailService.sendPasswordResetEmail(user, token);
-    } catch (RuntimeException exception) {
-      log.warn("password_reset_send_failed error_type={}", exception.getClass().getSimpleName());
-    }
   }
 
   public record AuthResult(SessionTokens tokens, AuthResponse response) {

@@ -385,8 +385,9 @@ def test_logs_fetch_failure_diagnostics(caplog) -> None:
     assert response.status_code == 502
     assert "reason=http_status_error" in caplog.text
     assert "status_code=403" in caplog.text
-    assert "content_type=text/html; charset=utf-8" in caplog.text
-    assert "redirect_target_host=jobs.example.com" in caplog.text
+    assert "content_type=text/html" in caplog.text
+    assert "redirect_target_host=hostname" in caplog.text
+    assert "jobs.example.com" not in caplog.text
     assert "redirect_count=2" in caplog.text
 
 
@@ -409,7 +410,8 @@ def test_logs_exclude_urls_paths_queries_ips_credentials_and_tokens(caplog) -> N
     response = _post_parse(client, job_url=sensitive_url)
 
     assert response.status_code == 502
-    assert "url_host=example.com" in caplog.text
+    assert "url_host=hostname" in caplog.text
+    assert "example.com" not in caplog.text
     assert "redirect_target_host=ip-literal" in caplog.text
     assert "redirect_count=1" in caplog.text
     for sensitive_value in (
@@ -453,7 +455,7 @@ def test_replaces_ambiguous_numeric_and_colon_hosts_for_logging() -> None:
     assert _safe_log_host("127.1") == "ip-literal"
     assert _safe_log_host("[::ffff:127.0.0.1]") == "ip-literal"
     assert _safe_log_host("jobs.example.com:443") == "ip-literal"
-    assert _safe_log_host("jobs.example.com") == "jobs.example.com"
+    assert _safe_log_host("jobs.example.com") == "hostname"
 
 
 def test_returns_page_not_readable_error_for_empty_page() -> None:

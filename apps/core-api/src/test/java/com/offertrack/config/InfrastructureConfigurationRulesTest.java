@@ -9,6 +9,40 @@ import org.springframework.mock.env.MockEnvironment;
 
 class InfrastructureConfigurationRulesTest {
   @Test
+  void protectedServerAndMailWorkerRejectNonliteralJavaMailTlsValues() {
+    var processor = new ProtectedConfigurationEnvironmentPostProcessor();
+    for (Class<?> source :
+        java.util.List.of(
+            com.offertrack.CoreApiApplication.class,
+            com.offertrack.runtime.AuthMailProcess.class)) {
+      for (String property :
+          java.util.List.of(
+              "mail.smtp.starttls.enable",
+              "mail.smtp.starttls.required",
+              "mail.smtp.ssl.checkserveridentity")) {
+        String key = "spring.mail.properties." + property;
+        for (String invalid : java.util.List.of(" true", "true ", "true\n", "\rtrue", "false")) {
+          var env = ProtectedConfigurationRulesTest.validEnvironment().withProperty(key, invalid);
+          env.setActiveProfiles("staging");
+          assertThatThrownBy(
+                  () ->
+                      processor.postProcessEnvironment(
+                          env, new org.springframework.boot.SpringApplication(source)))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining(key);
+        }
+        var env = ProtectedConfigurationRulesTest.validEnvironment().withProperty(key, "TrUe");
+        env.setActiveProfiles("staging");
+        assertThatCode(
+                () ->
+                    processor.postProcessEnvironment(
+                        env, new org.springframework.boot.SpringApplication(source)))
+            .doesNotThrowAnyException();
+      }
+    }
+  }
+
+  @Test
   void validatesInfrastructureIndependently() {
     ProtectedConfigurationSnapshot configuration =
         configuration(ProtectedConfigurationRulesTest.validEnvironment());

@@ -1,6 +1,9 @@
 package com.offertrack.config;
 
 import java.util.List;
+import java.util.Map;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.core.env.Environment;
 
 public record ProtectedConfigurationSnapshot(
@@ -8,12 +11,22 @@ public record ProtectedConfigurationSnapshot(
     String databaseUsername,
     String databasePassword,
     String serverPort,
+    String smtpProtocol,
+    String smtpJndiName,
     String smtpHost,
     String smtpPort,
     String smtpUsername,
     String smtpPassword,
     String smtpStarttlsEnabled,
     String smtpStarttlsRequired,
+    String smtpCheckServerIdentity,
+    String smtpTrust,
+    String smtpSocketFactory,
+    String smtpSocketFactoryClass,
+    String smtpSslSocketFactory,
+    String smtpSslSocketFactoryClass,
+    String smtpSslEnable,
+    String mailDebug,
     String smtpConnectionTimeout,
     String smtpReadTimeout,
     String smtpWriteTimeout,
@@ -46,6 +59,8 @@ public record ProtectedConfigurationSnapshot(
     String sessionMaxActive) {
   private static final List<String> RATE_LIMIT_POLICY_NAMES =
       List.of(
+          "auth-mail-request-email",
+          "auth-mail-request-ip",
           "login-email",
           "login-ip",
           "registration-email",
@@ -63,20 +78,34 @@ public record ProtectedConfigurationSnapshot(
           "ai-user-day");
 
   public static ProtectedConfigurationSnapshot from(Environment environment) {
+    Map<String, String> mailProperties =
+        Binder.get(environment)
+            .bind("spring.mail.properties", Bindable.mapOf(String.class, String.class))
+            .orElse(Map.of());
     return new ProtectedConfigurationSnapshot(
         environment.getProperty("spring.datasource.url"),
         environment.getProperty("spring.datasource.username"),
         environment.getProperty("spring.datasource.password"),
         environment.getProperty("server.port"),
+        environment.getProperty("spring.mail.protocol", "smtp"),
+        environment.getProperty("spring.mail.jndi-name"),
         environment.getProperty("spring.mail.host"),
         environment.getProperty("spring.mail.port"),
         environment.getProperty("spring.mail.username"),
         environment.getProperty("spring.mail.password"),
-        environment.getProperty("spring.mail.properties.mail.smtp.starttls.enable"),
-        environment.getProperty("spring.mail.properties.mail.smtp.starttls.required"),
-        environment.getProperty("spring.mail.properties.mail.smtp.connectiontimeout"),
-        environment.getProperty("spring.mail.properties.mail.smtp.timeout"),
-        environment.getProperty("spring.mail.properties.mail.smtp.writetimeout"),
+        mailProperties.get("mail.smtp.starttls.enable"),
+        mailProperties.get("mail.smtp.starttls.required"),
+        mailProperties.get("mail.smtp.ssl.checkserveridentity"),
+        mailProperties.get("mail.smtp.ssl.trust"),
+        mailProperties.get("mail.smtp.socketFactory"),
+        mailProperties.get("mail.smtp.socketFactory.class"),
+        mailProperties.get("mail.smtp.ssl.socketFactory"),
+        mailProperties.get("mail.smtp.ssl.socketFactory.class"),
+        mailProperties.get("mail.smtp.ssl.enable"),
+        mailProperties.get("mail.debug"),
+        mailProperties.get("mail.smtp.connectiontimeout"),
+        mailProperties.get("mail.smtp.timeout"),
+        mailProperties.get("mail.smtp.writetimeout"),
         environment.getProperty("app.mail.from"),
         environment.getProperty("spring.security.oauth2.client.registration.google.client-id"),
         environment.getProperty("spring.security.oauth2.client.registration.google.client-secret"),

@@ -97,7 +97,7 @@ is `/app/apps/web`. The runtime stage does not contain the builder dependency
 store.
 
 The same Core image supports `OFFERTRACK_RUN_MODE=server` (the default) and the
-one-shot `OFFERTRACK_RUN_MODE=migrate` path. The entrypoint and non-root user do
+one-shot `OFFERTRACK_RUN_MODE=migrate` and `OFFERTRACK_RUN_MODE=auth-mail` paths. The entrypoint and non-root user do
 not change between modes. Core server mode enables graceful shutdown. A shutdown
 phase defaults to 10 seconds via
 `SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE`; `PORT` overrides
@@ -116,6 +116,13 @@ Migration mode accepts only `OFFERTRACK_RUN_MODE=migrate`, `DATABASE_URL`,
 `DB_USER`, and `DB_PASSWORD`. It runs embedded Flyway migrations and exits,
 without starting Spring or an HTTP listener. `SPRING_FLYWAY_ENABLED` controls
 only automatic server-mode migration; direct migration mode ignores it.
+
+Auth-mail mode uses the identical image digest after the additive migration.
+It processes a bounded batch with runtime database credentials, SMTP, Web URL,
+and mail budget/HMAC configuration, then exits without starting HTTP or Flyway.
+Use a separate trigger and verify backlog and delivery before reopening traffic.
+The proposed Cloud Run Job and rollout details are in the
+[auth rollout runbook](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate).
 
 AI installs production dependencies into `/opt/venv` and copies only that
 virtual environment and application code into its runtime stage. The builder's
@@ -228,8 +235,8 @@ service continues to use `SERVER_PORT=18080`.
 - Staging publishes immutable Git-SHA tags and deploys resolved digests. Image
   signing, generated provenance attestations, and multi-platform publishing
   remain unimplemented; output is limited to `linux/amd64`.
-- SSRF DNS-rebinding defenses and refresh-token/server-side session work remain
-  deferred under their existing ADRs.
+- Application DNS pinning and session-aware authentication are implemented under
+  ADRs 0001 and 0002. Live egress and auth acceptance remain rollout gates.
 
 ## Container vulnerability policy
 

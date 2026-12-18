@@ -89,6 +89,7 @@ const renderController = () => {
   const hook = renderHook(
     () =>
       useApplicationsBoardController({
+          expectedUserId: "user-1",
         enabled: false,
         ...defaultBoardParams,
         onMutationError,
@@ -123,7 +124,7 @@ describe("useApplicationsBoardController", () => {
       columnStage: "applied",
       ...defaultBoardParams,
       offset: 20,
-    }));
+    }, "user-1"));
     await waitFor(() =>
       expect(
         queryClient
@@ -149,6 +150,7 @@ describe("useApplicationsBoardController", () => {
     const { rerender } = renderHook(
       ({ sort, direction }: { sort: "updatedAt" | "createdAt"; direction: "asc" | "desc" }) =>
         useApplicationsBoardController({
+          expectedUserId: "user-1",
           enabled: true,
           search: "acme",
           stage: null,
@@ -171,7 +173,7 @@ describe("useApplicationsBoardController", () => {
         stage: null,
         sort: "updatedAt",
         direction: "desc",
-      }),
+      }, "user-1"),
     );
 
     rerender({ sort: "createdAt", direction: "asc" });
@@ -182,7 +184,7 @@ describe("useApplicationsBoardController", () => {
         stage: null,
         sort: "createdAt",
         direction: "asc",
-      }),
+      }, "user-1"),
     );
     expect(
       queryClient.getQueryState(
@@ -261,7 +263,7 @@ describe("useApplicationsBoardController", () => {
       ).toBe("interviewing"),
     );
     await waitFor(() =>
-      expect(mockedUpdateStage).toHaveBeenCalledWith("app-1", "interviewing"),
+      expect(mockedUpdateStage).toHaveBeenCalledWith("app-1", "interviewing", "user-1"),
     );
 
     act(() =>
@@ -307,7 +309,7 @@ describe("useApplicationsBoardController", () => {
 
     expect(refreshSucceeded).toBe(false);
     expect(onMutationError).toHaveBeenCalledWith(expect.any(Error));
-    expect(mockedGetBoard).toHaveBeenCalledWith(defaultBoardParams);
+    expect(mockedGetBoard).toHaveBeenCalledWith(defaultBoardParams, "user-1");
     expect(
       queryClient.getQueryData<ApplicationBoard>(
         queryKeys.applications.board(defaultBoardParams),

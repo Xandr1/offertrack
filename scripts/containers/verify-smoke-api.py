@@ -70,7 +70,7 @@ def assert_cors(opener, base_url: str) -> None:
     preflight_headers = {
         "Origin": ALLOWED_ORIGIN,
         "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "content-type,x-xsrf-token",
+        "Access-Control-Request-Headers": "content-type,x-xsrf-token,x-expected-user-id",
     }
     status, headers, _ = request(
         opener,
@@ -93,7 +93,7 @@ def assert_cors(opener, base_url: str) -> None:
         for header in headers.get("Access-Control-Allow-Headers", "").split(",")
         if header.strip()
     }
-    assert allowed_headers == {"content-type", "x-xsrf-token"}
+    assert allowed_headers == {"content-type", "x-xsrf-token", "x-expected-user-id"}
 
     denied_headers = dict(preflight_headers)
     denied_headers["Origin"] = DENIED_ORIGIN
@@ -210,6 +210,7 @@ def before_restart(base_url: str, cookie_path: Path, id_path: Path) -> None:
     csrf_header, csrf_token = issue_csrf(opener, base_url, jar)
     mutation_headers = {
         csrf_header: csrf_token,
+        "X-Expected-User-Id": USER_ID,
         "Origin": ALLOWED_ORIGIN,
     }
 
@@ -234,7 +235,7 @@ def before_restart(base_url: str, cookie_path: Path, id_path: Path) -> None:
         base_url,
         "/api/applications",
         method="POST",
-        headers={create_header: create_token, "Origin": ALLOWED_ORIGIN},
+        headers={create_header: create_token, "X-Expected-User-Id": USER_ID, "Origin": ALLOWED_ORIGIN},
         body=APPLICATION,
     )
     created = json_body(payload)
@@ -250,7 +251,8 @@ def before_restart(base_url: str, cookie_path: Path, id_path: Path) -> None:
     assert_application(application, application_id)
 
     status, _, payload = request(
-        opener, base_url, f"/api/applications/{application_id}"
+        opener, base_url, f"/api/applications/{application_id}",
+        headers={"X-Expected-User-Id": USER_ID},
     )
     assert status == 200
     assert_application(json_body(payload), application_id)
@@ -269,7 +271,8 @@ def after_restart(base_url: str, cookie_path: Path, id_path: Path) -> None:
     assert application_id
 
     status, _, payload = request(
-        opener, base_url, f"/api/applications/{application_id}"
+        opener, base_url, f"/api/applications/{application_id}",
+        headers={"X-Expected-User-Id": USER_ID},
     )
     assert status == 200
     assert_application(json_body(payload), application_id)

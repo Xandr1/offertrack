@@ -110,6 +110,7 @@ class OpenAiDraftExtractor:
         try:
             response = self.client.responses.parse(
                 model=self.settings.openai_model,
+                store=False,
                 input=[
                     {"role": "system", "content": SYSTEM_PROMPT.strip()},
                     {"role": "user", "content": job_text},

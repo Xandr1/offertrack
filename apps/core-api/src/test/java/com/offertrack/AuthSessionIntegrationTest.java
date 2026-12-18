@@ -3,10 +3,7 @@ package com.offertrack;
 import static com.offertrack.jooq.generated.tables.AuthSessions.AUTH_SESSIONS;
 import static com.offertrack.jooq.generated.tables.UserAuthTokens.USER_AUTH_TOKENS;
 import static org.assertj.core.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -221,7 +218,15 @@ class AuthSessionIntegrationTest {
       var results = raceInUserLockOrder(pending, resend, complete);
       assertThat(results.first().ok()).isTrue();
       assertThat(results.second()).isTrue();
-      verify(mail).sendVerificationEmail(eq(pending), any());
+      verifyNoInteractions(mail);
+      assertThat(
+              dsl.fetchCount(
+                  com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX,
+                  com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX.USER_ID.eq(
+                      pending.id()),
+                  com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX.STATE.eq(
+                      "CANCELLED")))
+          .isEqualTo(1);
     }
     assertThat(unconsumedRecoveryLinks(pending.id())).isZero();
     var login = auth.login(new LoginRequest(pending.email(), verification.newPassword()));
@@ -598,11 +603,28 @@ class AuthSessionIntegrationTest {
         .andExpect(cookie().maxAge("refresh_token", 0));
     assertThat(sessions.refresh(first.refreshToken())).isEmpty();
     mvc.perform(get("/api/me").cookie(access(second))).andExpect(status().isOk());
-    var third = google("subject", "owner@example.com").tokens();
-    mvc.perform(post("/auth/logout-all").with(csrf()).cookie(access(second), refresh(second)))
+    var thirdLogin = google("subject", "owner@example.com");
+    var third = thirdLogin.tokens();
+    var control = google("control-subject", "control@example.com").tokens();
+    mvc.perform(
+            post("/auth/logout-all")
+                .with(csrf())
+                .cookie(access(control), refresh(control))
+                .header("X-Expected-User-Id", thirdLogin.response().user().id().toString()))
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.code").value("AUTH_IDENTITY_MISMATCH"));
+    mvc.perform(get("/api/me").cookie(access(control))).andExpect(status().isOk());
+    mvc.perform(get("/api/me").cookie(access(second))).andExpect(status().isOk());
+    mvc.perform(get("/api/me").cookie(access(third))).andExpect(status().isOk());
+    mvc.perform(
+            post("/auth/logout-all")
+                .with(csrf())
+                .cookie(access(second), refresh(second))
+                .header("X-Expected-User-Id", thirdLogin.response().user().id().toString()))
         .andExpect(status().isNoContent());
     assertThat(sessions.refresh(third.refreshToken())).isEmpty();
     mvc.perform(get("/api/me").cookie(access(third))).andExpect(status().isUnauthorized());
+    mvc.perform(get("/api/me").cookie(access(control))).andExpect(status().isOk());
   }
 
   @Test

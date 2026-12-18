@@ -14,7 +14,19 @@ public final class ProtectedConfigurationEnvironmentPostProcessor
   public void postProcessEnvironment(
       ConfigurableEnvironment environment, SpringApplication application) {
     if (ProtectedProfiles.isProtected(environment)) {
-      ProtectedConfigurationRules.validate(ProtectedConfigurationSnapshot.from(environment));
+      var snapshot = ProtectedConfigurationSnapshot.from(environment);
+      if (application.getAllSources().contains(com.offertrack.runtime.AuthMailProcess.class)) {
+        InfrastructureConfigurationRules.validateDatabase(snapshot);
+        InfrastructureConfigurationRules.validateMail(snapshot);
+        WebSecurityConfigurationRules.validateWebUrl(snapshot);
+        ConfigurationRuleSupport.requireSecret(
+            snapshot.rateLimitKeySecret(),
+            "app.rate-limit.key-secret",
+            32,
+            com.offertrack.ratelimit.RateLimitProperties.LOCAL_KEY_SECRET);
+      } else {
+        ProtectedConfigurationRules.validate(snapshot);
+      }
     }
   }
 

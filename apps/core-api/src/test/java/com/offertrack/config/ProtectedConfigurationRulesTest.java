@@ -491,6 +491,36 @@ class ProtectedConfigurationRulesTest {
         .hasMessageContaining("app.rate-limit.fail-open");
   }
 
+  @Test
+  void rejectsMailHostnameBypassAndUnboundedTransportTimeouts() {
+    for (var entry :
+        java.util.Map.of(
+                "spring.mail.properties.mail.smtp.ssl.checkserveridentity", "false",
+                "spring.mail.properties.mail.smtp.ssl.trust", "*",
+                "spring.mail.properties.mail.smtp.ssl.socketFactory.class", "custom.Factory",
+                "spring.mail.properties.mail.smtp.timeout", "10s",
+                "spring.mail.protocol", "smtps")
+            .entrySet()) {
+      var environment = validEnvironment().withProperty(entry.getKey(), entry.getValue());
+      assertThatThrownBy(
+              () ->
+                  ProtectedConfigurationRules.validate(
+                      ProtectedConfigurationSnapshot.from(environment)))
+          .hasMessageContaining(entry.getKey());
+    }
+  }
+
+  @Test
+  void rejectsBracketBoundJavaMailTrustOverride() {
+    var environment =
+        validEnvironment().withProperty("spring.mail.properties[mail.smtp.ssl.trust]", "*");
+    assertThatThrownBy(
+            () ->
+                ProtectedConfigurationRules.validate(
+                    ProtectedConfigurationSnapshot.from(environment)))
+        .hasMessageContaining("spring.mail.properties.mail.smtp.ssl.trust");
+  }
+
   private static ProtectedConfigurationSnapshot validConfiguration() {
     return ProtectedConfigurationSnapshot.from(validEnvironment());
   }
@@ -510,9 +540,10 @@ class ProtectedConfigurationRulesTest {
             .withProperty("spring.mail.password", "smtp-password")
             .withProperty("spring.mail.properties.mail.smtp.starttls.enable", "true")
             .withProperty("spring.mail.properties.mail.smtp.starttls.required", "true")
-            .withProperty("spring.mail.properties.mail.smtp.connectiontimeout", "5s")
-            .withProperty("spring.mail.properties.mail.smtp.timeout", "10s")
-            .withProperty("spring.mail.properties.mail.smtp.writetimeout", "10s")
+            .withProperty("spring.mail.properties.mail.smtp.ssl.checkserveridentity", "true")
+            .withProperty("spring.mail.properties.mail.smtp.connectiontimeout", "5000")
+            .withProperty("spring.mail.properties.mail.smtp.timeout", "10000")
+            .withProperty("spring.mail.properties.mail.smtp.writetimeout", "10000")
             .withProperty("app.mail.from", "no-reply@example.com")
             .withProperty(
                 "spring.security.oauth2.client.registration.google.client-id", "google-client-id")
@@ -553,6 +584,8 @@ class ProtectedConfigurationRulesTest {
 
     for (String policy :
         new String[] {
+          "auth-mail-request-email",
+          "auth-mail-request-ip",
           "login-email",
           "login-ip",
           "registration-email",

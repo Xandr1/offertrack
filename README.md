@@ -72,6 +72,11 @@ Start the Web application in another terminal:
 pnpm run dev:web
 ```
 
+For delivery to local Mailpit, both `pnpm run dev` and `pnpm run dev:api`
+start the packaged auth-mail worker alongside Core using the same local
+database and mail environment. The loop invokes the bounded one-shot process
+independently of HTTP traffic, and terminates with Core's development shell.
+
 Local services:
 
 - Web: http://localhost:3000
