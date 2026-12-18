@@ -63,11 +63,68 @@ class FlywayMigrationRunnerTest {
     assertThat(firstHistory)
         .contains("V1__create_users.sql", "V9__dashboard", "V10__create_rate_limit_counters.sql");
     assertThat(firstSchema)
-        .contains("users|table", "job_applications|table", "rate_limit_counters|table");
+        .contains(
+            "users|table",
+            "job_applications|table",
+            "rate_limit_counters|table",
+            "auth_mail_outbox|table");
     assertThat(second.successful()).isTrue();
     assertThat(second.migrationsExecuted()).isZero();
     assertThat(secondHistory).isEqualTo(firstHistory);
     assertThat(secondSchema).isEqualTo(firstSchema);
+  }
+
+  @Test
+  void upgradeFromV13PreservesUsableRecoveryLinksAndSessions() {
+    org.flywaydb.core.Flyway.configure()
+        .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+        .target("13")
+        .load()
+        .migrate();
+    var source =
+        new org.springframework.jdbc.datasource.DriverManagerDataSource(
+            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    var manager = new org.springframework.jdbc.datasource.DataSourceTransactionManager(source);
+    var dsl =
+        org.jooq.impl.DSL.using(
+            new org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy(source),
+            org.jooq.SQLDialect.POSTGRES);
+    var users = new com.offertrack.users.UserRepository(dsl);
+    var clock = java.time.Clock.systemUTC();
+    var jwtProperties = new com.offertrack.auth.JwtProperties();
+    jwtProperties.setSecret("synthetic-migration-signing-key-with-adequate-length");
+    var jwt = new com.offertrack.auth.JwtService(jwtProperties, clock);
+    var tokens =
+        new com.offertrack.auth.AuthTokenService(
+            new com.offertrack.auth.UserAuthTokenRepository(dsl), clock);
+    var sessions =
+        new com.offertrack.auth.AuthSessionService(
+            new com.offertrack.auth.AuthSessionRepository(dsl),
+            users,
+            new com.offertrack.auth.SessionProperties(),
+            jwt,
+            clock,
+            manager);
+    var transaction = new org.springframework.transaction.support.TransactionTemplate(manager);
+    var user = users.createUser("upgrade@example.invalid", "synthetic-hash", "Upgrade fixture");
+    users.markEmailVerified(user.id(), java.time.OffsetDateTime.now(clock));
+    var existingSession =
+        transaction.execute(
+            status -> {
+              users.lockById(user.id());
+              return sessions.create(user.id());
+            });
+    String existingReset = tokens.createPasswordResetToken(user.id());
+    var runner = new FlywayMigrationRunner();
+    var first = runner.run(configuration());
+    assertThat(first.successful()).isTrue();
+    assertThat(first.migrationsExecuted()).isEqualTo(1);
+    assertThat(runner.run(configuration()).migrationsExecuted()).isZero();
+    assertThat(sessions.authenticates(jwt.verify(existingSession.accessToken()).orElseThrow()))
+        .isTrue();
+    assertThat(sessions.refresh(existingSession.refreshToken()).isPresent()).isTrue();
+    assertThat(tokens.findUser(existingReset, com.offertrack.auth.AuthTokenPurpose.PASSWORD_RESET))
+        .isEqualTo(user.id());
   }
 
   @Test
@@ -200,7 +257,7 @@ class FlywayMigrationRunnerTest {
         select table_name, 'table'
         from information_schema.tables
         where table_schema = 'public'
-          and table_name in ('users', 'job_applications', 'application_interviews', 'rate_limit_counters')
+          and table_name in ('users', 'job_applications', 'application_interviews', 'rate_limit_counters', 'auth_mail_outbox')
         order by table_name
         """);
   }
