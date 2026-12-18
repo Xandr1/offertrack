@@ -235,8 +235,8 @@ service continues to use `SERVER_PORT=18080`.
 - Staging publishes immutable Git-SHA tags and deploys resolved digests. Image
   signing, generated provenance attestations, and multi-platform publishing
   remain unimplemented; output is limited to `linux/amd64`.
-- SSRF DNS-rebinding defenses and refresh-token/server-side session work remain
-  deferred under their existing ADRs.
+- Application DNS pinning and session-aware authentication are implemented under
+  ADRs 0001 and 0002. Live egress and auth acceptance remain rollout gates.
 
 ## Container vulnerability policy
 

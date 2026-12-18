@@ -1073,6 +1073,139 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
+  void expiredAttemptCannotCancelRecoverableIntentAfterSmtpAcceptance() throws Exception {
+    User user = createVerifiedUser("lease-fence@example.com");
+    String old = authTokenService.createPasswordResetToken(user.id());
+    authService.forgotPassword(new com.offertrack.auth.dto.ForgotPasswordRequest(user.email()));
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var stale = new java.util.concurrent.atomic.AtomicReference<String>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              stale.set(extractToken(invocation.getArgument(0)));
+              entered.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var delivery = pool.submit(dispatcher::dispatchOne);
+      try {
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        dsl.execute(
+            "update auth_mail_outbox set lease_until = now() - interval '1 second' where state = 'CLAIMED'");
+      } finally {
+        release.countDown();
+      }
+      assertThat(delivery.get(10, TimeUnit.SECONDS)).isTrue();
+    }
+    expectInvalidPasswordResetToken(stale.get());
+    assertThat(authTokenService.findUser(old, AuthTokenPurpose.PASSWORD_RESET))
+        .isEqualTo(user.id());
+    reset(mailSender);
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    String recovered = extractToken(captureOnlyMessage());
+    expectInvalidPasswordResetToken(old);
+    expectInvalidPasswordResetToken(stale.get());
+    resetPasswordViaApi(recovered, NEW_PASSWORD);
+  }
+
+  @Test
+  void staleAcceptanceCannotOverwriteNewerWorkerCompletion() throws Exception {
+    User user = createVerifiedUser("out-of-order@example.com");
+    String old = authTokenService.createPasswordResetToken(user.id());
+    authService.forgotPassword(new com.offertrack.auth.dto.ForgotPasswordRequest(user.email()));
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var attempts = new java.util.concurrent.atomic.AtomicInteger();
+    var stale = new java.util.concurrent.atomic.AtomicReference<String>();
+    var newer = new java.util.concurrent.atomic.AtomicReference<String>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              String token = extractToken(invocation.getArgument(0));
+              if (attempts.incrementAndGet() == 1) {
+                stale.set(token);
+                entered.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              } else {
+                newer.set(token);
+              }
+              return null;
+            })
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var delivery = pool.submit(dispatcher::dispatchOne);
+      try {
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        dsl.execute(
+            "update auth_mail_outbox set lease_until = now() - interval '1 second' where state = 'CLAIMED'");
+        assertThat(dispatcher.dispatchOne()).isTrue();
+      } finally {
+        release.countDown();
+      }
+      assertThat(delivery.get(10, TimeUnit.SECONDS)).isTrue();
+    }
+    expectInvalidPasswordResetToken(old);
+    expectInvalidPasswordResetToken(stale.get());
+    resetPasswordViaApi(newer.get(), NEW_PASSWORD);
+    assertThat(countActivePasswordResetTokens(user.id())).isZero();
+  }
+
+  @Test
+  void failedSecurityNoticeCannotUndoCommittedPasswordChange() throws Exception {
+    User user = createVerifiedUser("notice-failure@example.com");
+    String token = authTokenService.createPasswordResetToken(user.id());
+    resetPasswordViaApi(token, NEW_PASSWORD);
+    verifyNoInteractions(mailSender);
+    doThrow(new MailSendException("synthetic notice failure"))
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    assertThat(dispatcher.dispatchOne()).isTrue();
+    expectInvalidPasswordResetToken(token);
+    assertThat(countActivePasswordResetTokens(user.id())).isZero();
+    assertThat(
+            passwordService.matches(
+                NEW_PASSWORD, userRepository.findById(user.id()).orElseThrow().passwordHash()))
+        .isTrue();
+  }
+
+  @Test
+  void claimedVerificationCannotActivateAfterGoogleClaimsPendingAccount() throws Exception {
+    String address = "claim-during-mail@example.com";
+    startRegistration(address);
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var candidate = new java.util.concurrent.atomic.AtomicReference<String>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              candidate.set(extractToken(invocation.getArgument(0)));
+              entered.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(mailSender)
+        .send(any(SimpleMailMessage.class));
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var delivery = pool.submit(dispatcher::dispatchOne);
+      try {
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        authService.loginWithGoogle(
+            new GoogleIdentity("claimed-during-delivery", address, null, true, "example.com"));
+      } finally {
+        release.countDown();
+      }
+      assertThat(delivery.get(10, TimeUnit.SECONDS)).isTrue();
+    }
+    expectInvalidToken(candidate.get());
+    var user = userRepository.findByEmail(address).orElseThrow();
+    assertThat(user.emailVerifiedAt()).isNotNull();
+    assertThat(user.passwordHash()).isNull();
+    assertThat(countUnconsumedTokens(user.id())).isZero();
+  }
+
+  @Test
   void oldResetWinsWhileSmtpWaitsAndCandidateCannotActivate() throws Exception {
     User user = createVerifiedUser("acceptance-race@example.com");
     String old = authTokenService.createPasswordResetToken(user.id());

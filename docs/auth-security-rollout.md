@@ -64,8 +64,8 @@ The cutover requires a maintenance window and reauthentication. Follow
 5. Confirm serving revisions, immutable digests, migration success, and matching
    Web/Core/sender configuration. Before reopening, the separate mail trigger
    must be operational under an approved rollout, with backlog checks and
-   controlled end-to-end delivery. Web's public API URL is compiled into its image;
-   changing runtime environment alone is insufficient. Run staging smoke while
+   controlled end-to-end delivery. Web's public API URL is compiled into its image,
+   so a runtime environment change alone is insufficient. Run staging smoke while
    maintenance remains active.
 6. Review and apply the Terraform plan setting
    `auth_maintenance_enabled=false`. Confirm normal routes reopen, then
@@ -203,8 +203,7 @@ alone cannot add an OfferTrack password.
 The additive V14 outbox holds the user reference, purpose, address HMAC, deadline,
 attempt, due time, lease and outcome. It holds no message body, address copy,
 URL or bearer. Pending and claimed work coalesces per user and purpose without
-extending the original deadline. Verification keeps multiple accepted links;
-reset keeps one active link. User locks serialize activation, completion,
+extending the original deadline. Verification keeps multiple accepted links. Password recovery keeps one active reset link. User locks serialize activation, completion,
 Google claims and credential changes. A password change cancels obsolete link
 work and commits its notice independently of SMTP success.
 
@@ -226,11 +225,11 @@ Request a fresh link if the received link fails. An expired lease can produce
 a duplicate message with a different token. A committed completion is durable
 and is excluded from further claims. Exactly-once delivery is impossible.
 
-**Proposal awaiting approval:** schedule an independent Cloud Run Job using
+A proposed independent Cloud Run Job awaits approval. Schedule it using
 [Cloud Scheduler](https://docs.cloud.google.com/run/docs/execute/jobs-on-schedule)
 with the same compatible immutable Core digest. Begin with a one-minute cadence
 and measure idle job/startup and database costs as well as oldest-due latency.
-Overlap is fenced by attempt IDs and leases; scheduler retries may create
+Attempt IDs and leases fence overlapping executions. Scheduler retries may create
 overlapping executions. The scheduler identity needs invocation permission on
 that job alone. The sender uses a runtime database role with only required
 table access, SMTP and rate-limit HMAC secret references, trusted Web URL and
@@ -240,7 +239,7 @@ this change.
 During maintenance stop incompatible producers and consumers before changing
 digests. Preserve queued work, hashes, consumed links and session revocations.
 When OFF or maintenance requires suspension, pause the proposed scheduler and
-stop incompatible executions; resume only once the database and matching Core
+stop incompatible executions. Resume once the database and matching Core
 and sender are ready. Verify a working trigger, backlog count, oldest-due age,
 failure and expired-lease categories and controlled delivery before user traffic.
 If any gate fails, retain maintenance and roll forward or use a tested compatible
@@ -249,7 +248,9 @@ session-aware release. No destructive cleanup or backup restore is part of rollo
 Use only authorized test recipients for real-browser, Google, SMTP/TLS,
 SPF/DKIM/DMARC, bounce and link-rewriting checks. Verify sanitized log sinks
 including edge, Core, SQL, SMTP, AI, Web and retained CI artifacts for identifiers,
-link fragments, credentials, bind values and vacancy contents. Review account
+link fragments, credentials, bind values and vacancy contents. Review private
+no-store responses, exact credentialed CORS, frame denial, referrer policy and
+edge HSTS in real browsers. CSP changes require separate compatibility testing. Review account
 deletion and database backup retention separately before destructive changes.
 
 ## Google ownership and password policy cutover

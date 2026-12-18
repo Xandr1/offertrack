@@ -148,12 +148,12 @@ Auth-mail mode is a separate one-shot process using the same image. Supply the
 database runtime credentials, `SMTP_HOST`, `SMTP_PORT`, paired optional SMTP
 credentials, `MAIL_FROM`, `APP_WEB_URL`, `RATE_LIMIT_KEY_SECRET` (the same
 value as Core), and protected STARTTLS properties. It initializes only mail
-and PostgreSQL dependencies; no HTTP listener or automatic migration runs.
+and PostgreSQL dependencies. HTTP and automatic migration are disabled in this mode.
 Use the runtime DML role after V14 has been migrated. Empty queue and durable
-message outcomes exit zero; configuration, database and fatal failures exit
+message outcomes exit zero. Configuration, database and fatal failures exit
 nonzero. See the [auth rollout runbook](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate)
 for scheduling prerequisites. Rotating the HMAC key invalidates queued address
-bindings; coordinate this with the sender and request new links if needed.
+bindings. Coordinate this change with the sender and request new links if needed.
 
 Keep `SERVER_FORWARD_HEADERS_STRATEGY=none` unless the API is behind a trusted
 ingress that strips client-supplied forwarded headers and supplies its own.
@@ -185,7 +185,9 @@ for every SMTP connection, including an anonymous relay. The JavaMail transport
 must validate the certificate chain and server hostname. Trust-all, custom
 socket factory overrides, JNDI mail sessions and plaintext fallback are rejected. SMTP username/password checks remain conditional: both may be
 absent, but providing only one fails startup. Local Mailpit defaults remain
-non-TLS unless explicitly configured.
+non-TLS unless explicitly configured. Connection, read and write timeouts accept
+positive integer milliseconds up to 30000 in protected profiles, with defaults
+of 5000, 10000 and 10000 respectively.
 
 ## CSRF contract
 
@@ -259,7 +261,7 @@ These are launch defaults, independent of provider quotas and AI limits.
 The AI extractor requests `store=False` on Responses API calls and submits only
 bounded readable vacancy text, the extraction instructions and schema. Readable
 text can itself contain identifying or sensitive material. Provider abuse
-monitoring and approved retention controls remain separate; this request
+monitoring and approved retention controls determine further retention. This request
 parameter alone cannot establish zero retention. See
 [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data).
 

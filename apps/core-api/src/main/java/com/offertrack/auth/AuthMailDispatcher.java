@@ -93,6 +93,7 @@ public class AuthMailDispatcher {
     var current = outbox.lockAttempt(claim);
     if (current == null) return null;
     OffsetDateTime now = OffsetDateTime.now(clock);
+    if (!current.getLeaseUntil().isAfter(now)) return null;
     AuthMailPurpose purpose = AuthMailPurpose.valueOf(current.getPurpose());
     if (!eligible(current, user, purpose, now)) {
       outbox.cancel(current, "obsolete_or_expired", now);
@@ -104,6 +105,7 @@ public class AuthMailDispatcher {
     }
     long delay = budget.reserve(user.email(), purpose == AuthMailPurpose.PASSWORD_CHANGED);
     now = OffsetDateTime.now(clock);
+    if (!current.getLeaseUntil().isAfter(now)) return null;
     if (!eligible(current, user, purpose, now)) {
       outbox.cancel(current, "obsolete_or_expired", now);
       return null;
@@ -122,6 +124,7 @@ public class AuthMailDispatcher {
     var current = outbox.lockAttempt(claim);
     if (current == null) return false;
     OffsetDateTime now = OffsetDateTime.now(clock);
+    if (!current.getLeaseUntil().isAfter(now)) return false;
     if (!eligible(current, user, prepared.purpose(), now)) {
       outbox.cancel(current, "obsolete_or_expired", now);
       return false;
@@ -150,7 +153,6 @@ public class AuthMailDispatcher {
   private boolean eligible(
       AuthMailOutboxRecord current, User user, AuthMailPurpose purpose, OffsetDateTime now) {
     if (user == null
-        || !current.getLeaseUntil().isAfter(now)
         || !current.getExpiresAt().isAfter(now)
         || !current.getAddressBinding().equals(outbox.binding(user, purpose))) return false;
     return switch (purpose) {
