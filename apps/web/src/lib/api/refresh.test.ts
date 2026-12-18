@@ -14,6 +14,7 @@ beforeEach(() => {
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
     locks: { request: (_name: string, _options: unknown, work: () => Promise<unknown>) => work() },
   } });
+  emitAuthEvent("signed-out");
   emitAuthEvent("signed-in");
 });
 

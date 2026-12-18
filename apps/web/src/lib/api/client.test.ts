@@ -31,6 +31,7 @@ describe("API client CSRF handling", () => {
   beforeEach(() => {
     fetchMock.mockReset();
     clearCsrfToken();
+    emitAuthEvent("signed-out");
     emitAuthEvent("signed-in");
   });
 
@@ -63,6 +64,30 @@ describe("API client CSRF handling", () => {
     rejectOld(jsonResponse({ code: "CSRF_INVALID" }, 403));
     await expect(pending).rejects.toMatchObject({ status: 401 });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks the principal before replay even when an account-switch event has not arrived", async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+      locks: { request: async (_name: string, _options: unknown, work: () => Promise<unknown>) => work() },
+    } });
+    try {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ id: "owner-a" }))
+        .mockResolvedValueOnce(jsonResponse({ token: "old-token", headerName: "X-XSRF-TOKEN" }))
+        .mockResolvedValueOnce(jsonResponse({ code: "CSRF_INVALID" }, 403))
+        .mockResolvedValueOnce(jsonResponse({ id: "owner-b" }));
+      await request("/api/me", z.object({ id: z.string() }));
+      await expect(request("/api/applications", z.unknown(), {
+        method: "POST", body: JSON.stringify({ marker: "private application A" }),
+      })).rejects.toMatchObject({ name: "AuthIdentityChangedError", status: 401 });
+      expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        "/api/me", "/auth/csrf", "/api/applications", "/api/me",
+      ]);
+    } finally {
+      if (original) Object.defineProperty(globalThis, "navigator", original);
+      else Reflect.deleteProperty(globalThis, "navigator");
+    }
   });
 
   it("does not fetch or send a CSRF token for GET", async () => {

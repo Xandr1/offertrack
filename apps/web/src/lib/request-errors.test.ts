@@ -1,4 +1,5 @@
 import { ApiError, NetworkError } from "@/lib/api";
+import { AuthIdentityChangedError } from "@/lib/api/errors";
 import { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./query-keys";
 import {
@@ -25,6 +26,17 @@ describe("request-errors", () => {
     ).toBe(false);
     expect(isAuthError(new ApiError(500, ""))).toBe(false);
     expect(isAuthError(new Error("boom"))).toBe(false);
+  });
+
+  it("does not redirect a new identity for a late error from the previous identity", async () => {
+    const error = new AuthIdentityChangedError();
+    const router = { replace: jest.fn() };
+    const cache = new QueryClient();
+    cache.setQueryData(queryKeys.authMe, { id: "current-user" });
+    expect(isAuthError(error)).toBe(false);
+    await expect(redirectToLoginIfProtectedRoute(error, router, cache)).resolves.toBe(false);
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(cache.getQueryData(queryKeys.authMe)).toEqual({ id: "current-user" });
   });
 
   it("detects email verification errors", () => {

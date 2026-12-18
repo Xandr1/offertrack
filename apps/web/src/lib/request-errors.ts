@@ -5,6 +5,7 @@ import {
   getErrorMessage,
   hasApiErrorCode,
 } from "@/lib/api";
+import { AuthIdentityChangedError } from "@/lib/api/errors";
 import type { QueryClient } from "@tanstack/react-query";
 import { clearAuthSessionQueries } from "@/lib/auth-session-cache";
 
@@ -15,7 +16,7 @@ type ResolvedRequestError = {
 
 export const isAuthError = (error: unknown): error is ApiError => {
   return (
-    error instanceof ApiError &&
+    error instanceof ApiError && !(error instanceof AuthIdentityChangedError) &&
     (error.status === 401 ||
       (error.status === 403 && !isEmailNotVerifiedError(error)))
   );
@@ -32,7 +33,7 @@ export const getRequestErrorMessage = (error: unknown): string => {
 export const shouldRedirectToLoginAfterError = async (
   requestError: unknown,
 ): Promise<boolean> => {
-  if (!(requestError instanceof ApiError)) {
+  if (!(requestError instanceof ApiError) || requestError instanceof AuthIdentityChangedError) {
     return false;
   }
 
