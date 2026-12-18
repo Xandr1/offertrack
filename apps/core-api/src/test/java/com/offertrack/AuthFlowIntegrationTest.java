@@ -37,6 +37,7 @@ import com.offertrack.users.UserRepository;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -63,6 +64,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.databind.json.JsonMapper;
 
 @SpringBootTest(properties = "management.health.mail.enabled=false")
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
@@ -73,6 +75,7 @@ class AuthFlowIntegrationTest {
   private static final Pattern EMAIL_TOKEN_PATTERN = Pattern.compile("token=([A-Za-z0-9_-]+)");
 
   @Autowired private MockMvc mockMvc;
+  @Autowired private JsonMapper mapper;
   @Autowired private UserRepository userRepository;
   @MockitoSpyBean private PasswordService passwordService;
   @Autowired private AuthTokenService authTokenService;
@@ -401,6 +404,75 @@ class AuthFlowIntegrationTest {
       }
       reset(mailSender);
     }
+  }
+
+  @Test
+  void bothNewPasswordEndpointsRejectLineBreaksAndLeaveLinksUsable() throws Exception {
+    var pending = registerViaApi("line-break-verification@example.com");
+    var existing = createVerifiedUser("line-break-reset@example.com");
+    String resetToken = authTokenService.createPasswordResetToken(existing.id());
+    org.mockito.Mockito.clearInvocations(passwordService, rateLimitGuard);
+
+    for (String lineBreak : List.of("\r", "\n", "\r\n")) {
+      String rejected = "synthetic" + lineBreak + " passphrase";
+      for (String path : List.of("/auth/email/verify", "/auth/password/reset")) {
+        String token = path.endsWith("verify") ? pending.token() : resetToken;
+        mockMvc
+            .perform(
+                post(path)
+                    .with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(
+                        mapper.writeValueAsString(Map.of("token", token, "newPassword", rejected))))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+            .andExpect(
+                jsonPath("$.fieldErrors[?(@.field == 'newPassword')].message")
+                    .value(hasItem("Password must not contain line breaks")));
+      }
+    }
+
+    verifyNoInteractions(rateLimitGuard, passwordService);
+    assertThat(countUnconsumedTokens(pending.userId())).isEqualTo(1);
+    assertThat(userRepository.findById(pending.userId()).orElseThrow().passwordHash()).isNull();
+    assertThat(countActivePasswordResetTokens(existing.id())).isEqualTo(1);
+    assertThat(
+            userRepository
+                .findById(existing.id())
+                .orElseThrow()
+                .passwordHash()
+                .equals(existing.passwordHash()))
+        .isTrue();
+
+    String accepted = " a round trip passphrase 😀 ";
+    mockMvc
+        .perform(verificationRequest(pending.token(), accepted).with(csrf()))
+        .andExpect(status().isOk());
+    resetPasswordViaApi(resetToken, accepted);
+    for (UUID id : List.of(pending.userId(), existing.id())) {
+      assertThat(
+              passwordService.matches(
+                  accepted, userRepository.findById(id).orElseThrow().passwordHash()))
+          .isTrue();
+    }
+  }
+
+  @Test
+  void legacyLoginRetainsEmbeddedLineBreaks() throws Exception {
+    String legacyPassword = "legacy\r\npassword";
+    var user =
+        userRepository.createUser(
+            "legacy-line-break@example.com", passwordService.hash(legacyPassword), null);
+    userRepository.markEmailVerified(user.id(), OffsetDateTime.now());
+    mockMvc
+        .perform(
+            post("/auth/login")
+                .with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(
+                    mapper.writeValueAsString(
+                        Map.of("email", user.email(), "password", legacyPassword))))
+        .andExpect(status().isOk());
   }
 
   @Test

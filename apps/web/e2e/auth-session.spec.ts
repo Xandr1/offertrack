@@ -120,30 +120,43 @@ test("logout-all invalidates another browser session and missing refresh leads t
 });
 
 for (const reset of [false, true]) {
-  test(`${reset ? "password reset" : "registration completion"} shows human-readable password validation`, async ({ page }) => {
-    await page.goto((reset ? "/reset-password" : "/verify-email") + "#token=" + "r".repeat(43));
-    await expect(page.getByText("Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.")).toBeVisible();
-    for (const [value, message] of [
+  const operation = reset ? "password reset" : "registration completion";
+
+  test(`${operation} shows human-readable password validation`, async ({ page }) => {
+    await assertPasswordFeedback(page, reset, [
       ["x".repeat(14), "Password must be at least 15 characters"],
       ["😀".repeat(14), "Password must be at least 15 characters"],
       ["x".repeat(65), "Password must be at most 64 characters"],
       ["x".repeat(13) + "😀".repeat(15), "Password must be at most 72 UTF-8 bytes"],
       ["offertrackpassword", "Password is too common or predictable. Choose a different password"],
+    ]);
+  });
+
+  test(`${operation} sends policy-valid passwords to token validation`, async ({ page, baseURL }) => {
+    test.skip(process.env.APP_ENV !== "e2e" || baseURL !== "http://127.0.0.1:13000" ||
+      api !== "http://127.0.0.1:18080", "Requires the isolated local E2E services.");
+    await assertPasswordFeedback(page, reset, [
       ["x".repeat(15), "Link is invalid or expired."],
       ["😀".repeat(15), "Link is invalid or expired."],
       ["x".repeat(64), "Link is invalid or expired."],
       ["x".repeat(12) + "😀".repeat(15), "Link is invalid or expired."],
       [" a single class phrase ", "Link is invalid or expired."],
-    ]) {
-      const prefix = reset ? "reset-password" : "verify-email";
-      await fillAuthFields(page, {
-        [prefix + (reset ? "-new" : "-password")]: value,
-        [prefix + "-confirm"]: value,
-      });
-      await page.getByRole("button", { name: reset ? "Reset password" : "Verify email and set password", exact: true }).click();
-      await expect(page.locator("form").getByRole("alert")).toHaveText(message);
-    }
+    ]);
   });
+}
+
+async function assertPasswordFeedback(page: Page, reset: boolean, cases: [string, string][]) {
+  await page.goto((reset ? "/reset-password" : "/verify-email") + "#token=" + "r".repeat(43));
+  await expect(page.getByText("Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.")).toBeVisible();
+  for (const [value, message] of cases) {
+    const prefix = reset ? "reset-password" : "verify-email";
+    await fillAuthFields(page, {
+      [prefix + (reset ? "-new" : "-password")]: value,
+      [prefix + "-confirm"]: value,
+    });
+    await page.getByRole("button", { name: reset ? "Reset password" : "Verify email and set password", exact: true }).click();
+    await expect(page.locator("form").getByRole("alert")).toHaveText(message);
+  }
 }
 
 async function fillAuthFields(page: Page, fields: Record<string, string>) {

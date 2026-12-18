@@ -7,8 +7,17 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class PasswordService {
-  private final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
-  private final String dummyHash = passwordEncoder.encode(UUID.randomUUID().toString());
+  private final PasswordEncoder passwordEncoder;
+  private final String dummyHash;
+
+  public PasswordService() {
+    this(new BCryptPasswordEncoder());
+  }
+
+  PasswordService(PasswordEncoder passwordEncoder) {
+    this.passwordEncoder = passwordEncoder;
+    this.dummyHash = passwordEncoder.encode(UUID.randomUUID().toString());
+  }
 
   public String hash(String rawPassword) {
     return passwordEncoder.encode(rawPassword);

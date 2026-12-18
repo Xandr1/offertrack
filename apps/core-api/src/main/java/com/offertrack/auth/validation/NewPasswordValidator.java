@@ -30,6 +30,14 @@ public final class NewPasswordValidator implements ConstraintValidator<NewPasswo
   @Override
   public boolean isValid(String value, ConstraintValidatorContext context) {
     if (value == null || value.isBlank()) return true; // Presence is checked separately.
+    // HTML password inputs cannot round-trip carriage returns or line feeds.
+    if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) {
+      context.disableDefaultConstraintViolation();
+      context
+          .buildConstraintViolationWithTemplate("Password must not contain line breaks")
+          .addConstraintViolation();
+      return false;
+    }
     if (value.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) {
       context.disableDefaultConstraintViolation();
       context.buildConstraintViolationWithTemplate("Password is required").addConstraintViolation();

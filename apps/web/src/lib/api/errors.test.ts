@@ -9,6 +9,7 @@ describe("password validation wording", () => {
     "Password must be at most 64 characters",
     "Password must be at most 72 UTF-8 bytes",
     "Password must contain valid Unicode",
+    "Password must not contain line breaks",
     "Password is too common or predictable. Choose a different password",
   ])("preserves server feedback: %s", message => {
     const error = validationError("newPassword", message);

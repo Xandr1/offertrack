@@ -97,6 +97,29 @@ under `/auth` to include the narrow refresh cookie. Manually verify the real
 Google redirect/callback and account claim, including removal of the old
 unverified password. Verify fragment-only recovery links.
 
+Each staged browser project submits five policy-rejected passwords to each
+verification and reset form. Request validation precedes both token and IP
+quotas, so these submissions consume zero of the ten token and twenty IP
+attempts per policy per hour. The five policy-valid
+submissions per form run only against the isolated local stack, where each
+matrix consumes five of the default ten token attempts and five of the twenty
+IP attempts per hour. The same-tab and Mailpit scenarios also remain local,
+adding one admitted verification attempt each using their own links.
+The normal staged session flow budgets one cross-tab rotation and up to two
+rejected refresh attempts after logout-all and credential removal per project.
+The missing-CSRF request is rejected before the refresh guard, and the
+no-Web-Locks case expects zero rotations. Refresh has its own default
+120-per-IP limit per 15 minutes.
+
+The existing staged session tests budget five successful password logins per
+browser project (one cross-tab, one without Web Locks, and three logout-all
+logins). Across Chromium, Firefox, and WebKit, the shared staging account
+would need fifteen login attempts within one window, exceeding the default
+five-per-email limit per 15 minutes. Fifteen of the twenty IP attempts
+would leave five in a clean IP window.
+Treat this shared-account quota issue as a separate acceptance constraint when
+planning authorized staging runs.
+
 Run `E2E_RATE_LIMIT_PROBE=true` separately when consuming that source IP's login
 window is acceptable; forged forwarding headers must not select a different
 rate-limit IP. Inspect sanitized auth outcomes, request correlation, and actual
@@ -208,8 +231,10 @@ live provider acceptance.
 
 Password login retains the existing bcrypt format and accepts legacy passwords
 within its 72-byte limit. New passwords in email verification and password
-reset require 15–64 Unicode code points and at most 72 UTF-8 bytes. Core checks
-the whole candidate, case-insensitively, against a small local blocklist.
+reset require 15–64 Unicode code points and at most 72 UTF-8 bytes. Embedded
+carriage returns and line feeds are rejected because browser password inputs
+strip them. Core checks the whole candidate, case-insensitively, against a
+small local blocklist.
 The list is independently curated from commonplace strings and predictable
 patterns, including well-known compromised examples published by the
 [UK NCSC](https://www.ncsc.gov.uk/news/most-hacked-passwords-revealed-as-uk-cyber-survey-exposes-gaps-in-online-security),
