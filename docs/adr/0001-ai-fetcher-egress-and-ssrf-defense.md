@@ -84,7 +84,7 @@ rejection hint; streamed and chunked responses are counted independently.
 
 ### Observability
 
-Application logs retain sanitized reason categories, upstream status, content type, redirect
+Application logs retain sanitized reason categories, upstream status, content type category, redirect
 count, duration, and request correlation. They do not include full URLs, paths, query strings,
 resolved addresses, DNS answer sets, credentials, cookies, authorization values, or tokens.
 

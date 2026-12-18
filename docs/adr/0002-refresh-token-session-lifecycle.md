@@ -82,6 +82,16 @@ successful revocation. Logout-all rechecks the authenticated session under user
 locking. Successful password reset changes the password, consumes recovery
 tokens, and revokes all sessions atomically.
 
+Auth-mail intent commits with the corresponding registration or password change.
+The delivery process claims committed work, obtains the user lock for eligibility
+and activation, and sends outside database transactions. A replacement reset
+hash becomes active only after SMTP acceptance and commit, atomically consuming
+the previous reset token. Completion and Google claims cancel obsolete intent,
+including attempts already claimed. A successful reset also enqueues a
+credential-free change notice in the same transaction. A crash between SMTP
+acceptance and commit may leave an unusable delivered link while an earlier
+reset link remains valid. See the [rollout runbook](../auth-security-rollout.md).
+
 ## Browser contract
 
 See [ADR 0003](0003-same-site-browser-auth.md) for HTTPS topology and cookie flags.
