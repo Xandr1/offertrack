@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
-FROM python:3.11.16-slim-trixie@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 AS dependencies
+FROM python:3.11.16-slim-trixie@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 AS base
+
+FROM base AS dependencies
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -19,7 +21,7 @@ RUN sha256sum --check pylock.toml.sha256 \
     && /opt/venv/bin/python -m pip uninstall --yes setuptools wheel \
     && /opt/venv/bin/python -m pip uninstall --yes pip
 
-FROM python:3.11.16-slim-trixie@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 AS runtime
+FROM base AS runtime
 
 ARG DEBIAN_SNAPSHOT=20261006T203214Z
 ARG DEBIAN_SECURITY_SNAPSHOT=20261006T205323Z

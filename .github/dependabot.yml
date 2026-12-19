@@ -44,3 +44,23 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+
+  - package-ecosystem: docker
+    directories:
+      - /apps/core-api
+      - /apps/web
+      - /apps/ai-service
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    allow:
+      - dependency-name: eclipse-temurin
+      - dependency-name: node
+      - dependency-name: python
+    ignore:
+      - dependency-name: eclipse-temurin
+        versions: [">= 26"]
+      - dependency-name: node
+        versions: [">= 25"]
+      - dependency-name: python
+        versions: [">= 3.12"]

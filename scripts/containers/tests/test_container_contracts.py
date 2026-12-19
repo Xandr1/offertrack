@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import datetime
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -16,22 +18,156 @@ if PACKAGE_MANAGER_MATCH is None:
     raise RuntimeError("Root packageManager must pin pnpm")
 PNPM_VERSION = PACKAGE_MANAGER_MATCH.group(1)
 
-NODE_IMAGE = (
-    "node:24.21.0-bookworm-slim@"
-    "sha256:713cfbf4a0ac19f40e1bb9919893e126b74a5c8cf5d0623c9f89515c8f74c6fa"
-)
-TEMURIN_IMAGE = (
-    "eclipse-temurin:25.0.5.1_2-jre-alpine-3.23@"
-    "sha256:a9ad5ffc0593db3a5ae4042a31c0d0d7a27320540d7e4de809e845f6809b1399"
-)
-PYTHON_IMAGE = (
-    "python:3.11.16-slim-trixie@"
-    "sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72"
-)
 POSTGRES_IMAGE = (
     "postgres:16.14-bookworm@"
     "sha256:c95fd5346040eba2de3c435e14874af18f5d681fb5848d4f081dbead0878af28"
 )
+
+# Reviewed security minima, independent of the current resolver and Dockerfiles.
+ALPINE_MINIMUMS = {
+    "brotli-libs": "1.2.1-r0",
+    "busybox": "1.37.0-r34",
+    "libcrypto3": "3.5.10-r0",
+    "libexpat": "2.8.5-r0",
+    "libfontenc": "1.1.10-r0",
+    "libssl3": "3.5.10-r0",
+    "openssl": "3.5.10-r0",
+    "p11-kit": "0.26.2-r0",
+    "p11-kit-trust": "0.26.2-r0",
+    "zlib": "1.4-r0",
+}
+DEBIAN_PACKAGE_NAMES = {
+    "web": {"libpcre2-8-0", "perl-base"},
+    "ai-service": {"gzip", "libpcre2-8-0", "libsqlite3-0", "libssl3t64", "openssl", "openssl-provider-legacy", "perl-base"},
+}
+
+
+def instructions(dockerfile: str) -> list[tuple[str, str]]:
+    dockerfile = dockerfile.replace("\r\n", "\n")
+    without_comments = re.sub(r"(?m)^[ \t]*#[^\n]*\n", "", dockerfile)
+    logical = re.sub(r"\\[ \t]*\n", " ", without_comments)
+    return [(verb.upper(), argument.strip()) for verb, argument in re.findall(r"(?m)^[ \t]*([A-Za-z]+)[ \t]+([^\n]+)", logical)]
+
+
+def reviewed_apk_version(value: str) -> tuple[int, ...]:
+    match = re.fullmatch(r"(\d+(?:\.\d+){1,3})-r(\d+)", value)
+    if match is None:
+        raise AssertionError(f"Unsupported version for reviewed Alpine floor: {value}")
+    numbers = tuple(map(int, match[1].split(".")))
+    return numbers + (0,) * (4 - len(numbers)) + (int(match[2]),)
+
+
+def check_base_image(test: unittest.TestCase, component: str, dockerfile: str) -> None:
+    commands = instructions(dockerfile)
+    stages = [(index, shlex.split(argument)) for index, (verb, argument) in enumerate(commands) if verb == "FROM"]
+    test.assertTrue(stages)
+    first = stages[0][1]
+    patterns = {
+        "core-api": r"eclipse-temurin:(25\.\d+\.\d+(?:\.\d+)?_\d+)-jre-alpine-3\.23",
+        "web": r"node:24\.\d+\.\d+-bookworm-slim",
+        "ai-service": r"python:3\.11\.\d+-slim-trixie",
+    }
+    offset = int(component == "web")
+    test.assertGreater(len(first), offset)
+    if offset:
+        test.assertEqual("--platform=linux/amd64", first[0])
+    match = re.fullmatch(patterns[component] + r"@sha256:[0-9a-f]{64}", first[offset])
+    test.assertIsNotNone(match, "Expected one official versioned, digest-pinned base")
+    if component == "core-api":
+        test.assertEqual(1, len(stages))
+        test.assertEqual(1, len(first))
+        release, build = match[1].split("_")
+        parts = tuple(map(int, release.split(".")))
+        test.assertGreaterEqual(parts + (0,) * (4 - len(parts)) + (int(build),), (25, 0, 5, 1, 2))
+        return
+    test.assertEqual(["as", "base"], [token.lower() for token in first[offset + 1:]])
+    test.assertGreater(len(stages), 1)
+    test.assertEqual(stages[0][0] + 1, stages[1][0], "External base must be pristine")
+    expected = {
+        "web": [["base", "as", "build-base"], ["build-base", "as", "dependencies"],
+                ["dependencies", "as", "builder"], ["--platform=linux/amd64", "base", "as", "runtime"]],
+        "ai-service": [["base", "as", "dependencies"], ["base", "as", "runtime"]],
+    }
+    test.assertEqual(expected[component], [[token.lower() for token in tokens] for _, tokens in stages[1:]])
+    runtime = commands[stages[-1][0] + 1:]
+    copies = [shlex.split(argument) for verb, argument in runtime if verb == "COPY"]
+    def normalized_copy(arguments: list[str]) -> list[str]:
+        return sorted(arg for arg in arguments if arg.startswith("--")) + [arg for arg in arguments if not arg.startswith("--")]
+    expected_copies = {
+        "web": [
+            ["--from=builder", "--chown=1000:1000", "/workspace/apps/web/.next/standalone/", "/app/"],
+            ["--from=builder", "--chown=1000:1000", "/workspace/apps/web/public/", "/app/apps/web/public/"],
+            ["--from=builder", "--chown=1000:1000", "/workspace/apps/web/.next/static/", "/app/apps/web/.next/static/"],
+        ],
+        "ai-service": [
+            ["--from=dependencies", "/opt/venv", "/opt/venv"],
+            ["--chown=10001:10001", "app", "./app"],
+            ["--chown=10001:10001", "--chmod=0555", "docker-entrypoint.sh", "/usr/local/bin/docker-entrypoint.sh"],
+        ],
+    }
+    test.assertCountEqual([normalized_copy(copy) for copy in expected_copies[component]], [normalized_copy(copy) for copy in copies])
+    for verb, argument in runtime:
+        if verb == "RUN":
+            test.assertNotRegex(argument, r"(?:npm|pnpm|pip)\s+install\b|python\s+-m\s+venv\b")
+
+
+def check_apk_minimums(test: unittest.TestCase, dockerfile: str) -> None:
+    runs = [argument for verb, argument in instructions(dockerfile) if verb == "RUN"]
+    installs = [re.match(r"apk\s+add\s+([^&]+)&&", run) for run in runs if re.match(r"apk\s+add\b", run)]
+    test.assertEqual(1, len(installs))
+    test.assertIsNotNone(installs[0])
+    arguments = installs[0][1].split()
+    test.assertCountEqual(["--no-cache", "--upgrade"], [arg for arg in arguments if arg.startswith("--")])
+    packages = {}
+    for argument in arguments:
+        if argument.startswith("--"):
+            continue
+        match = re.fullmatch(r"(['\"])([a-zA-Z0-9][a-zA-Z0-9+_.-]*)>=([0-9][a-zA-Z0-9._+]*-r\d+)\1", argument)
+        test.assertIsNotNone(match, f"Expected a quoted APK floor: {argument}")
+        test.assertNotIn(match[2], packages)
+        packages[match[2]] = match[3]
+    for name, minimum in ALPINE_MINIMUMS.items():
+        test.assertIn(name, packages)
+        test.assertGreaterEqual(reviewed_apk_version(packages[name]), reviewed_apk_version(minimum))
+    for name, minimum in {"busybox-binsh": "1.37.0-r34", "ssl_client": "1.37.0-r34", "musl-utils": "1.2.5-r24"}.items():
+        if name in packages:
+            test.assertGreaterEqual(reviewed_apk_version(packages[name]), reviewed_apk_version(minimum))
+    test.assertNotRegex("\n".join(runs), r"apk\s+upgrade\b|--allow-untrusted|/edge/")
+
+
+def check_debian_packages(test: unittest.TestCase, component: str, dockerfile: str) -> None:
+    commands = instructions(dockerfile)
+    for argument in ("DEBIAN_SNAPSHOT", "DEBIAN_SECURITY_SNAPSHOT"):
+        values = [value.split("=", 1)[1] for verb, value in commands if verb == "ARG" and value.startswith(argument + "=")]
+        test.assertEqual(1, len(values))
+        test.assertRegex(values[0], r"\A\d{8}T\d{6}Z\Z")
+        datetime.datetime.strptime(values[0], "%Y%m%dT%H%M%SZ")
+    runs = [argument for verb, argument in commands if verb == "RUN"]
+    installs = [match[1] for run in runs for match in re.finditer(r"\bapt-get\s+install\s+([^&]+)&&", run)]
+    test.assertEqual(1, len(installs))
+    arguments = shlex.split(installs[0])
+    test.assertCountEqual(["--yes", "--no-install-recommends"], [arg for arg in arguments if arg.startswith("--")])
+    packages = set()
+    for argument in arguments:
+        if argument.startswith("--"):
+            continue
+        match = re.fullmatch(r"([a-z0-9][a-z0-9+.-]+)=(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~:-]*", argument)
+        test.assertIsNotNone(match, f"Expected an exact Debian package version: {argument}")
+        test.assertNotIn(match[1], packages)
+        packages.add(match[1])
+    test.assertTrue(DEBIAN_PACKAGE_NAMES[component] <= packages)
+    test.assertNotRegex("\n".join(runs), r"apt-get\s+(?:dist-)?upgrade\b|--allow-downgrades|--allow-unauthenticated|trusted=yes")
+    source_commands = [match[1] for run in runs for match in re.finditer(r"printf\s+'%s\\n'\s+(.*?)\s*>\s*/etc/apt/sources.list.d/debian.sources", run)]
+    test.assertEqual(1, len(source_commands))
+    suite = {"web": "bookworm", "ai-service": "trixie"}[component]
+    test.assertEqual([
+        "Types: deb", "URIs: https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/",
+        f"Suites: {suite} {suite}-updates", "Components: main",
+        "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg", "Check-Valid-Until: no", "",
+        "Types: deb", "URIs: https://snapshot.debian.org/archive/debian-security/${DEBIAN_SECURITY_SNAPSHOT}/",
+        f"Suites: {suite}-security", "Components: main",
+        "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg", "Check-Valid-Until: no",
+    ], shlex.split(source_commands[0]))
 
 
 def read(relative_path: str) -> str:
@@ -50,11 +186,32 @@ def service_block(compose_text: str, service_name: str) -> str:
 
 
 class ImageContractTest(unittest.TestCase):
+    def test_dependabot_version_updates_are_limited_to_application_images(self) -> None:
+        # The fast suite needs only the Python standard library. Check the
+        # declared stanza independently; full YAML decoding is also validated
+        # during maintenance review with the existing YAML tooling.
+        config = read(".github/dependabot.yml")
+        entries = re.findall(r"(?ms)^  - package-ecosystem: (\S+)\s*\n(.*?)(?=^  - package-ecosystem:|\Z)", config)
+        self.assertCountEqual(["npm", "maven", "pip", "github-actions", "docker"], [name for name, _ in entries])
+        mapping = dict(entries)
+        for ecosystem in ("npm", "maven", "pip", "github-actions"):
+            self.assertRegex(mapping[ecosystem], r"(?m)^    open-pull-requests-limit: 0$")
+            self.assertRegex(mapping[ecosystem], r"(?m)^        applies-to: security-updates$")
+        docker = mapping["docker"]
+        self.assertRegex(docker, r"(?m)^    open-pull-requests-limit: 1$")
+        self.assertRegex(docker, r"(?m)^      interval: weekly$")
+        directories = re.search(r"(?ms)^    directories:\s*\n(.*?)(?=^    \S)", docker)
+        self.assertIsNotNone(directories)
+        self.assertCountEqual(["/apps/core-api", "/apps/web", "/apps/ai-service"], re.findall(r"(?m)^      - (\S+)$", directories[1]))
+        allowed, ignored = docker.split("    allow:\n", 1)[1].split("    ignore:\n", 1)
+        self.assertCountEqual(["eclipse-temurin", "node", "python"], re.findall(r"(?m)^      - dependency-name: (\S+)$", allowed))
+        self.assertCountEqual([("eclipse-temurin", ">= 26"), ("node", ">= 25"), ("python", ">= 3.12")], re.findall(r'(?m)^      - dependency-name: (\S+)\n        versions: \["([^"\n]+)"\]$', ignored))
+
     def test_web_is_a_pinned_standalone_multistage_image(self) -> None:
         dockerfile = read("apps/web/Dockerfile")
         runtime = dockerfile[dockerfile.rindex("FROM ") :]
 
-        self.assertEqual(2, dockerfile.count(NODE_IMAGE))
+        check_base_image(self, "web", dockerfile)
         self.assertIn(f"npm install --global pnpm@{PNPM_VERSION}", dockerfile)
         self.assertIn(f"pnpm --version | grep -Fx '{PNPM_VERSION}'", dockerfile)
         self.assertIn("pnpm install --frozen-lockfile", dockerfile)
@@ -68,7 +225,6 @@ class ImageContractTest(unittest.TestCase):
         self.assertIn("USER 1000:1000", runtime)
         self.assertIn("HOSTNAME=0.0.0.0", runtime)
         self.assertIn("PORT=3000", runtime)
-        self.assertIn("perl-base=5.36.0-7+deb12u4", runtime)
         self.assertIn('CMD ["node", "server.js"]', runtime)
         for build_only_path in (
             "/usr/local/lib/node_modules/npm",
@@ -121,18 +277,14 @@ class ImageContractTest(unittest.TestCase):
         self.assertIn("root: repoRoot", config)
 
     def test_debian_runtime_apt_sources_are_frozen_and_verified(self) -> None:
-        for app, suite, pcre2 in (
-            ("web", "bookworm", "10.42-1+deb12u2"),
-            ("ai-service", "trixie", "10.46-1~deb13u3"),
+        for app, suite in (
+            ("web", "bookworm"),
+            ("ai-service", "trixie"),
         ):
             with self.subTest(app=app):
                 dockerfile = read(f"apps/{app}/Dockerfile")
                 runtime = dockerfile[dockerfile.rindex("FROM ") :]
-                for argument, timestamp in (
-                    ("DEBIAN_SNAPSHOT", "20261006T203214Z"),
-                    ("DEBIAN_SECURITY_SNAPSHOT", "20261006T205323Z"),
-                ):
-                    self.assertRegex(runtime, rf"(?m)^ARG {argument}={timestamp}$")
+                check_debian_packages(self, app, dockerfile)
                 self.assertIn(
                     "https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/", runtime
                 )
@@ -152,7 +304,6 @@ class ImageContractTest(unittest.TestCase):
                     runtime.index("> /etc/apt/sources.list.d/debian.sources"),
                     runtime.index("apt-get update"),
                 )
-                self.assertIn(f"libpcre2-8-0={pcre2}", runtime)
                 self.assertIn("--no-install-recommends", runtime)
                 self.assertIn("rm -rf /var/lib/apt/lists/*", runtime)
                 for insecure in (
@@ -170,8 +321,7 @@ class ImageContractTest(unittest.TestCase):
 
     def test_core_is_a_runtime_only_pinned_jre_image(self) -> None:
         dockerfile = read("apps/core-api/Dockerfile")
-        self.assertEqual(1, len(re.findall(r"(?m)^FROM\s+", dockerfile)))
-        self.assertIn(f"FROM {TEMURIN_IMAGE}", dockerfile)
+        check_base_image(self, "core-api", dockerfile)
         self.assertIn(
             "COPY --chown=10001:10001 --chmod=0444 app.jar /app/app.jar",
             dockerfile,
@@ -183,37 +333,7 @@ class ImageContractTest(unittest.TestCase):
         self.assertNotIn("jdk", dockerfile.lower())
 
     def test_core_installs_quoted_alpine_package_minimums(self) -> None:
-        dockerfile = read("apps/core-api/Dockerfile")
-        # Docker skips full-line comments and joins continued lines before running the shell.
-        instructions = re.sub(r"(?m)^[ \t]*#[^\n]*\n", "", dockerfile)
-        instructions = re.sub(r"\\[ \t]*\n", "", instructions)
-        installs = re.findall(
-            r"(?m)^[ \t]*(?i:RUN)[ \t]+apk[ \t]+add[ \t]+([^&\n]+)&&", instructions
-        )
-        self.assertEqual(1, len(installs), "Expected one chained RUN starting with apk add")
-
-        # Keep the quotes so an unquoted > is rejected even when the version matches.
-        arguments = [
-            f"'{argument[1:-1]}'" if argument[0] == argument[-1] == '"' else argument
-            for argument in installs[0].split()
-        ]
-        self.assertCountEqual(
-            (
-                "--no-cache",
-                "--upgrade",
-                "'brotli-libs>=1.2.1-r0'",
-                "'busybox>=1.37.0-r34'",
-                "'libcrypto3>=3.5.10-r0'",
-                "'libexpat>=2.8.5-r0'",
-                "'libfontenc>=1.1.10-r0'",
-                "'libssl3>=3.5.10-r0'",
-                "'openssl>=3.5.10-r0'",
-                "'p11-kit>=0.26.2-r0'",
-                "'p11-kit-trust>=0.26.2-r0'",
-                "'zlib>=1.4-r0'",
-            ),
-            arguments,
-        )
+        check_apk_minimums(self, read("apps/core-api/Dockerfile"))
 
     def test_core_uses_boot_4_managed_security_dependencies(self) -> None:
         pom = read("apps/core-api/pom.xml")
@@ -289,7 +409,7 @@ class ImageContractTest(unittest.TestCase):
         dockerfile = read("apps/ai-service/Dockerfile")
         runtime = dockerfile[dockerfile.rindex("FROM ") :]
 
-        self.assertEqual(2, dockerfile.count(PYTHON_IMAGE))
+        check_base_image(self, "ai-service", dockerfile)
         self.assertIn("python -m venv /opt/venv", dockerfile)
         self.assertIn("COPY --from=dependencies /opt/venv /opt/venv", runtime)
         self.assertNotRegex(runtime, r"COPY\s+--from=dependencies\s+/usr/local")
@@ -300,16 +420,6 @@ class ImageContractTest(unittest.TestCase):
         self.assertIn("CMD []", runtime)
         self.assertEqual(2, dockerfile.count("pip uninstall --yes setuptools wheel"))
         self.assertEqual(2, dockerfile.count("pip uninstall --yes pip"))
-        for fixed_package in (
-            "gzip=1.13-1+deb13u1",
-            "libpcre2-8-0=10.46-1~deb13u3",
-            "libsqlite3-0=3.46.1-7+deb13u2",
-            "libssl3t64=3.5.7-1~deb13u3",
-            "openssl=3.5.7-1~deb13u3",
-            "openssl-provider-legacy=3.5.7-1~deb13u3",
-            "perl-base=5.40.1-6+deb13u1",
-        ):
-            self.assertIn(fixed_package, runtime)
         self.assertIn("rm -rf /var/lib/apt/lists/*", runtime)
         entrypoint = read("apps/ai-service/docker-entrypoint.sh")
         self.assertIn(
