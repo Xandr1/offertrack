@@ -21,8 +21,8 @@ NODE_IMAGE = (
     "sha256:713cfbf4a0ac19f40e1bb9919893e126b74a5c8cf5d0623c9f89515c8f74c6fa"
 )
 TEMURIN_IMAGE = (
-    "eclipse-temurin:25.0.4.1_1-jre-alpine-3.23@"
-    "sha256:d14b5b3cb1464cdbf81e0b8a0a6f45f308dcf08d8aea97934569f1237a167ded"
+    "eclipse-temurin:25.0.5.1_2-jre-alpine-3.23@"
+    "sha256:a9ad5ffc0593db3a5ae4042a31c0d0d7a27320540d7e4de809e845f6809b1399"
 )
 PYTHON_IMAGE = (
     "python:3.11.16-slim-trixie@"
@@ -202,12 +202,15 @@ class ImageContractTest(unittest.TestCase):
                 "--no-cache",
                 "--upgrade",
                 "'brotli-libs>=1.2.1-r0'",
+                "'busybox>=1.37.0-r34'",
                 "'libcrypto3>=3.5.10-r0'",
                 "'libexpat>=2.8.5-r0'",
+                "'libfontenc>=1.1.10-r0'",
                 "'libssl3>=3.5.10-r0'",
                 "'openssl>=3.5.10-r0'",
                 "'p11-kit>=0.26.2-r0'",
                 "'p11-kit-trust>=0.26.2-r0'",
+                "'zlib>=1.4-r0'",
             ),
             arguments,
         )
