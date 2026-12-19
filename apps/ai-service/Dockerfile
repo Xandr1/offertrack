@@ -48,8 +48,8 @@ RUN printf '%s\n' \
         'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
         'Check-Valid-Until: no' \
         > /etc/apt/sources.list.d/debian.sources \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+    && apt-get update --error-on=any \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-remove --no-install-recommends \
         gzip=1.13-1+deb13u1 \
         libpcre2-8-0=10.46-1~deb13u3 \
         libsqlite3-0=3.46.1-7+deb13u2 \

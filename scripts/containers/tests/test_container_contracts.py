@@ -143,10 +143,12 @@ def check_debian_packages(test: unittest.TestCase, component: str, dockerfile: s
         test.assertRegex(values[0], r"\A\d{8}T\d{6}Z\Z")
         datetime.datetime.strptime(values[0], "%Y%m%dT%H%M%SZ")
     runs = [argument for verb, argument in commands if verb == "RUN"]
+    updates = [shlex.split(match[1]) for run in runs for match in re.finditer(r"\bapt-get\s+update\s*([^&]*)&&", run)]
+    test.assertEqual([["--error-on=any"]], updates)
     installs = [match[1] for run in runs for match in re.finditer(r"\bapt-get\s+install\s+([^&]+)&&", run)]
     test.assertEqual(1, len(installs))
     arguments = shlex.split(installs[0])
-    test.assertCountEqual(["--yes", "--no-install-recommends"], [arg for arg in arguments if arg.startswith("--")])
+    test.assertCountEqual(["--yes", "--no-remove", "--no-install-recommends"], [arg for arg in arguments if arg.startswith("--")])
     packages = set()
     for argument in arguments:
         if argument.startswith("--"):
@@ -186,27 +188,6 @@ def service_block(compose_text: str, service_name: str) -> str:
 
 
 class ImageContractTest(unittest.TestCase):
-    def test_dependabot_version_updates_are_limited_to_application_images(self) -> None:
-        # The fast suite needs only the Python standard library. Check the
-        # declared stanza independently; full YAML decoding is also validated
-        # during maintenance review with the existing YAML tooling.
-        config = read(".github/dependabot.yml")
-        entries = re.findall(r"(?ms)^  - package-ecosystem: (\S+)\s*\n(.*?)(?=^  - package-ecosystem:|\Z)", config)
-        self.assertCountEqual(["npm", "maven", "pip", "github-actions", "docker"], [name for name, _ in entries])
-        mapping = dict(entries)
-        for ecosystem in ("npm", "maven", "pip", "github-actions"):
-            self.assertRegex(mapping[ecosystem], r"(?m)^    open-pull-requests-limit: 0$")
-            self.assertRegex(mapping[ecosystem], r"(?m)^        applies-to: security-updates$")
-        docker = mapping["docker"]
-        self.assertRegex(docker, r"(?m)^    open-pull-requests-limit: 1$")
-        self.assertRegex(docker, r"(?m)^      interval: weekly$")
-        directories = re.search(r"(?ms)^    directories:\s*\n(.*?)(?=^    \S)", docker)
-        self.assertIsNotNone(directories)
-        self.assertCountEqual(["/apps/core-api", "/apps/web", "/apps/ai-service"], re.findall(r"(?m)^      - (\S+)$", directories[1]))
-        allowed, ignored = docker.split("    allow:\n", 1)[1].split("    ignore:\n", 1)
-        self.assertCountEqual(["eclipse-temurin", "node", "python"], re.findall(r"(?m)^      - dependency-name: (\S+)$", allowed))
-        self.assertCountEqual([("eclipse-temurin", ">= 26"), ("node", ">= 25"), ("python", ">= 3.12")], re.findall(r'(?m)^      - dependency-name: (\S+)\n        versions: \["([^"\n]+)"\]$', ignored))
-
     def test_web_is_a_pinned_standalone_multistage_image(self) -> None:
         dockerfile = read("apps/web/Dockerfile")
         runtime = dockerfile[dockerfile.rindex("FROM ") :]

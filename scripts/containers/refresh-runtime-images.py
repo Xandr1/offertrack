@@ -108,14 +108,14 @@ def unique_json(raw: str):
     def object_pairs(pairs):
         result = {}
         for key, value in pairs:
-            require(key not in result, f"Duplicate JSON key: {key}")
+            require(key not in result, "Duplicate JSON key")
             result[key] = value
         return result
 
     return json.loads(raw, object_pairs_hook=object_pairs)
 
 
-def image_index(data, expected: str | None = None) -> str:
+def image_index(data, expected: str | None = None) -> tuple[str, str]:
     require(
         isinstance(data, dict) and data.get("schemaVersion") == 2, "Invalid image index"
     )
@@ -146,21 +146,21 @@ def image_index(data, expected: str | None = None) -> str:
             )
             amd64.append(manifest)
     require(len(amd64) == 1, "Expected exactly one linux/amd64 image manifest")
-    return digest
+    return digest, amd64[0]["digest"]
 
 
-def inspect_image(layout: Layout, pinned: bool) -> str:
-    reference = f"{layout.image}@{layout.digest}" if pinned else layout.image
-    prefix = ["docker", "buildx", "imagetools", "inspect", reference, "--format"]
+def inspect_image(layout: Layout) -> str:
+    inspect = ["docker", "buildx", "imagetools", "inspect"]
+    prefix = [*inspect, f"{layout.image}@{layout.digest}", "--format"]
     data = unique_json(command([*prefix, "{{json .Manifest}}"], timeout=60).stdout)
     # The existing Web and AI pins are platform-specific manifests. Validate
     # their immutable digest and image config as well as the runtime itself.
-    if (
-        pinned
-        and not layout.alpine
+    legacy = (
+        not layout.alpine
         and isinstance(data, dict)
         and data.get("mediaType") in MANIFEST_TYPES
-    ):
+    )
+    if legacy:
         require(data.get("digest") == layout.digest, "Pinned manifest digest mismatch")
         config = unique_json(command([*prefix, "{{json .Image}}"], timeout=60).stdout)
         require(
@@ -169,8 +169,15 @@ def inspect_image(layout: Layout, pinned: bool) -> str:
             and config.get("architecture") == "amd64",
             "Pinned manifest is not linux/amd64",
         )
-        return layout.digest
-    return image_index(data, layout.digest if pinned else None)
+    else:
+        image_index(data, layout.digest)
+    upstream = unique_json(
+        command(
+            [*inspect, layout.image, "--format", "{{json .Manifest}}"], timeout=60
+        ).stdout
+    )
+    index_digest, child_digest = image_index(upstream)
+    return child_digest if legacy else index_digest
 
 
 def snapshots() -> dict[str, set[str]]:
@@ -232,85 +239,79 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
     )
     text = text.replace("\r\n", "\n")
     require("\r" not in text, "Unsupported line ending")
-    stages = re.findall(r"(?im)^\s*FROM[ \t]+([^\n]+)$", text)
+    stages = list(re.finditer(r"(?im)^[ \t]*FROM[ \t]+([^\n]+)$", text))
     require(stages, "Missing FROM instruction")
+    alpine = component == "core-api"
+    prefix = r"--platform=linux/amd64[ \t]+" if component == "web" else ""
+    suffix = "" if alpine else r"[ \t]+AS[ \t]+base"
     first = re.fullmatch(
-        r"(?:--platform=linux/amd64[ \t]+)?("
-        + TAGS[component]
-        + r")@("
-        + DIGEST
-        + r")(?:[ \t]+AS[ \t]+base)?",
-        stages[0],
-        re.IGNORECASE,
+        prefix + "(" + TAGS[component] + r")@(" + DIGEST + ")" + suffix,
+        stages[0][1].strip(),
     )
     require(first is not None, f"Unsupported pinned base for {component}")
     image, version, digest = first.groups()
-    # Registry names, version tags and digests are literal, case-sensitive values.
-    require(
-        re.fullmatch(TAGS[component], image) and re.fullmatch(DIGEST, digest),
-        "Invalid literal base reference",
-    )
-    expected_stages = {
+    ancestry = {
         "core-api": [],
         "web": [
-            "base AS build-base",
-            "build-base AS dependencies",
-            "dependencies AS builder",
-            "--platform=linux/amd64 base AS runtime",
+            "base as build-base",
+            "build-base as dependencies",
+            "dependencies as builder",
+            "--platform=linux/amd64 base as runtime",
         ],
-        "ai-service": ["base AS dependencies", "base AS runtime"],
+        "ai-service": ["base as dependencies", "base as runtime"],
     }
     require(
-        [" ".join(stage.split()).lower() for stage in stages[1:]]
-        == [stage.lower() for stage in expected_stages[component]],
+        [" ".join(stage[1].lower().split()) for stage in stages[1:]]
+        == ancestry[component],
         "Unsupported stage ancestry",
     )
-    runtime_start = list(re.finditer(r"(?im)^\s*FROM[ \t]+", text))[-1].start()
-    runtime = text[runtime_start:]
-    require(
-        len(re.findall(r"(?im)^\s*RUN[ \t]+", runtime)) == 1,
-        "Unsupported runtime RUN layout",
-    )
-    if component == "core-api":
-        require(stages[0] == f"{image}@{digest}", "Unsupported Core stage")
-        java = tuple(map(int, version.replace("_", ".").split(".")))
-        release = java[:-1] + (0,) * (5 - len(java)) + (java[-1],)
+    if not alpine:
         require(
-            release >= (25, 0, 5, 1, 2), "Java build is below the security baseline"
-        )
-        pattern = r"(?m)^RUN[ \t]+apk[ \t]+add[ \t]+--no-cache[ \t]+--upgrade[ \t]+\\\n(?P<packages>(?:[ \t]+[^\n]+\\\n)+?)(?=[ \t]+&&[ \t]+addgroup)"
-        package_pattern = r"(['\"])([a-zA-Z0-9+_.-]+)>=([^'\"]+)\1[ \t]+\\"
-        stamps = None
-    else:
-        expected_first = f"{image}@{digest} AS base"
-        if component == "web":
-            expected_first = "--platform=linux/amd64 " + expected_first
-        require(
-            " ".join(stages[0].split()) == expected_first,
-            "Expected pristine named base",
-        )
-        first_end = text.index(stages[0]) + len(stages[0])
-        second_from = re.search(r"(?im)^FROM\s+", text[first_end:])
-        require(
-            second_from is not None
-            and not any(
+            not any(
                 line.strip() and not line.lstrip().startswith("#")
-                for line in text[
-                    first_end : first_end + second_from.start()
-                ].splitlines()
+                for line in text[stages[0].end() : stages[1].start()].splitlines()
             ),
             "Base stage is not pristine",
         )
-        pattern = r"(?m)^[ \t]+&& DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends[ \t]+\\\n(?P<packages>(?:[ \t]+[^\n]+\\\n)+?)(?=[ \t]+&& rm -rf /var/lib/apt/lists/\*)"
-        package_pattern = r"()([a-z0-9+.-]+)=([^\s]+)[ \t]+\\"
+    runtime_start = stages[-1].start()
+    runtime = text[runtime_start:]
+    require(
+        len(re.findall(r"(?im)^[ \t]*RUN[ \t]+", runtime)) == 1,
+        "Unsupported runtime RUN layout",
+    )
+    if alpine:
+        release, build = version.split("_")
+        parts = tuple(map(int, release.split(".")))
+        require(
+            parts + (0,) * (4 - len(parts)) + (int(build),) >= (25, 0, 5, 1, 2),
+            "Java build is below the security baseline",
+        )
+        header = r"(?m)^RUN[ \t]+apk[ \t]+add[ \t]+--no-cache[ \t]+--upgrade"
+        tail = r"(?=[ \t]+&&[ \t]+addgroup)"
+        package_pattern = r"(?P<quote>['\"])(?P<name>[a-zA-Z0-9+_.-]+)>=(?P<value>[^'\"]+)(?P=quote)[ \t]+\\"
+        required = set(CORE_FLOORS) - {"busybox-binsh", "ssl_client", "musl-utils"}
+        require(
+            len(re.findall(r"\bapk\s+add\b", text)) == 1
+            and not re.search(r"\bapk\s+upgrade\b", text)
+            and "--allow-untrusted" not in text,
+            "Unsupported APK commands",
+        )
+        stamps = None
+    else:
+        header = r"(?m)^[ \t]+&& DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-remove --no-install-recommends"
+        tail = r"(?=[ \t]+&& rm -rf /var/lib/apt/lists/\*)"
+        package_pattern = r"(?P<name>[a-z0-9+.-]+)=(?P<value>[^\s]+)[ \t]+\\"
+        required = DEBIAN_REQUIRED[component]
         stamps_list = []
         for argument in SNAPSHOT_ARGS:
             matches = re.findall(rf"(?m)^ARG[ \t]+{argument}=([^\n]+)$", text)
-            require(len(matches) == 1, f"Expected one {argument}")
+            require(
+                len(matches) == 1 and re.search(rf"(?m)^ARG[ \t]+{argument}=", runtime),
+                f"Expected one runtime {argument}",
+            )
             stamps_list.append(timestamp(matches[0]))
         stamps = tuple(stamps_list)
-        # Compare the source recipe as shell tokens. The probe constructs its own
-        # fixed sources file and never evaluates Dockerfile shell text.
+        # Compare source recipe tokens without executing any Dockerfile shell text.
         logical = re.sub(r"\\\n", " ", runtime)
         source = re.findall(
             r"(?m)printf\s+'%s\\n'\s+(.*?)\s*>\s*/etc/apt/sources.list.d/debian.sources",
@@ -325,7 +326,8 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
         )
         require(
             logical.count("apt-get update") == 1
-            and logical.count("apt-get install") == 1,
+            and logical.count("apt-get install") == 1
+            and re.search(r"apt-get update\s+--error-on=any\s+&&", logical),
             "Unexpected APT command layout",
         )
         for unsafe in (
@@ -340,33 +342,26 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
             require(unsafe not in text, f"Unsafe Debian option: {unsafe}")
         if component == "web":
             require(
-                'require("node:tls").rootCertificates' in text
-                and "> /etc/ssl/certs/ca-certificates.crt" in text,
+                'require("node:tls").rootCertificates' in runtime
+                and "> /etc/ssl/certs/ca-certificates.crt" in runtime,
                 "Unsupported Web CA bootstrap",
             )
-    matches = list(re.finditer(pattern, text))
+    matches = list(
+        re.finditer(
+            header + r"[ \t]+\\\n(?P<packages>(?:[ \t]+[^\n]+\\\n)+?)" + tail, runtime
+        )
+    )
     require(len(matches) == 1, "Unsupported package install layout")
     packages = {}
     for line in matches[0]["packages"].splitlines():
         match = re.fullmatch(package_pattern, line.strip())
         require(match is not None, "Unsupported package argument")
-        _, name, value = match.groups()
-        package_valid(name, value, component == "core-api")
+        name, value = match["name"], match["value"]
+        package_valid(name, value, alpine)
         require(name not in packages, f"Duplicate package argument: {name}")
         packages[name] = value
-    required = (
-        set(CORE_FLOORS) - {"busybox-binsh", "ssl_client", "musl-utils"}
-        if component == "core-api"
-        else DEBIAN_REQUIRED[component]
-    )
     require(required <= packages.keys(), "Missing required package constraint")
-    if component == "core-api":
-        require(
-            len(re.findall(r"\bapk\s+add\b", text)) == 1
-            and not re.search(r"\bapk\s+upgrade\b", text)
-            and "--allow-untrusted" not in text,
-            "Unsupported APK commands",
-        )
+    start, end = matches[0].span("packages")
     return Layout(
         component,
         path,
@@ -377,7 +372,7 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
         version,
         digest,
         packages,
-        matches[0].span("packages"),
+        (runtime_start + start, runtime_start + end),
         stamps,
     )
 
@@ -426,9 +421,8 @@ def command(
     except subprocess.TimeoutExpired as error:
         raise RefreshError(f"Timed out: {' '.join(args[:3])}") from error
     if not allow_failure and result.returncode:
-        detail = (result.stderr or result.stdout).strip()[-1500:]
         raise RefreshError(
-            f"Command failed ({result.returncode}): {' '.join(args[:3])}: {detail}"
+            f"Command failed ({result.returncode}): {' '.join(args[:2])}"
         )
     return result
 
@@ -594,10 +588,12 @@ def probe(layout: Layout):
             "HTTPS_PROXY",
             "ALL_PROXY",
             "NO_PROXY",
+            "FTP_PROXY",
             "http_proxy",
             "https_proxy",
             "all_proxy",
             "no_proxy",
+            "ftp_proxy",
         )
         for arg in ("--env", f"{name}=")
     ]
@@ -640,12 +636,15 @@ def probe(layout: Layout):
 
 def no_regression(
     instance: Probe, before: dict[str, str], after: dict[str, str]
-) -> None:
+) -> set[str]:
+    upgraded = set(after) - before.keys()
     for name, old in before.items():
-        require(
-            name in after and instance.compare(after[name], old) >= 0,
-            f"Package removed or downgraded: {name}",
-        )
+        require(name in after, f"Package removed: {name}")
+        comparison = instance.compare(after[name], old)
+        require(comparison >= 0, f"Package downgraded: {name}")
+        if comparison > 0:
+            upgraded.add(name)
+    return upgraded
 
 
 def check_floors(
@@ -744,7 +743,7 @@ def resolve_alpine(layout: Layout) -> Resolution:
                     f"APK simulation failed for {name}",
                 )
                 held.append(
-                    f"{name} {value}: APK cannot install safely ({output.strip()[-300:]})"
+                    f"{name} {value}: APK cannot satisfy dependency constraints"
                 )
                 continue
             floors = trial
@@ -781,10 +780,9 @@ def configure_apt(instance: Probe, stamps: tuple[str, str]) -> None:
     result = instance.exec(
         "apt-get",
         "-o",
-        "APT::Update::Error-Mode=any",
-        "-o",
         "Acquire::Retries=0",
         "update",
+        "--error-on=any",
     )
     require(
         not re.search(r"(?m)^[WE]:", result.stderr),
@@ -914,33 +912,32 @@ def resolve_debian(layout: Layout, archives: dict[str, set[str]]) -> Resolution:
         safe_apt_simulation(apt_upgrade(instance, simulate=True))
         apt_upgrade(instance)
         actual = instance.inventory()
-        no_regression(instance, baseline, actual)
+        upgraded = no_regression(instance, baseline, actual)
         # Freeze every effective upgrade and any newly required package, including
         # inherited packages and dependencies upgraded by the original transaction.
-        for name, value in actual.items():
-            if (
-                name not in baseline
-                or instance.compare(value, baseline[name]) > 0
-                or name in pins
-            ):
-                pins[name] = value
-        available = apt_versions(instance, sorted(pins))
+        require(
+            pins.keys() <= actual.keys(), "Mandatory package missing after APT install"
+        )
+        pins = {name: actual[name] for name in pins.keys() | upgraded}
+        available = apt_versions(instance, sorted(actual))
         require(
             all(value in available[name] for name, value in pins.items()),
             "Resolved pin missing from signed indexes",
         )
         held = []
-        for name, values in apt_versions(instance, sorted(actual)).items():
+        for name, values in available.items():
             candidate = best_version(instance, values)
             if candidate is None:
                 held.append(
                     f"{name} {actual[name]}: no candidate in the selected signed snapshots"
                 )
-            elif instance.compare(candidate, actual[name]) > 0:
+                continue
+            comparison = instance.compare(candidate, actual[name])
+            if comparison > 0:
                 held.append(
                     f"{name} {actual[name]} -> {candidate}: held by APT upgrade policy or dependency constraints"
                 )
-            elif instance.compare(candidate, actual[name]) < 0:
+            elif comparison < 0:
                 held.append(
                     f"{name} {actual[name]}: installed version exceeds available {candidate}"
                 )
@@ -962,86 +959,69 @@ class Change:
     updated: bytes
 
 
+def verify_file(change: Change, expected: bytes) -> None:
+    path = change.layout.path
+    require(
+        path.is_file() and not path.is_symlink() and path.read_bytes() == expected,
+        f"Concurrent edit: {path}",
+    )
+
+
 def publish(changes: list[Change]) -> None:
     """Prepare all replacements and roll back completed replacements on failure."""
-    require(bool(changes), "Missing write transaction")
     lock = changes[0].layout.path.parents[2] / ".runtime-refresh-write"
     lock.mkdir()
+    temporary_files = set()
     staged = []
     published = []
-    retained = set()
 
     def temporary(path: Path, content: bytes) -> Path:
         with tempfile.NamedTemporaryFile(
             dir=path.parent, prefix=".runtime-refresh-", delete=False
         ) as handle:
             result = Path(handle.name)
-            try:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            except BaseException:
-                handle.close()
-                result.unlink(missing_ok=True)
-                raise
-        try:
-            result.chmod(path.stat().st_mode & 0o777)
-        except BaseException:
-            result.unlink(missing_ok=True)
-            raise
+            temporary_files.add(result)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        result.chmod(path.stat().st_mode & 0o777)
         return result
 
     try:
         for change in changes:
-            path = change.layout.path
-            require(
-                path.is_file()
-                and not path.is_symlink()
-                and path.read_bytes() == change.layout.original,
-                f"Concurrent edit: {path}",
-            )
+            verify_file(change, change.layout.original)
             if change.updated != change.layout.original:
-                new = temporary(path, change.updated)
-                staged.append((change, new, None))
-                backup = temporary(path, change.layout.original)
-                staged[-1] = (change, new, backup)
+                path = change.layout.path
+                staged.append(
+                    (
+                        change,
+                        temporary(path, change.updated),
+                        temporary(path, change.layout.original),
+                    )
+                )
         for change in changes:
-            require(
-                change.layout.path.read_bytes() == change.layout.original,
-                f"Concurrent edit: {change.layout.path}",
-            )
+            verify_file(change, change.layout.original)
         for change, new, backup in staged:
-            require(
-                change.layout.path.read_bytes() == change.layout.original,
-                f"Concurrent edit: {change.layout.path}",
-            )
+            verify_file(change, change.layout.original)
             os.replace(new, change.layout.path)
             published.append((change, backup))
         for change in changes:
-            require(
-                change.layout.path.read_bytes() == change.updated,
-                f"Concurrent edit: {change.layout.path}",
-            )
+            verify_file(change, change.updated)
     except BaseException:
         failures = []
         for change, backup in reversed(published):
             try:
-                require(
-                    change.layout.path.read_bytes() == change.updated,
-                    f"Concurrent edit during rollback: {change.layout.path}",
-                )
+                verify_file(change, change.updated)
                 os.replace(backup, change.layout.path)
             except (OSError, RefreshError) as error:
-                retained.add(backup)
+                temporary_files.discard(backup)
                 failures.append(f"{error}; original saved at {backup}")
         if failures:
             raise RefreshError("Rollback incomplete: " + "; ".join(failures))
         raise
     finally:
-        for _, new, backup in staged:
-            new.unlink(missing_ok=True)
-            if backup is not None and backup not in retained:
-                backup.unlink(missing_ok=True)
+        for path in temporary_files:
+            path.unlink(missing_ok=True)
         lock.rmdir()
 
 
@@ -1069,8 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
         archives = snapshots() if any(not layout.alpine for layout in layouts) else {}
         changes = []
         for layout in layouts:
-            inspect_image(layout, pinned=True)
-            digest = inspect_image(layout, pinned=False)
+            digest = inspect_image(layout)
             print(
                 f"{layout.component}: checked-out {layout.digest}, upstream {digest}"
                 + (" (digest drift; Dependabot)" if digest != layout.digest else ""),
@@ -1081,18 +1060,20 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 resolution = resolve_debian(layout, archives)
             updated = render(layout, resolution.packages, resolution.stamps)
-            parse_layout(layout.component, layout.path, updated)
-            for name in sorted(resolution.packages.keys() | resolution.after.keys()):
+            if updated != layout.original:
+                parse_layout(layout.component, layout.path, updated)
+            for name in sorted(resolution.after):
                 old = layout.packages.get(name)
                 new = resolution.packages.get(name)
                 before = resolution.before.get(name, "(absent)")
                 after = resolution.after[name]
-                if old != new:
-                    print(
-                        f"  {name}: {before} -> {after}; constraint {old or '(inherited)'} -> {new}"
+                if old != new or before != after:
+                    reason = (
+                        f"constraint {old or '(inherited)'} -> {new}"
+                        if old != new
+                        else "package dependency"
                     )
-                elif before != after:
-                    print(f"  {name}: {before} -> {after}; package dependency")
+                    print(f"  {name}: {before} -> {after}; {reason}")
             if updated != layout.original and resolution.stamps is not None:
                 for archive, old, new in zip(
                     ARCHIVES, layout.stamps, resolution.stamps
@@ -1107,15 +1088,12 @@ def main(argv: list[str] | None = None) -> int:
             publish(changes)
         else:
             for change in changes:
-                require(
-                    change.layout.path.read_bytes() == change.layout.original,
-                    f"Concurrent edit: {change.layout.path}",
-                )
+                verify_file(change, change.layout.original)
         return int(
             not args.write
             and any(change.updated != change.layout.original for change in changes)
         )
-    except (RefreshError, OSError, ValueError, UnicodeError) as error:
+    except (RefreshError, OSError, ValueError) as error:
         print(f"Runtime refresh failed: {error}", file=sys.stderr)
         return 2
 

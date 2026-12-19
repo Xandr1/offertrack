@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -127,8 +128,20 @@ class ImageAndPackageContractTests(unittest.TestCase):
 
     def test_package_contracts_allow_additions_and_reject_unsafe_edits(self):
         core = layout("core-api")
-        newer = core.packages | {"busybox": "1.37.0-r35", "apk-tools": "3.0.13-r0"}
-        rendered = refresh.render(core, newer, None)
+        declared = re.search(
+            rb"(['\"])busybox>="
+            + re.escape(core.packages["busybox"].encode())
+            + rb"\1",
+            core.original,
+        )
+        self.assertIsNotNone(declared)
+        fixture = layout(
+            "core-api", core.original.replace(declared[0], b"'busybox>=1.37.0-r34'")
+        )
+        floor = b"'busybox>=1.37.0-r34'"
+        newer = fixture.packages | {"busybox": "1.37.0-r35", "apk-tools": "3.0.13-r0"}
+        rendered = refresh.render(fixture, newer, None)
+        self.assertNotEqual(fixture.original, rendered)
         check_apk_minimums(self, rendered.decode())
         self.assertEqual(newer, layout("core-api", rendered).packages)
         for value in (
@@ -137,17 +150,17 @@ class ImageAndPackageContractTests(unittest.TestCase):
             b"'busybox>=1.37.0-r33'",
             b"'busybox>=1.37.0-r34;id'",
         ):
-            with self.subTest(value=value), self.assertRaises(AssertionError):
-                check_apk_minimums(
-                    self,
-                    core.original.replace(b"'busybox>=1.37.0-r34'", value).decode(),
-                )
-        # Ordering, comments and quote style do not change the contract.
+            with self.subTest(value=value):
+                changed = fixture.original.replace(floor, value)
+                self.assertNotEqual(fixture.original, changed)
+                with self.assertRaises(AssertionError):
+                    check_apk_minimums(self, changed.decode())
         reformatted = (
             rendered.decode()
             .replace("'busybox>=1.37.0-r35'", '"busybox>=1.37.0-r35"')
             .replace("RUN apk add", "RUN  apk  add")
         )
+        self.assertNotEqual(rendered.decode(), reformatted)
         check_apk_minimums(self, reformatted)
 
     def test_debian_package_only_update_and_invalid_snapshot(self):
@@ -172,8 +185,8 @@ class ImageAndPackageContractTests(unittest.TestCase):
             with self.assertRaises(refresh.RefreshError):
                 layout("web", edit)
 
-    def test_index_validation_and_legacy_amd64_manifest(self):
-        self.assertEqual(DIGEST, refresh.image_index(index(), DIGEST))
+    def test_index_validation(self):
+        self.assertEqual((DIGEST, OTHER_DIGEST), refresh.image_index(index(), DIGEST))
         for invalid in (
             index(architecture="arm64"),
             index(digest="sha256:abc"),
@@ -181,37 +194,147 @@ class ImageAndPackageContractTests(unittest.TestCase):
         ):
             with self.assertRaises(refresh.RefreshError):
                 refresh.image_index(invalid, DIGEST)
-        ambiguous = index()
-        ambiguous["manifests"] *= 2
-        with self.assertRaises(refresh.RefreshError):
-            refresh.image_index(ambiguous)
-        malformed = index()
-        malformed["mediaType"] = []
-        with self.assertRaises(refresh.RefreshError):
-            refresh.image_index(malformed)
+        for key, value in (
+            ("mediaType", []),
+            ("manifests", []),
+            ("manifests", index()["manifests"] * 2),
+        ):
+            malformed = index()
+            malformed[key] = value
+            with self.assertRaises(refresh.RefreshError):
+                refresh.image_index(malformed)
         malformed = index()
         malformed["manifests"][0]["mediaType"] = {}
         with self.assertRaises(refresh.RefreshError):
             refresh.image_index(malformed)
-        web = layout("web")
-        manifest = {
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "digest": web.digest,
-        }
-        for architecture in ("amd64", "arm64"):
-            responses = [manifest, {"os": "linux", "architecture": architecture}]
-            with mock.patch.object(
+
+    def test_compare_index_and_legacy_child_digests(self):
+        for component in ("core-api", "web", "ai-service"):
+            item = layout(component)
+            for legacy in (False, True) if not item.alpine else (False,):
+                for changed in (False, True):
+                    upstream = index(OTHER_DIGEST if changed or legacy else item.digest)
+                    upstream["manifests"][0]["digest"] = (
+                        OTHER_DIGEST if changed or not legacy else item.digest
+                    )
+                    if legacy:
+                        pinned = {
+                            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": item.digest,
+                        }
+                        responses = [
+                            pinned,
+                            {"os": "linux", "architecture": "amd64"},
+                            upstream,
+                        ]
+                    else:
+                        responses = [index(item.digest), upstream]
+                    with (
+                        self.subTest(
+                            component=component, legacy=legacy, changed=changed
+                        ),
+                        mock.patch.object(
+                            refresh,
+                            "command",
+                            side_effect=[
+                                mock.Mock(stdout=json.dumps(data)) for data in responses
+                            ],
+                        ),
+                    ):
+                        self.assertEqual(
+                            OTHER_DIGEST if changed else item.digest,
+                            refresh.inspect_image(item),
+                        )
+                for bad in (
+                    index(architecture="arm64"),
+                    {**index(), "manifests": index()["manifests"] * 2},
+                ):
+                    responses = responses[:-1] + [bad]
+                    with (
+                        mock.patch.object(
+                            refresh,
+                            "command",
+                            side_effect=[
+                                mock.Mock(stdout=json.dumps(data)) for data in responses
+                            ],
+                        ),
+                        self.assertRaises(refresh.RefreshError),
+                    ):
+                        refresh.inspect_image(item)
+        item = layout("web")
+        with (
+            mock.patch.object(
                 refresh,
                 "command",
-                side_effect=[mock.Mock(stdout=json.dumps(data)) for data in responses],
-            ):
-                if architecture == "amd64":
-                    self.assertEqual(
-                        web.digest, refresh.inspect_image(web, pinned=True)
+                side_effect=[
+                    mock.Mock(stdout=json.dumps(data))
+                    for data in (
+                        {
+                            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": item.digest,
+                        },
+                        {"os": "linux", "architecture": "arm64"},
                     )
-                else:
-                    with self.assertRaises(refresh.RefreshError):
-                        refresh.inspect_image(web, pinned=True)
+                ],
+            ),
+            self.assertRaises(refresh.RefreshError),
+        ):
+            refresh.inspect_image(item)
+
+    def test_probe_blanks_all_proxy_variables_and_suppresses_command_output(self):
+        with (
+            mock.patch.object(
+                refresh, "command", return_value=mock.Mock(returncode=0)
+            ) as run,
+            mock.patch.object(refresh.Probe, "verify_runtime"),
+            refresh.probe(layout("core-api")),
+        ):
+            pass
+        args = run.call_args_list[0].args[0]
+        env = [args[i + 1] for i, arg in enumerate(args) if arg == "--env"]
+        self.assertCountEqual(
+            ["LC_ALL=C"]
+            + [
+                name + "="
+                for base in (
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "FTP_PROXY",
+                    "NO_PROXY",
+                    "ALL_PROXY",
+                )
+                for name in (base, base.lower())
+            ],
+            env,
+        )
+        self.assertNotIn("--privileged", args)
+        self.assertNotIn("--volume", args)
+        with (
+            mock.patch.object(
+                refresh.subprocess,
+                "run",
+                return_value=mock.Mock(
+                    returncode=1,
+                    stderr="https://user:secret@proxy.invalid",
+                    stdout="sensitive",
+                ),
+            ),
+            self.assertRaises(refresh.RefreshError) as error,
+        ):
+            refresh.command(["docker", "exec", "fixture", "apk", "update"])
+        self.assertNotIn("secret", str(error.exception))
+        self.assertNotIn("sensitive", str(error.exception))
+
+    def test_apt_error_and_removal_options_are_required(self):
+        for component in ("web", "ai-service"):
+            item = layout(component)
+            for flag in (b" --error-on=any", b" --no-remove"):
+                changed = item.original.replace(flag, b"")
+                self.assertNotEqual(item.original, changed)
+                with self.assertRaises(AssertionError):
+                    check_debian_packages(self, component, changed.decode())
+                with self.assertRaises(refresh.RefreshError):
+                    layout(component, changed)
 
     def test_rejects_malformed_package_and_timeout(self):
         for name, value in (
@@ -310,7 +433,9 @@ class ResolutionTests(unittest.TestCase):
         def install(_, floors, simulate=False):
             if simulate and "held-pkg" in floors:
                 return mock.Mock(
-                    returncode=1, stdout="", stderr="ERROR: unable to select packages"
+                    returncode=1,
+                    stdout="",
+                    stderr="ERROR: unable to select packages\nhttps://user:secret@proxy.invalid",
                 )
             return mock.Mock(returncode=0, stdout="", stderr="")
 
@@ -327,6 +452,7 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual("2.0-r0", result.packages["safe-pkg"])
         self.assertNotIn("held-pkg", result.packages)
         self.assertIn("held-pkg", result.held[0])
+        self.assertNotIn("secret", result.held[0])
         self.assertEqual(before, result.before)
         self.assertEqual(after, result.after)
 
@@ -427,6 +553,52 @@ class WriteTransactionTests(unittest.TestCase):
             self.assertEqual(2, refresh.main(["--write", "--component", "core-api"]))
         for item in self.layouts:
             self.assertEqual(item.original, item.path.read_bytes())
+
+    def test_digest_only_drift_is_not_an_os_change(self):
+        for item in self.layouts:
+            for digest in (item.digest, OTHER_DIGEST):
+                resolution = refresh.Resolution(
+                    item.packages, item.stamps, [], item.packages, item.packages
+                )
+                if item.alpine:
+                    responses = [index(item.digest), index(digest)]
+                else:
+                    upstream = index(OTHER_DIGEST)
+                    upstream["manifests"][0]["digest"] = digest
+                    responses = [
+                        {
+                            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": item.digest,
+                        },
+                        {"os": "linux", "architecture": "amd64"},
+                        upstream,
+                    ]
+                with (
+                    mock.patch.object(refresh, "ROOT", self.root),
+                    mock.patch.object(
+                        refresh,
+                        "command",
+                        side_effect=[
+                            mock.Mock(stdout=json.dumps(data)) for data in responses
+                        ],
+                    ),
+                    mock.patch.object(
+                        refresh,
+                        "resolve_alpine" if item.alpine else "resolve_debian",
+                        return_value=resolution,
+                    ),
+                    mock.patch.object(refresh, "snapshots", return_value={}),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(
+                        0, refresh.main(["--check", "--component", item.component])
+                    )
+                self.assertEqual(item.original, item.path.read_bytes())
+                self.assertEqual(
+                    digest != item.digest,
+                    "digest drift; Dependabot" in output.getvalue(),
+                )
+                self.assertIn("No OS package edits", output.getvalue())
 
     def test_write_all_and_second_write_is_noop(self):
         changes = self.changes()

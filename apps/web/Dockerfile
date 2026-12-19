@@ -67,8 +67,8 @@ RUN mkdir -p /etc/ssl/certs \
         'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
         'Check-Valid-Until: no' \
         > /etc/apt/sources.list.d/debian.sources \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+    && apt-get update --error-on=any \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-remove --no-install-recommends \
         libpcre2-8-0=10.42-1+deb12u2 \
         perl-base=5.36.0-7+deb12u4 \
     && rm -rf /var/lib/apt/lists/* \

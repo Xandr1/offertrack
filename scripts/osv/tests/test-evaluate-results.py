@@ -430,6 +430,76 @@ def load_workflow(source):
     return YAML(typ="safe", pure=True).load(source)
 
 
+class DependabotPolicyTest(unittest.TestCase):
+    def assert_policy(self, config):
+        self.assertEqual({"version", "updates"}, set(config))
+        self.assertIs(type(config["version"]), int)
+        self.assertEqual(2, config["version"])
+        entries = config["updates"]
+        self.assertCountEqual(["npm", "maven", "pip", "github-actions", "docker"],
+                              [entry["package-ecosystem"] for entry in entries])
+        updates = {entry["package-ecosystem"]: entry for entry in entries}
+        for entry in entries:
+            self.assertIs(type(entry["open-pull-requests-limit"]), int)
+        for ecosystem, directory, group in (
+            ("npm", "/", "npm-security"), ("maven", "/apps/core-api", "maven-security"),
+            ("pip", "/apps/ai-service", "python-security"), ("github-actions", "/", "actions-security"),
+        ):
+            self.assertEqual({
+                "package-ecosystem": ecosystem, "directory": directory,
+                "schedule": {"interval": "monthly"}, "open-pull-requests-limit": 0,
+                "groups": {group: {"applies-to": "security-updates", "patterns": ["*"]}},
+            }, updates[ecosystem])
+        docker = updates["docker"]
+        self.assertEqual({"package-ecosystem", "directories", "schedule", "open-pull-requests-limit", "allow", "ignore"}, set(docker))
+        self.assertEqual({"interval": "weekly"}, docker["schedule"])
+        self.assertEqual(1, docker["open-pull-requests-limit"])
+        self.assertCountEqual(["/apps/core-api", "/apps/web", "/apps/ai-service"], docker["directories"])
+        self.assertCountEqual([{"dependency-name": name} for name in ("eclipse-temurin", "node", "python")], docker["allow"])
+        ignores = deepcopy(docker["ignore"])
+        for entry in ignores:
+            entry["versions"] = [re.sub(r"^>=\s*", ">= ", value) for value in entry["versions"]]
+        self.assertCountEqual([
+            {"dependency-name": name, "versions": [version]}
+            for name, version in (("eclipse-temurin", ">= 26"), ("node", ">= 25"), ("python", ">= 3.12"))
+        ], ignores)
+
+    def test_application_image_policy(self):
+        source = (REPOSITORY_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+        config = load_workflow(source)
+        self.assert_policy(config)
+        equivalent = deepcopy(config)
+        equivalent["updates"].reverse()
+        docker = equivalent["updates"][0]
+        for key in ("directories", "allow", "ignore"):
+            docker[key].reverse()
+        docker["ignore"][0]["versions"][0] = docker["ignore"][0]["versions"][0].replace(" ", "")
+        emitter = YAML(typ="safe", pure=True)
+        emitter.default_flow_style = True
+        output = StringIO()
+        emitter.dump(equivalent, output)
+        self.assertNotEqual(source, output.getvalue())
+        self.assert_policy(load_workflow(output.getvalue()))
+
+    def test_policy_regressions(self):
+        config = load_workflow((REPOSITORY_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
+        for key, value in (
+            ("open-pull-requests-limit", 2), ("open-pull-requests-limit", True), ("schedule", {"interval": "daily"}),
+            ("directories", ["/"]), ("allow", [{"dependency-name": "*"}]),
+            ("ignore", [{"dependency-name": "python", "versions": [">= 3.13"]}]),
+        ):
+            damaged = deepcopy(config)
+            docker = next(entry for entry in damaged["updates"] if entry["package-ecosystem"] == "docker")
+            docker[key] = value
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                self.assert_policy(damaged)
+        for key, value in (("open-pull-requests-limit", 1), ("open-pull-requests-limit", False), ("groups", {})):
+            damaged = deepcopy(config)
+            next(entry for entry in damaged["updates"] if entry["package-ecosystem"] == "npm")[key] = value
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                self.assert_policy(damaged)
+
+
 def command_lines(step):
     lines = (line.strip() for line in step.get("run", "").splitlines())
     script = "\n".join(line for line in lines if line and not line.startswith("#"))

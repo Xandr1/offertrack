@@ -56,7 +56,7 @@ See the [OSV range specification](https://ossf.github.io/osv-schema/#affectedran
 
 From the repository root, create a dedicated Python 3.11 environment, install
 the shared pip pin, then install the wheel pins and hashes from
-`scripts/osv/requirements.txt`. The workflow contract tests use `ruamel.yaml`
+`scripts/osv/requirements.txt`. The workflow and Dependabot policy contract tests use `ruamel.yaml`
 in safe YAML 1.2 mode. The evaluator itself uses the comparator wheels.
 
 ```bash

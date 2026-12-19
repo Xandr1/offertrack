@@ -164,7 +164,9 @@ Exit 0 means no actionable OS changes or a successful write, exit 1 means
 package changes are available in check mode, and exit 2 means validation or
 resolution failed. The command inspects the checked-out immutable pin, reports
 upstream digest drift separately, and checks runtime packages even when no
-digest changed. Dependabot owns FROM updates. The script updates only package
+digest changed. Index pins compare with the current index, while existing
+amd64 manifest pins compare with the current amd64 child. Digest drift alone
+returns 0. Dependabot owns FROM updates. The script updates only package
 constraints and associated Debian snapshot arguments.
 
 The resolver uses bounded, disposable amd64 containers and the native signed
@@ -172,7 +174,8 @@ package indexes. Alpine minimums preserve packages already upgraded by the
 Dockerfile and add targeted minimums for remaining available upgrades. Debian
 resolves both archive timestamps together against the current suite and keyring,
 and freezes the exact package versions needed to reproduce the validated
-transaction. Package holds are reported with the reason. Missing mandatory
+transaction. Both runtime builds and probes fail on any APT index error and
+disallow package removals. Package holds are reported with the reason. Missing mandatory
 pins, invalid metadata and unsafe package transactions fail the run. Review the
 sorted plan, including inherited packages, and rerun `--write` to confirm no
 additional edits with the same repository inputs. The command neither requires
@@ -323,7 +326,9 @@ The reviewed Temurin baseline is Java 25.0.5.1+2, which contains the
 The BusyBox minimum also upgrades `busybox-binsh` and `ssl_client` to at least
 `1.37.0-r34`. The pinned base provides `musl-utils` at `1.2.5-r24` or newer.
 Runtime probes verify these installed minima independently of the explicit
-constraints.
+constraints. Production smoke verifies the final containers' exact Java release
+and build, Node and Python versions against their committed tags, and checks all
+reviewed Alpine package minima with the native comparator using local images.
 
 The Brotli minimum preserves the fix for `CVE-2026-111497`, which affected
 the inherited `1.2.0-r0` package. See the [Alpine package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/brotli-libs)
