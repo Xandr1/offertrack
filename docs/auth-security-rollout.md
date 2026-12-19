@@ -53,16 +53,20 @@ The cutover requires a maintenance window and reauthentication. Follow
    while staging is ON. Serialize privileged Terraform and manual migration work
    with lifecycle/deployment operations; never start a migration outside their
    shared operation lock while an OFF operation could run.
-   Preserve its order: verify/promote AI; execute the additive Flyway migration
-   job; verify/promote the session-aware Core candidate; build Web with the final
-   Core URL; verify/promote the Web candidate. A failed phase stops the sequence.
+   Preserve the [deployment workflow order](gcp-staging-infrastructure.md#deployment-workflow-and-rollback):
+   prepare all three immutable images (Web with the final Core URL), scan their
+   exact digests and pass the aggregate gate before any candidate or migration.
+   Verify/promote AI; execute the additive Flyway migration job;
+   verify/promote the session-aware Core candidate; verify/promote the already
+   scanned Web candidate. A failed phase stops the sequence.
 4. For Core, verify candidate readiness and authenticated dependency health
    using its pinned health key, plus the workflow's runtime URL/session checks.
-   For Web, verify the candidate `/login` probe. The public
-   `X-OfferTrack-Route: candidate` header only selects these probe routes; it
+   For Web, verify the candidate `/login` probe, which can pass while maintenance
+   is enabled. The public `X-OfferTrack-Route: candidate` header only selects these probe routes; it
    grants no authentication or maintenance exemption for application routes.
 5. Confirm serving revisions, immutable digests, migration success, and matching
-   Web/Core/sender configuration. Before reopening, the separate mail trigger
+   Web/Core/sender configuration. Before reopening, the
+   [separate mail trigger](#auth-mail-delivery-and-rollout-gate)
    must be operational under an approved rollout, with backlog checks and
    controlled end-to-end delivery. Web's public API URL is compiled into its image,
    so a runtime environment change alone is insufficient. Run staging smoke while
@@ -78,17 +82,20 @@ The cutover requires a maintenance window and reauthentication. Follow
 
 ## Real-browser acceptance
 
-Use authorized disposable staging accounts. Run the opt-in deployed-service
-suite (it starts no servers):
+With separate live acceptance authorization, use disposable staging accounts.
+Run the opt-in deployed-service suite (it starts no servers), selecting one
+project per invocation and supplying a different authorized account for each
+project:
 
 ```bash
 E2E_BASE_URL="https://staging.${STAGING_BASE_DOMAIN}" \
 E2E_API_URL="https://api.staging.${STAGING_BASE_DOMAIN}" \
   pnpm --dir apps/web exec playwright test \
-  --config playwright.auth-staging.config.ts
+  --config playwright.auth-staging.config.ts --project=chromium
 ```
 
-Supply `E2E_STAGING_EMAIL` and `E2E_STAGING_PASSWORD` through the local process
+Repeat with `--project=firefox` and `--project=webkit`, setting the corresponding
+account for each run. Supply `E2E_STAGING_EMAIL` and `E2E_STAGING_PASSWORD` through the local process
 environment; never commit or print them. Keep traces, HAR, storage-state uploads,
 videos, and credential-bearing screenshots disabled.
 
@@ -119,8 +126,12 @@ logins). Across Chromium, Firefox, and WebKit, the shared staging account
 would need fifteen login attempts within one window, exceeding the default
 five-per-email limit per 15 minutes. Fifteen of the twenty IP attempts
 would leave five in a clean IP window.
-Use separate staging accounts for each browser project and confirm that the
-shared source IP has adequate remaining quota before authorized acceptance.
+Use one project per authorized account and confirm that both the account and
+shared source IP have adequate remaining quota before each invocation. Consult
+the effective limits (defaults in [Core configuration](../apps/core-api/src/main/resources/application.yml))
+and other traffic in the same window. If quota is
+insufficient, defer the run until a new window. Treat unexpected 429 responses
+as failures and preserve quota, assertions and retry behavior.
 
 Run `E2E_RATE_LIMIT_PROBE=true` separately when consuming that source IP's login
 window is acceptable; forged forwarding headers must not select a different
@@ -243,14 +254,17 @@ During maintenance stop incompatible producers and consumers before changing
 digests. Protected reads and writes require the Web revision that sends the original
 UI account in X-Expected-User-Id on every attempt. Core rejects missing or
 mismatched values before a controller can access account data or make changes, including when a fresh
-CSRF token belongs to a different account. Deploy matching Core and Web
-revisions in the existing order and keep maintenance until both are ready. Preserve queued work, hashes, consumed links and session revocations.
+CSRF token belongs to a different account. Preserve the authenticated
+`GET /api/me` identity bootstrap without an expected-account header. Deploy matching Core and Web
+revisions in the existing order and keep maintenance until both are ready.
+Preserve queued work, hashes, consumed links and session revocations.
 When OFF or maintenance requires suspension, pause the proposed scheduler and
 stop incompatible executions. Resume once the database and matching Core
 and sender are ready. Verify a working trigger, backlog count, oldest-due age,
 failure and expired-lease categories and controlled delivery before user traffic.
 If any gate fails, retain maintenance and roll forward or use a tested compatible
-session-aware release. No destructive cleanup or backup restore is part of rollout.
+session-aware release following [staging recovery](#staging-recovery).
+No destructive cleanup or backup restore is part of rollout.
 
 Use only authorized test recipients for real-browser, Google, SMTP/TLS,
 SPF/DKIM/DMARC, bounce and link-rewriting checks. Verify sanitized log sinks
