@@ -185,6 +185,14 @@ class ImageAndPackageContractTests(unittest.TestCase):
         ambiguous["manifests"] *= 2
         with self.assertRaises(refresh.RefreshError):
             refresh.image_index(ambiguous)
+        malformed = index()
+        malformed["mediaType"] = []
+        with self.assertRaises(refresh.RefreshError):
+            refresh.image_index(malformed)
+        malformed = index()
+        malformed["manifests"][0]["mediaType"] = {}
+        with self.assertRaises(refresh.RefreshError):
+            refresh.image_index(malformed)
         web = layout("web")
         manifest = {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -405,6 +413,20 @@ class WriteTransactionTests(unittest.TestCase):
                 )
             )
         return result
+
+    def test_malformed_manifest_returns_failure_without_writes(self):
+        malformed = index(self.layouts[0].digest)
+        malformed["mediaType"] = []
+        with (
+            mock.patch.object(refresh, "ROOT", self.root),
+            mock.patch.object(
+                refresh, "command", return_value=mock.Mock(stdout=json.dumps(malformed))
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(2, refresh.main(["--write", "--component", "core-api"]))
+        for item in self.layouts:
+            self.assertEqual(item.original, item.path.read_bytes())
 
     def test_write_all_and_second_write_is_noop(self):
         changes = self.changes()

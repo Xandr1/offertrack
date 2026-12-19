@@ -27,14 +27,14 @@ TAGS = {
 }
 SUITES = {"web": "bookworm", "ai-service": "trixie"}
 DIGEST = r"sha256:[0-9a-f]{64}"
-INDEX_TYPES = {
+INDEX_TYPES = (
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
-}
-MANIFEST_TYPES = {
+)
+MANIFEST_TYPES = (
     "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
-}
+)
 CORE_FLOORS = {
     "brotli-libs": "1.2.1-r0",
     "busybox": "1.37.0-r34",
