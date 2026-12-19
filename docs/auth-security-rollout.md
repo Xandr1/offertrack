@@ -99,6 +99,13 @@ account for each run. Supply `E2E_STAGING_EMAIL` and `E2E_STAGING_PASSWORD` thro
 environment; never commit or print them. Keep traces, HAR, storage-state uploads,
 videos, and credential-bearing screenshots disabled.
 
+For each project, confirm all credential-dependent session tests in
+[auth-session.spec.ts](../apps/web/e2e/auth-session.spec.ts) actually ran and passed:
+cross-tab refresh/logout, reauthentication without Web Locks, and logout-all.
+Any skipped, missing or failed credential-dependent session test invalidates
+staging acceptance, even if Playwright exits successfully. Local-only scenarios
+and the separately authorized rate-limit probe retain their existing skip rules.
+
 Verify Chromium, Firefox, and WebKit with third-party cookies blocked: password
 login, reload with access removed and refresh retained, multi-tab refresh/logout,
 logout-all, and failed refresh returning to login. Inspect cookies on a Core URL
