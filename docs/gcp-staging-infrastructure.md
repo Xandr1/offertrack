@@ -419,14 +419,17 @@ scans, candidates, migration, promotion, and smoke, and is released in an
 `always()` step. Interrupted attempts require terminal-owner verification before
 the next operation can take ownership.
 
-The order is fixed:
+The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixed:
 
-1. authenticate through WIF as the deployer and configure Artifact Registry;
-2. reuse immutable tags, building/publishing only missing Core/AI and staging Web variants;
+1. authenticate through WIF as the deployer, acquire the lifecycle lock, verify
+   ON and the remaining lease, and configure Artifact Registry;
+2. reuse immutable tags, building/publishing only missing Core/AI and staging Web variants
+   using [image preparation](../scripts/staging/prepare-deployment-images.sh) and
+   the canonical Core URL before any candidate or migration;
 3. resolve all three digests, scan each exact registry reference, and pass the aggregate gate;
 4. create AI at zero traffic, call its IAM-authenticated health endpoint, then
    promote it and check health at its deterministic URL;
-5. update the migration job definition to the Core digest;
+5. recheck the lease, then update the migration job definition to the Core digest;
 6. execute the job once and wait for a successful result;
 7. create Core at zero traffic, resolve the dedicated health-secret version
    from that revision, and require readiness plus authenticated dependency
@@ -446,9 +449,15 @@ and immutable images for a manual traffic rollback. Database changes must be
 forward/backward compatible with the previously serving Core because schema is
 not rolled back automatically.
 
-Manual application rollback selects an older known-good service revision in
-Cloud Run and moves traffic to it. Do not change its image reference and do not
-roll the schema backward automatically. Restore Terraform-shaped `100% latest`
+Manual application rollback selects an older known-good compatible service revision in
+Cloud Run and moves traffic to it. For auth, use only a previously verified
+session-aware Core and compatible Web/sender revisions under the
+[auth recovery and rollback rules](auth-security-rollout.md#staging-recovery).
+Keep maintenance until the [mail delivery gate](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate)
+is satisfied. The proposed scheduled auth-mail sender is separate from the
+migration job and requires its own approved rollout. Do not change the image
+reference or roll the schema backward automatically. Restore Terraform-shaped
+`100% latest`
 traffic before a later routine deployment, or intentionally reconcile the
 manual rollback state first.
 
@@ -474,8 +483,10 @@ consumer step's `AI_ID_TOKEN` environment variable; smoke fails if it is absent
 or blank. AI authorization headers reach curl through standard input.
 
 It fails rather than skipping a downstream check. It reads no application
-secret. Browser OAuth redirect, secure-cookie, and CSRF acceptance is a separate
-real-browser staging test after Google OAuth callback registration.
+secret. Web `/login` can pass under maintenance and does not establish that
+auth routes are open. Browser OAuth redirect, secure-cookie, and CSRF acceptance
+is a separate [authorized real-browser staging test](auth-security-rollout.md#real-browser-acceptance)
+after Google OAuth callback registration and reopening traffic.
 
 ## Terraform inputs, outputs, and validation
 
@@ -916,8 +927,9 @@ URL, rate-limit, and numeric dependency-health configuration. It rejects
 remaining tags with an instruction to clean them through OFF. It persists the
 lease **before** enabling anything, waits for pending SQL operations, patches
 only `activationPolicy=ALWAYS` with `settingsVersion`, and bounds SQL polling.
-It restores **AI → Core → Web** to service-level `AUTOMATIC`, preserving all
-min/max settings, template/image, and traffic distribution. The REST PATCH sends
+It restores **AI → Core → Web** to service-level `AUTOMATIC`, preserving existing
+revisions, all min/max settings, template/image, and traffic distribution. The
+REST PATCH sends
 `scalingMode: AUTOMATIC` and `manualInstanceCount: null` with exactly
 `updateMask=scaling.scalingMode,scaling.manualInstanceCount`; shutdown keeps
 `MANUAL/0`. Reconciliation accepts a cleared count returned as null or omitted,
@@ -931,7 +943,8 @@ It verifies AI
 the **serving** revision's pinned dedicated key, and Web `/login`. Dependency
 health proves the private DB/Core-to-AI path; the GitHub runner never connects
 to the private SQL address. It reports ON and UTC expiration only after these
-checks. If edge maintenance remains enabled, ON reports operator action through
+checks. The `/login` probe can pass despite maintenance. If edge maintenance
+remains enabled, ON reports operator action through
 the existing Terraform rollout; it does not reopen auth/application traffic.
 
 OFF checks for active, pending, or cancelling migration executions before any

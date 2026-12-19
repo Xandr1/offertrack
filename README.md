@@ -36,7 +36,7 @@ Maven is provided through the repository Maven Wrapper.
 
 ## Local development
 
-Create the local environment file:
+If no local environment file exists, create it:
 
 ```bash
 cp .env.example .env
@@ -117,6 +117,9 @@ and cause missing-table-class compilation errors. When overriding `DATABASE_URL`
 also supply `DB_USER` and `DB_PASSWORD` consistently for codegen and Maven.
 
 ## Testing
+
+Use the [validation guide](docs/validation.md) to choose checks by change area,
+prepare isolated local infrastructure, and understand hook and CI coverage.
 
 Run the main local validation:
 
