@@ -2,6 +2,8 @@
 
 FROM --platform=linux/amd64 node:24.21.0-bookworm-slim@sha256:713cfbf4a0ac19f40e1bb9919893e126b74a5c8cf5d0623c9f89515c8f74c6fa AS base
 
+FROM base AS build-base
+
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -11,7 +13,7 @@ RUN npm install --global pnpm@12.29.0 \
 
 WORKDIR /workspace
 
-FROM base AS dependencies
+FROM build-base AS dependencies
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json ./apps/web/package.json
@@ -36,7 +38,7 @@ RUN test -n "$APP_ENV" \
     && APP_ENV="$APP_ENV" NEXT_PUBLIC_API_URL="$NEXT_PUBLIC_API_URL" \
       pnpm --dir apps/web run build
 
-FROM --platform=linux/amd64 node:24.21.0-bookworm-slim@sha256:713cfbf4a0ac19f40e1bb9919893e126b74a5c8cf5d0623c9f89515c8f74c6fa AS runtime
+FROM --platform=linux/amd64 base AS runtime
 
 ARG DEBIAN_SNAPSHOT=20261006T203214Z
 ARG DEBIAN_SECURITY_SNAPSHOT=20261006T205323Z
@@ -65,8 +67,8 @@ RUN mkdir -p /etc/ssl/certs \
         'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
         'Check-Valid-Until: no' \
         > /etc/apt/sources.list.d/debian.sources \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+    && apt-get update --error-on=any \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-remove --no-install-recommends \
         libpcre2-8-0=10.42-1+deb12u2 \
         perl-base=5.36.0-7+deb12u4 \
     && rm -rf /var/lib/apt/lists/* \

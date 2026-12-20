@@ -43,9 +43,10 @@ offertrack/ai-service:local
 ```
 
 `--tag` defaults to `local`. `--components` accepts a comma-separated selection
-of `web`, `core-api`, and `ai-service` and defaults to all three. This lets the
-staging workflow publish Core and AI, then build only Web with the deterministic
-Core URL after Core passes its canonical readiness check. `--app-env` is required
+of `web`, `core-api`, and `ai-service` and defaults to all three. The staging
+workflow prepares all three immutable images, including Web with the final
+public Core URL, and scans their resolved digests before creating any candidate
+revision or running the migration. `--app-env` is required
 when Web is selected and accepts exactly
 `local`, `development`, `test`, `e2e`, `staging`, or `production`.
 `--next-public-api-url` is also required when Web is selected. The validator rejects credentials,
@@ -127,6 +128,72 @@ The proposed Cloud Run Job and rollout details are in the
 AI installs production dependencies into `/opt/venv` and copies only that
 virtual environment and application code into its runtime stage. The builder's
 `/usr/local` is not copied.
+
+## Runtime image maintenance
+
+Dependabot checks the three application Dockerfiles weekly, with a shared limit
+of one open Docker version-update PR. The permitted runtime lines are Temurin 25
+JRE on Alpine 3.23, Node 24 on Bookworm slim, and Python 3.11 on Trixie slim.
+Web and AI each declare their external base once; their independent builder and
+runtime stages inherit that same pristine base. Keep explicit version tags and
+immutable digests. The pre-existing Web and AI pins identify amd64 manifests;
+their exact contents are retained for the initial refactor. Future Dependabot
+updates must pin the multi-platform index and contain a linux/amd64 image.
+
+An incoming base-image PR can contain a version bump or a digest-only rebuild
+without an associated CVE. Review the first hosted Dependabot run after merge
+in the repository's Dependabot update logs. Confirm that all three Dockerfiles
+are discovered, the image names and runtime tag suffixes (including Temurin's
+underscore build number) are parsed correctly, the supported version lines and
+PR limit are respected, and digest-only proposals retain explicit tags. Inspect
+each proposed index with `docker buildx imagetools inspect`. Hosted behavior
+must be established from the actual run.
+
+Routine OS package maintenance is a separate developer command, run from the
+repository root with Python 3, Docker and Buildx:
+
+```bash
+python3 scripts/containers/refresh-runtime-images.py --check
+python3 scripts/containers/refresh-runtime-images.py --write --component core-api
+python3 scripts/containers/refresh-runtime-images.py --write
+```
+
+`--check` is the default and makes no tracked-file edits. The optional
+`--component` accepts `core-api`, `web`, or `ai-service`; omission selects all.
+Exit 0 means no actionable OS changes or a successful write, exit 1 means
+package changes are available in check mode, and exit 2 means validation or
+resolution failed. The command inspects the checked-out immutable pin, reports
+upstream digest drift separately, and checks runtime packages even when no
+digest changed. Index pins compare with the current index, while existing
+amd64 manifest pins compare with the current amd64 child. Digest drift alone
+returns 0. Dependabot owns FROM updates. The script updates only package
+constraints and associated Debian snapshot arguments.
+
+The resolver uses bounded, disposable amd64 containers and the native signed
+package indexes. Alpine minimums preserve packages already upgraded by the
+Dockerfile and add targeted minimums for remaining available upgrades. Debian
+resolves both archive timestamps together against the current suite and keyring,
+and freezes the exact package versions needed to reproduce the validated
+transaction. Both runtime builds and probes fail on any APT index error and
+disallow package removals. Package holds are reported with the reason. Missing mandatory
+pins, invalid metadata and unsafe package transactions fail the run. Review the
+sorted plan, including inherited packages, and rerun `--write` to confirm no
+additional edits with the same repository inputs. The command neither requires
+an application database nor starts an application server.
+
+BuildKit may reuse a previous `RUN` layer even when Alpine publishes a later
+revision. Use an initially empty dedicated builder for security validation, or
+explicitly invalidate the affected build cache. Debian snapshot timestamps freeze
+the package indexes; moving a timestamp alone is insufficient to upgrade an
+installed package. The updater does not make timestamp-only edits. Review each
+package change, run the container contract suite, rebuild and smoke all three
+images, verify the AI runtime boundary, and scan the exact resulting images.
+The existing aggregate vulnerability gate applies to the actual builds.
+
+If an image update needs rollback, use an already verified immutable image
+whose runtime, database schema, session and mail processing contracts remain
+compatible. Follow the [staging rollback runbook](gcp-staging-infrastructure.md#deployment-workflow-and-rollback)
+and [auth recovery rules](auth-security-rollout.md#staging-recovery).
 
 ## Container smoke suite
 
@@ -247,9 +314,22 @@ packages below.
 | Packages | Minimum version |
 | --- | --- |
 | `brotli-libs` | `1.2.1-r0` |
+| `busybox` | `1.37.0-r34` |
 | `libcrypto3`, `libssl3`, `openssl` | `3.5.10-r0` |
 | `libexpat` | `2.8.5-r0` |
+| `libfontenc` | `1.1.10-r0` |
 | `p11-kit`, `p11-kit-trust` | `0.26.2-r0` |
+| `zlib` | `1.4-r0` |
+
+The reviewed Temurin baseline is Java 25.0.5.1+2, which contains the
+[November 2026 Java security fix](https://adoptium.net/news/2026/11/temurin-november-2026-cspu-java4shell).
+The BusyBox minimum also upgrades `busybox-binsh` and `ssl_client` to at least
+`1.37.0-r34`. The pinned base provides `musl-utils` at `1.2.5-r24` or newer.
+Runtime probes verify these installed minima independently of the explicit
+constraints. Production smoke invokes the updater's local `--verify-running`
+mode to verify the final containers' exact Java release
+and build, Node and Python versions against their committed tags, and checks all
+reviewed Alpine package minima with the native comparator using local images.
 
 The Brotli minimum preserves the fix for `CVE-2026-111497`, which affected
 the inherited `1.2.0-r0` package. See the [Alpine package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/brotli-libs)

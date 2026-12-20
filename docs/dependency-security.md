@@ -5,6 +5,13 @@ production-image Trivy policy, including the non-blocking accepted residual
 risk for HIGH/CRITICAL findings without an upstream fix, is documented in
 [Production container images](container-images.md#container-vulnerability-policy).
 
+Dependabot source dependency and GitHub Actions configurations retain their
+security-update groups and zero version-update PR limits. Docker is the explicit
+exception. Weekly version updates for the three application base images may
+appear without a CVE, including digest-only rebuilds. Image variants, immutable
+pins, native OS package maintenance and required review are documented in
+[runtime image maintenance](container-images.md#runtime-image-maintenance).
+
 **OSV dependency scan (advisory)** runs pinned OSV-Scanner 2.3.8 on every pull
 request, including source-only changes. Use `workflow_dispatch` for diagnostics.
 There is no scheduled or push scan. Advisories published between PRs can go
@@ -49,7 +56,7 @@ See the [OSV range specification](https://ossf.github.io/osv-schema/#affectedran
 
 From the repository root, create a dedicated Python 3.11 environment, install
 the shared pip pin, then install the wheel pins and hashes from
-`scripts/osv/requirements.txt`. The workflow contract tests use `ruamel.yaml`
+`scripts/osv/requirements.txt`. The workflow and Dependabot policy contract tests use `ruamel.yaml`
 in safe YAML 1.2 mode. The evaluator itself uses the comparator wheels.
 
 ```bash
@@ -229,8 +236,10 @@ from `3.5.8-r0` to `3.5.9-r0` after the Alpine 3.23 repository replaced the prio
 revision with the upstream security update. See the [Alpine package](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/openssl)
 and [OpenSSL release notes](https://openssl-library.org/news/openssl-3.5-notes/).
 
-Those three packages now require `3.5.10-r0` or later. Core uses minimums for
-all seven [targeted Alpine packages](container-images.md#container-vulnerability-policy).
+Those three packages now require `3.5.10-r0` or later. Core uses
+[targeted Alpine minimums](container-images.md#container-vulnerability-policy),
+including the BusyBox, libfontenc and zlib fixes. Temurin uses Java 25.0.5.1+2
+or a newer fixed Java 25 build.
 Exact package pins can fail when the configured repositories replace older
 revisions. A fresh build of the same commit can resolve newer signed packages
 that satisfy the minimums while keeping the Temurin base digest fixed. Scan the
