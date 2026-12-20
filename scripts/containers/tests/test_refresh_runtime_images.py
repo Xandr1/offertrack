@@ -59,6 +59,49 @@ def layout(component, original=None, root=ROOT):
 
 
 class ImageAndPackageContractTests(unittest.TestCase):
+    def test_package_block_formatting_and_missing_terminator_are_bounded(self):
+        # A long continued package list makes backtracking on a missing tail
+        # impractical. Exercise valid and invalid layouts in a bounded process.
+        for component in refresh.COMPONENTS:
+            item = layout(component)
+            extra = {
+                f"fixture-pkg-{i}": "1.0-r0" if item.alpine else "1.0-1"
+                for i in range(60)
+            }
+            packages = item.packages | extra
+            expanded = refresh.render(item, packages, item.stamps)
+            tail = b"&& addgroup" if item.alpine else b"&& rm -rf /var/lib/apt/lists/*"
+            formatted = expanded.replace(tail, tail.replace(b"&& ", b"&&  "))
+            self.assertNotEqual(expanded, formatted)
+            malformed = expanded.replace(tail, b"&& unexpected-terminator")
+            self.assertNotEqual(expanded, malformed)
+            for fixture, expected in ((formatted, 0), (malformed, 2)):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import runpy,sys; from pathlib import Path; module=runpy.run_path(sys.argv[1]);\ntry: module['parse_layout'](sys.argv[2], Path('Dockerfile'), sys.stdin.buffer.read())\nexcept module['RefreshError']: sys.exit(2)",
+                        str(ROOT / "scripts/containers/refresh-runtime-images.py"),
+                        component,
+                    ],
+                    input=fixture,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(
+                    expected, result.returncode, result.stderr.decode(errors="replace")
+                )
+            parsed = layout(component, formatted)
+            self.assertEqual(packages, parsed.packages)
+            self.assertEqual(formatted, refresh.render(parsed, packages, item.stamps))
+            updated = refresh.render(
+                parsed,
+                packages | {"fixture-extra": "1.0-r0" if item.alpine else "1.0-1"},
+                item.stamps,
+            )
+            self.assertIn(tail.replace(b"&& ", b"&&  "), updated)
+
     def test_legitimate_bot_tag_and_digest_updates(self):
         tags = {
             "core-api": b"eclipse-temurin:25.0.6_9-jre-alpine-3.23",
@@ -286,7 +329,7 @@ class ImageAndPackageContractTests(unittest.TestCase):
             mock.patch.object(
                 refresh, "command", return_value=mock.Mock(returncode=0)
             ) as run,
-            mock.patch.object(refresh.Probe, "verify_runtime"),
+            mock.patch.object(refresh.Container, "verify_runtime"),
             refresh.probe(layout("core-api")),
         ):
             pass

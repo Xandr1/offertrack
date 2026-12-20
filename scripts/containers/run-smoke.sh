@@ -584,7 +584,7 @@ WEB_CONTAINER_COMMAND="$(
   || fail "Web container command is '$WEB_CONTAINER_COMMAND', expected node server.js"
 assert_pid_command core-api java -jar /app/app.jar
 
-"$PYTHON_BIN" "$REPO_ROOT/scripts/containers/verify-runtime-versions.py" \
+"$PYTHON_BIN" "$REPO_ROOT/scripts/containers/refresh-runtime-images.py" --verify-running \
   "$(container_id core-api)" "$(container_id web)" "$(container_id ai-service)" \
   || fail "Final runtime version or Alpine security minimum check failed"
 

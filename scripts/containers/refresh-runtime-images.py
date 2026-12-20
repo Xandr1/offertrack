@@ -286,8 +286,8 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
             parts + (0,) * (4 - len(parts)) + (int(build),) >= (25, 0, 5, 1, 2),
             "Java build is below the security baseline",
         )
-        header = r"(?m)^RUN[ \t]+apk[ \t]+add[ \t]+--no-cache[ \t]+--upgrade"
-        tail = r"(?=[ \t]+&&[ \t]+addgroup)"
+        header = r"RUN[ \t]+apk[ \t]+add[ \t]+--no-cache[ \t]+--upgrade"
+        tail = r"&&[ \t]+addgroup(?:[ \t]|$)"
         package_pattern = r"(?P<quote>['\"])(?P<name>[a-zA-Z0-9+_.-]+)>=(?P<value>[^'\"]+)(?P=quote)[ \t]+\\"
         required = set(CORE_FLOORS) - {"busybox-binsh", "ssl_client", "musl-utils"}
         require(
@@ -298,8 +298,8 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
         )
         stamps = None
     else:
-        header = r"(?m)^[ \t]+&& DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-remove --no-install-recommends"
-        tail = r"(?=[ \t]+&& rm -rf /var/lib/apt/lists/\*)"
+        header = r"&&[ \t]+DEBIAN_FRONTEND=noninteractive[ \t]+apt-get[ \t]+install[ \t]+--yes[ \t]+--no-remove[ \t]+--no-install-recommends"
+        tail = r"&&[ \t]+rm[ \t]+-rf[ \t]+/var/lib/apt/lists/\*(?:[ \t]|$)"
         package_pattern = r"(?P<name>[a-z0-9+.-]+)=(?P<value>[^\s]+)[ \t]+\\"
         required = DEBIAN_REQUIRED[component]
         stamps_list = []
@@ -346,22 +346,31 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
                 and "> /etc/ssl/certs/ca-certificates.crt" in runtime,
                 "Unsupported Web CA bootstrap",
             )
-    matches = list(
-        re.finditer(
-            header + r"[ \t]+\\\n(?P<packages>(?:[ \t]+[^\n]+\\\n)+?)" + tail, runtime
-        )
-    )
-    require(len(matches) == 1, "Unsupported package install layout")
+    # Read one continued argument per line. A malformed terminator or argument
+    # must fail immediately, regardless of the number of preceding packages.
+    lines = runtime.splitlines(keepends=True)
+    headers = [
+        i
+        for i, line in enumerate(lines)
+        if re.fullmatch(header + r"[ \t]+\\", line.strip())
+    ]
+    require(len(headers) == 1, "Unsupported package install layout")
+    first_package = headers[0] + 1
+    start = end = runtime_start + sum(len(line) for line in lines[:first_package])
     packages = {}
-    for line in matches[0]["packages"].splitlines():
+    for line in lines[first_package:]:
+        if re.match(tail, line.strip()):
+            break
         match = re.fullmatch(package_pattern, line.strip())
         require(match is not None, "Unsupported package argument")
         name, value = match["name"], match["value"]
         package_valid(name, value, alpine)
         require(name not in packages, f"Duplicate package argument: {name}")
         packages[name] = value
+        end += len(line)
+    else:
+        raise RefreshError("Missing package block terminator")
     require(required <= packages.keys(), "Missing required package constraint")
-    start, end = matches[0].span("packages")
     return Layout(
         component,
         path,
@@ -372,7 +381,7 @@ def parse_layout(component: str, path: Path, original: bytes) -> Layout:
         version,
         digest,
         packages,
-        (runtime_start + start, runtime_start + end),
+        (start, end),
         stamps,
     )
 
@@ -427,10 +436,11 @@ def command(
     return result
 
 
-class Probe:
-    def __init__(self, layout: Layout):
+class Container:
+    def __init__(self, layout: Layout, name: str, timeout: int = TIMEOUT):
         self.layout = layout
-        self.name = f"offertrack-runtime-refresh-{uuid.uuid4().hex}"
+        self.name = name
+        self.timeout = timeout
         self.apt_sources: dict[str, set[str]] = {}
 
     def exec(
@@ -441,18 +451,19 @@ class Probe:
             ["docker", "exec", *options, self.name, *args],
             input_text=input_text,
             allow_failure=allow_failure,
+            timeout=self.timeout,
         )
 
     def output(self, *args: str) -> str:
         return self.exec(*args).stdout
 
     def compare(self, first: str, second: str) -> int:
-        if first == second:
-            return 0
         if self.layout.alpine:
             result = self.output("apk", "version", "-t", first, second).strip()
             require(result in ("<", "=", ">"), "Unexpected apk comparison")
             return {"<": -1, "=": 0, ">": 1}[result]
+        if first == second:
+            return 0
         for op, value in (("lt", -1), ("gt", 1)):
             result = self.exec(
                 "dpkg", "--compare-versions", first, op, second, allow_failure=True
@@ -481,12 +492,18 @@ class Probe:
             )
             java = self.exec("java", "-version")
             expected = self.layout.version.replace("_", "+")
+            output = java.stdout + java.stderr
+            releases = re.findall(r'(?m)^openjdk version "([^"\n]+)"', output)
+            builds = re.findall(
+                r"(?m)^OpenJDK Runtime Environment Temurin-(\S+) \(build ([^\s)]+)\)$",
+                output,
+            )
             require(
-                re.search(
-                    rf"\(build {re.escape(expected)}(?:-LTS)?\)",
-                    java.stderr + java.stdout,
-                ),
-                "Java runtime does not match tag",
+                releases == [expected.split("+")[0]]
+                and len(builds) == 1
+                and builds[0][0] == expected
+                and builds[0][1] in (expected, expected + "-LTS"),
+                "Java runtime version/build does not match tag",
             )
             self.exec("sh", "-ec", "! command -v javac >/dev/null 2>&1")
             require(
@@ -578,7 +595,7 @@ class Probe:
 
 @contextlib.contextmanager
 def probe(layout: Layout):
-    instance = Probe(layout)
+    instance = Container(layout, f"offertrack-runtime-refresh-{uuid.uuid4().hex}")
     # Explicitly blank Docker's proxy injection variables, and pass no host mounts
     # or credentials. The only root operations occur in this disposable container.
     proxy_args = [
@@ -635,11 +652,13 @@ def probe(layout: Layout):
 
 
 def no_regression(
-    instance: Probe, before: dict[str, str], after: dict[str, str]
+    instance: Container, before: dict[str, str], after: dict[str, str]
 ) -> set[str]:
     upgraded = set(after) - before.keys()
     for name, old in before.items():
         require(name in after, f"Package removed: {name}")
+        if after[name] == old:
+            continue
         comparison = instance.compare(after[name], old)
         require(comparison >= 0, f"Package downgraded: {name}")
         if comparison > 0:
@@ -648,7 +667,7 @@ def no_regression(
 
 
 def check_floors(
-    instance: Probe, inventory: dict[str, str], floors: dict[str, str]
+    instance: Container, inventory: dict[str, str], floors: dict[str, str]
 ) -> None:
     for name, floor in floors.items():
         require(
@@ -657,7 +676,7 @@ def check_floors(
         )
 
 
-def apk_install(instance: Probe, floors: dict[str, str], *, simulate: bool = False):
+def apk_install(instance: Container, floors: dict[str, str], *, simulate: bool = False):
     args = ["apk", "add", "--no-cache", "--upgrade"]
     if simulate:
         args.append("--simulate")
@@ -673,7 +692,7 @@ def apk_install(instance: Probe, floors: dict[str, str], *, simulate: bool = Fal
     return result
 
 
-def apk_candidates(instance: Probe, inventory: dict[str, str]) -> dict[str, str]:
+def apk_candidates(instance: Container, inventory: dict[str, str]) -> dict[str, str]:
     update = instance.exec("apk", "update")
     require(
         not update.stderr.strip() and "distinct packages available" in update.stdout,
@@ -756,7 +775,7 @@ def resolve_alpine(layout: Layout) -> Resolution:
     return Resolution(floors, None, held, baseline, actual)
 
 
-def configure_apt(instance: Probe, stamps: tuple[str, str]) -> None:
+def configure_apt(instance: Container, stamps: tuple[str, str]) -> None:
     # A new base with additional source files needs explicit review before use.
     files = instance.output("ls", "-A", "/etc/apt/sources.list.d").splitlines()
     require(files == ["debian.sources"], "Unexpected APT source files")
@@ -800,7 +819,7 @@ def configure_apt(instance: Probe, stamps: tuple[str, str]) -> None:
     }
 
 
-def apt_install(instance: Probe, pins: dict[str, str], *, simulate: bool = False):
+def apt_install(instance: Container, pins: dict[str, str], *, simulate: bool = False):
     options = ["-s"] if simulate else ["--yes"]
     args = ["apt-get", *options, "--no-remove", "--no-install-recommends", "install"]
     return instance.exec(
@@ -810,7 +829,7 @@ def apt_install(instance: Probe, pins: dict[str, str], *, simulate: bool = False
     )
 
 
-def apt_versions(instance: Probe, names: list[str]) -> dict[str, set[str]]:
+def apt_versions(instance: Container, names: list[str]) -> dict[str, set[str]]:
     available = {name: set() for name in names}
     for line in instance.output("apt-cache", "madison", *names).splitlines():
         parts = [part.strip() for part in line.split("|")]
@@ -832,7 +851,7 @@ def apt_versions(instance: Probe, names: list[str]) -> dict[str, set[str]]:
     return available
 
 
-def best_version(instance: Probe, versions: set[str]) -> str | None:
+def best_version(instance: Container, versions: set[str]) -> str | None:
     best = None
     for value in sorted(versions):
         if best is None or instance.compare(value, best) > 0:
@@ -840,7 +859,7 @@ def best_version(instance: Probe, versions: set[str]) -> str | None:
     return best
 
 
-def apt_upgrade(instance: Probe, *, simulate: bool = False):
+def apt_upgrade(instance: Container, *, simulate: bool = False):
     options = ["-s"] if simulate else ["--yes"]
     return instance.exec(
         "apt-get",
@@ -1034,8 +1053,16 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument(
         "--write", action="store_true", help="Write all validated package updates"
     )
+    modes.add_argument(
+        "--verify-running",
+        nargs=3,
+        metavar=("CORE", "WEB", "AI"),
+        help="Verify three running containers locally",
+    )
     parser.add_argument("--component", choices=COMPONENTS)
     args = parser.parse_args(argv)
+    if args.verify_running and args.component:
+        parser.error("--component cannot be combined with --verify-running")
     try:
         selected = (args.component,) if args.component else COMPONENTS
         layouts = []
@@ -1046,6 +1073,18 @@ def main(argv: list[str] | None = None) -> int:
                 f"Invalid Dockerfile path: {path}",
             )
             layouts.append(parse_layout(component, path, path.read_bytes()))
+        if args.verify_running:
+            for layout, name in zip(layouts, args.verify_running):
+                require(
+                    re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name),
+                    "Invalid container identifier",
+                )
+                instance = Container(layout, name, timeout=30)
+                instance.verify_runtime()
+                if layout.alpine:
+                    check_floors(instance, instance.inventory(), CORE_FLOORS)
+            print("Final runtime versions and all reviewed Alpine minima passed.")
+            return 0
         archives = snapshots() if any(not layout.alpine for layout in layouts) else {}
         changes = []
         for layout in layouts:

@@ -326,7 +326,8 @@ The reviewed Temurin baseline is Java 25.0.5.1+2, which contains the
 The BusyBox minimum also upgrades `busybox-binsh` and `ssl_client` to at least
 `1.37.0-r34`. The pinned base provides `musl-utils` at `1.2.5-r24` or newer.
 Runtime probes verify these installed minima independently of the explicit
-constraints. Production smoke verifies the final containers' exact Java release
+constraints. Production smoke invokes the updater's local `--verify-running`
+mode to verify the final containers' exact Java release
 and build, Node and Python versions against their committed tags, and checks all
 reviewed Alpine package minima with the native comparator using local images.
 

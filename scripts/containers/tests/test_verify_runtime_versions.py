@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-import importlib.util
+import contextlib
+import io
 import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from test_refresh_runtime_images import layout, refresh
+
 ROOT = Path(__file__).resolve().parents[3]
-SPEC = importlib.util.spec_from_file_location(
-    "runtime_versions", ROOT / "scripts/containers/verify-runtime-versions.py"
-)
-versions = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(versions)
-DIGEST = "sha256:" + "a" * 64
 FLOORS = {
     "brotli-libs": "1.2.1-r0",
     "busybox": "1.37.0-r34",
@@ -30,12 +27,49 @@ FLOORS = {
 }
 
 
-def dockerfile(tag):
-    return f"FROM {tag}@{DIGEST}\n"
+def tagged_layout(component, tag):
+    original = layout(component)
+    changed = original.original.replace(original.image.encode(), tag.encode())
+    return layout(component, changed)
 
 
 def java_output(version):
     return f'openjdk version "{version.split("+")[0]}" 2026-11-17 LTS\nOpenJDK Runtime Environment Temurin-{version} (build {version}-LTS)\n'
+
+
+def native_output(component, args, runtime, inventory=None, comparison="="):
+    alpine = component == "core-api"
+    suite = "bookworm" if component == "web" else "trixie"
+    fixed = {
+        ("uname", "-m"): "x86_64\n",
+        ("cat", "/etc/os-release"): "ID=alpine\n"
+        if alpine
+        else f"ID=debian\nVERSION_CODENAME={suite}\n",
+        ("cat", "/etc/alpine-release"): "3.23.8\n",
+        ("apk", "--print-arch"): "x86_64\n",
+        ("dpkg", "--print-architecture"): "amd64\n",
+        (
+            "cat",
+            "/etc/apk/repositories",
+        ): "https://dl-cdn.alpinelinux.org/alpine/v3.23/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.23/community\n",
+        ("node", "--version"): runtime,
+        ("python", "--version"): runtime,
+        ("cat", "/lib/apk/db/installed"): "\n\n".join(
+            f"P:{name}\nV:{version}\nA:x86_64"
+            for name, version in (FLOORS if inventory is None else inventory).items()
+        ),
+    }
+    if args == ("java", "-version"):
+        return subprocess.CompletedProcess(
+            args, 0, "", java_output(runtime) if runtime else ""
+        )
+    if args[:3] == ("apk", "version", "-t"):
+        result = comparison(args[3], args[4]) if callable(comparison) else comparison
+    elif args[:2] == ("sh", "-ec"):
+        result = ""
+    else:
+        result = fixed[args]
+    return subprocess.CompletedProcess(args, 0, result, "")
 
 
 class RuntimeVerificationTest(unittest.TestCase):
@@ -43,31 +77,36 @@ class RuntimeVerificationTest(unittest.TestCase):
         self, tag="25.0.5.1_2", runtime="25.0.5.1+2", inventory=None, comparison="="
     ):
         inventory = FLOORS if inventory is None else inventory
-        data = "\n\n".join(
-            f"P:{name}\nV:{version}" for name, version in inventory.items()
-        )
-
-        def output(container, *args):
-            self.assertEqual("core", container)
-            if args == ("java", "-version"):
-                return java_output(runtime)
-            if args == ("cat", "/lib/apk/db/installed"):
-                return data
-            self.assertEqual(("apk", "version", "-t"), args[:3])
-            return comparison(args[3], args[4]) if callable(comparison) else comparison
-
+        item = tagged_layout("core-api", f"eclipse-temurin:{tag}-jre-alpine-3.23")
+        container = refresh.Container(item, "core", timeout=30)
         with mock.patch.object(
-            versions, "container_output", side_effect=output
-        ) as probe:
-            versions.verify(
-                "core-api", dockerfile(f"eclipse-temurin:{tag}-jre-alpine-3.23"), "core"
-            )
+            refresh,
+            "command",
+            side_effect=lambda argv, **_: native_output(
+                "core-api", tuple(argv[3:]), runtime, inventory, comparison
+            ),
+        ) as run:
+            container.verify_runtime()
+            refresh.check_floors(container, container.inventory(), refresh.CORE_FLOORS)
         self.assertCountEqual(
             [
-                mock.call("core", "apk", "version", "-t", inventory[name], floor)
+                [
+                    "docker",
+                    "exec",
+                    "core",
+                    "apk",
+                    "version",
+                    "-t",
+                    inventory[name],
+                    floor,
+                ]
                 for name, floor in FLOORS.items()
             ],
-            [call for call in probe.call_args_list if call.args[1] == "apk"],
+            [
+                call.args[0]
+                for call in run.call_args_list
+                if call.args[0][3:6] == ["apk", "version", "-t"]
+            ],
         )
 
     def test_java_build_and_every_reviewed_minimum(self):
@@ -78,32 +117,27 @@ class RuntimeVerificationTest(unittest.TestCase):
             ("25.0.5.1_2", "25.0.5.1+1"),
             ("25.0.6_1", "25.0.5.1+2"),
             ("26.0.1_2", "26.0.1+2"),
+            ("25.0.5.1_2", ""),
         ):
-            with self.subTest(tag=tag, actual=actual), self.assertRaises(ValueError):
+            with (
+                self.subTest(tag=tag, actual=actual),
+                self.assertRaises(refresh.RefreshError),
+            ):
                 self.core(tag=tag, runtime=actual)
         for name in FLOORS:
             missing = dict(FLOORS)
             del missing[name]
-            with self.subTest(name=name), self.assertRaises(ValueError):
+            with self.subTest(name=name), self.assertRaises(refresh.RefreshError):
                 self.core(inventory=missing)
             lowered = dict(FLOORS)
             lowered[name] = "0.1-r0"
-            with self.subTest(lowered=name), self.assertRaises(ValueError):
+            with self.subTest(lowered=name), self.assertRaises(refresh.RefreshError):
                 self.core(
                     inventory=lowered,
                     comparison=lambda installed, floor: (
                         "<" if installed == "0.1-r0" else "="
                     ),
                 )
-        with (
-            mock.patch.object(versions, "container_output", return_value=""),
-            self.assertRaises(ValueError),
-        ):
-            versions.verify(
-                "core-api",
-                dockerfile("eclipse-temurin:25.0.5.1_2-jre-alpine-3.23"),
-                "core",
-            )
 
     def test_node_and_python_match_updated_tags(self):
         for component, tag, actual, stale, unsupported in (
@@ -122,42 +156,88 @@ class RuntimeVerificationTest(unittest.TestCase):
                 "python:3.12.0-slim-trixie",
             ),
         ):
-            with mock.patch.object(versions, "container_output", return_value=actual):
-                versions.verify(component, dockerfile(tag), component)
-                with self.assertRaises(ValueError):
-                    versions.verify(component, dockerfile(unsupported), component)
+            instance = refresh.Container(
+                tagged_layout(component, tag), component, timeout=30
+            )
+            with mock.patch.object(
+                refresh,
+                "command",
+                side_effect=lambda argv, component=component, actual=actual, **_: (
+                    native_output(component, tuple(argv[3:]), actual)
+                ),
+            ):
+                instance.verify_runtime()
+            with self.assertRaises(refresh.RefreshError):
+                tagged_layout(component, unsupported)
             for value in (stale, "", actual + "\n" + stale):
                 with (
-                    mock.patch.object(versions, "container_output", return_value=value),
-                    self.assertRaises(ValueError),
+                    mock.patch.object(
+                        refresh,
+                        "command",
+                        side_effect=lambda argv, component=component, value=value, **_: (
+                            native_output(component, tuple(argv[3:]), value)
+                        ),
+                    ),
+                    self.assertRaises(refresh.RefreshError),
                 ):
-                    versions.verify(component, dockerfile(tag), component)
+                    instance.verify_runtime()
 
-    def test_native_commands_are_local_and_failure_is_sanitized(self):
-        with mock.patch.object(
-            versions.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess([], 0, "v24.50.0\n", ""),
-        ) as run:
-            versions.verify("web", dockerfile("node:24.50.0-bookworm-slim"), "web-id")
-        self.assertEqual(
-            ["docker", "exec", "web-id", "node", "--version"], run.call_args.args[0]
+    def test_verify_running_uses_only_local_read_commands(self):
+        expected = {
+            item.component: item.version for item in map(layout, refresh.COMPONENTS)
+        }
+
+        def output(argv, **kwargs):
+            self.assertEqual(["docker", "exec"], argv[:2])
+            self.assertEqual(30, kwargs["timeout"])
+            component = argv[2]
+            version = expected[component]
+            runtime = (
+                version.replace("_", "+")
+                if component == "core-api"
+                else ("v" if component == "web" else "Python ") + version
+            )
+            return native_output(component, tuple(argv[3:]), runtime)
+
+        originals = {
+            component: layout(component).original for component in refresh.COMPONENTS
+        }
+        with (
+            mock.patch.object(refresh, "command", side_effect=output) as run,
+            mock.patch.object(
+                refresh, "inspect_image", side_effect=AssertionError("registry access")
+            ),
+            mock.patch.object(
+                refresh, "snapshots", side_effect=AssertionError("snapshot access")
+            ),
+            mock.patch.object(refresh, "publish", side_effect=AssertionError("write")),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.assertEqual(0, refresh.main(["--verify-running", *refresh.COMPONENTS]))
+        self.assertIn(
+            "Final runtime versions and all reviewed Alpine minima passed.",
+            stdout.getvalue(),
         )
+        self.assertTrue(run.called)
+        for component, original in originals.items():
+            self.assertEqual(original, layout(component).original)
         with (
             mock.patch.object(
-                versions.subprocess,
+                refresh.subprocess,
                 "run",
                 return_value=subprocess.CompletedProcess(
                     [], 1, "", "secret credential"
                 ),
             ),
-            self.assertRaisesRegex(ValueError, "Runtime command failed") as error,
+            self.assertRaises(refresh.RefreshError) as error,
         ):
-            versions.container_output("web-id", "node", "--version")
+            refresh.Container(layout("web"), "web-id", timeout=30).exec(
+                "node", "--version"
+            )
         self.assertNotIn("secret", str(error.exception))
         smoke = (ROOT / "scripts/containers/run-smoke.sh").read_text(encoding="utf-8")
         self.assertIn(
-            '"$PYTHON_BIN" "$REPO_ROOT/scripts/containers/verify-runtime-versions.py"',
+            '"$PYTHON_BIN" "$REPO_ROOT/scripts/containers/refresh-runtime-images.py" --verify-running',
             smoke,
         )
         self.assertIn(

@@ -468,18 +468,23 @@ class DependabotPolicyTest(unittest.TestCase):
         source = (REPOSITORY_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
         config = load_workflow(source)
         self.assert_policy(config)
-        equivalent = deepcopy(config)
-        equivalent["updates"].reverse()
-        docker = equivalent["updates"][0]
-        for key in ("directories", "allow", "ignore"):
-            docker[key].reverse()
-        docker["ignore"][0]["versions"][0] = docker["ignore"][0]["versions"][0].replace(" ", "")
-        emitter = YAML(typ="safe", pure=True)
-        emitter.default_flow_style = True
-        output = StringIO()
-        emitter.dump(equivalent, output)
-        self.assertNotEqual(source, output.getvalue())
-        self.assert_policy(load_workflow(output.getvalue()))
+        for position in range(len(config["updates"])):
+            with self.subTest(docker_position=position):
+                equivalent = deepcopy(config)
+                entries = equivalent["updates"]
+                docker = next(entry for entry in entries if entry["package-ecosystem"] == "docker")
+                entries.remove(docker)
+                entries.insert(position, docker)
+                entries.reverse()
+                for key in ("directories", "allow", "ignore"):
+                    docker[key].reverse()
+                docker["ignore"][0]["versions"][0] = docker["ignore"][0]["versions"][0].replace(" ", "")
+                emitter = YAML(typ="safe", pure=True)
+                emitter.default_flow_style = True
+                output = StringIO()
+                emitter.dump(equivalent, output)
+                self.assertNotEqual(source, output.getvalue())
+                self.assert_policy(load_workflow(output.getvalue()))
 
     def test_policy_regressions(self):
         config = load_workflow((REPOSITORY_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
