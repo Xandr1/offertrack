@@ -31,6 +31,7 @@ PARENT = f"projects/{PROJECT}/locations/{REGION}"
 RUN = "https://run.googleapis.com/v2/"
 SQL_API = f"https://sqladmin.googleapis.com/v1/projects/{PROJECT}"
 SERVICES = ("ai", "core", "web")
+REVISION_MAX_INSTANCES = 2
 STATES = {"off", "on", "activating", "stopping"}
 PHASES = {"validate", "lease", "sql-start", "enable-ai", "enable-core", "enable-web",
           "health", "disable-web", "disable-core", "disable-ai", "drain", "sql-stop",
@@ -302,6 +303,30 @@ class Lifecycle:
         return (scaling.get("scalingMode") == "MANUAL" and scaling.get("manualInstanceCount", 0) == 0
                 and not any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in value.get(key, [])))
 
+    @staticmethod
+    def scaling_limits_match(before, after, enabled):
+        owned = {"scalingMode", "manualInstanceCount"}
+        old = {k: v for k, v in before.items() if k not in owned}
+        new = {k: v for k, v in after.items() if k not in owned}
+        if old == new:
+            return True
+
+        # Staging sets its 0/2 bounds on the revision. Cloud Run can report a
+        # service maximum only in automatic mode, omitting it in MANUAL/0.
+        # Accept that representation change only across the requested switch.
+        manual, automatic = (before, after) if enabled else (after, before)
+        count = manual.get("manualInstanceCount", 0)
+        if (manual.get("scalingMode") != "MANUAL" or type(count) is not int or count != 0
+                or automatic.get("scalingMode", "AUTOMATIC") != "AUTOMATIC"
+                or automatic.get("manualInstanceCount") is not None
+                or "maxInstanceCount" in manual):
+            return False
+        auto_limits, manual_limits = (new, old) if enabled else (old, new)
+        maximum = auto_limits.get("maxInstanceCount")
+        # A lower service cap would constrain even a single serving revision.
+        return (type(maximum) is int and maximum >= REVISION_MAX_INSTANCES
+                and auto_limits == {**manual_limits, "maxInstanceCount": maximum})
+
     def scale(self, service, enabled):
         before = self.poll(lambda: self.settled(service, allow_failed=True), 300, "Cloud Run reconciliation")
         scaling = before.get("scaling", {})
@@ -328,8 +353,8 @@ class Lifecycle:
                 return False
             require(after.get("template") == before.get("template") and self.distribution(after) == self.distribution(before),
                     "Cloud Run template/image or traffic distribution changed unexpectedly; operator reconciliation required")
-            require({k: v for k, v in after.get("scaling", {}).items() if k not in {"scalingMode", "manualInstanceCount"}}
-                    == {k: v for k, v in scaling.items() if k not in {"scalingMode", "manualInstanceCount"}}, "Cloud Run scaling limits changed unexpectedly")
+            require(self.scaling_limits_match(scaling, after.get("scaling", {}), enabled),
+                    "Cloud Run scaling limits changed unexpectedly")
             return (after.get("scaling", {}).get("scalingMode", "AUTOMATIC") == "AUTOMATIC"
                     and after.get("scaling", {}).get("manualInstanceCount") is None) if enabled else self.disabled(after)
         self.poll(applied, 300, "Cloud Run scaling/tag propagation")
@@ -347,7 +372,7 @@ class Lifecycle:
             component = {"ai": "ai-service", "core": "core-api", "web": "web"}[name]
             require(len(containers) == 1 and re.fullmatch(
                 rf"{REGION}-docker.pkg.dev/{PROJECT}/offertrack/{component}@sha256:[0-9a-f]{{64}}", containers[0].get("image", "")), "Cloud Run must retain an immutable staging image")
-            require(template.get("scaling", {}).get("maxInstanceCount") == 2
+            require(template.get("scaling", {}).get("maxInstanceCount") == REVISION_MAX_INSTANCES
                     and template.get("scaling", {}).get("minInstanceCount", 0) == 0, "Cloud Run revision scaling differs from Terraform contract")
             require(template.get("timeout") == ("30s" if name == "web" else "60s"), "Cloud Run timeout differs from Terraform drain contract")
             if name in {"core", "web"}:
