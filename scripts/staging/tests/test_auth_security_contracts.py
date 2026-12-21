@@ -50,6 +50,14 @@ class AuthSecurityContractTest(unittest.TestCase):
             self.assertRegex(database, rf'{key}\s*=\s*"{value}"')
         self.assertNotIn('panic', database)
 
+    def test_cloud_sql_excludes_unsupported_logging_flags(self):
+        database = read("infra/terraform/staging/cloud-sql.tf")
+        database = re.sub(r'("(?:\\.|[^"\\])*")|/\*[\s\S]*?\*/|(?://|#)[^\n]*',
+                          lambda match: match.group(1) or " ", database)
+        for flag in ("log_min_duration_sample", "log_transaction_sample_rate"):
+            with self.subTest(flag=flag):
+                self.assertNotRegex(database, rf'(?m)^\s*(?:{flag}|"{flag}")\s*=')
+
     def test_web_image_identity_includes_public_build_configuration(self):
         workflow = read(".github/workflows/deploy-staging.yml")
         preparation = read("scripts/staging/prepare-deployment-images.sh")

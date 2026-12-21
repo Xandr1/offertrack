@@ -27,8 +27,6 @@ resource "google_sql_database_instance" "postgres" {
         log_min_error_statement           = "error"
         log_min_messages                  = "warning"
         log_error_verbosity               = "default"
-        log_min_duration_sample           = "-1"
-        log_transaction_sample_rate       = "0"
       }
       content {
         name  = database_flags.key
