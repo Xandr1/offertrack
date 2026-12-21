@@ -372,7 +372,6 @@ resource "google_cloud_run_v2_service" "core" {
       readiness_probe {
         timeout_seconds   = 3
         period_seconds    = 10
-        success_threshold = 1
         failure_threshold = 3
         http_get {
           path = "/actuator/health/readiness"
@@ -543,7 +542,6 @@ resource "google_cloud_run_v2_service" "web" {
       readiness_probe {
         timeout_seconds   = 2
         period_seconds    = 10
-        success_threshold = 1
         failure_threshold = 3
         http_get {
           path = "/login"

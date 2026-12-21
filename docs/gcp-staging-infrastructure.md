@@ -121,6 +121,11 @@ the API-reported URI. The AI URL is also the Google ID-token audience. The Core
 URL is compiled into the Web image, and the Web URL is the exact Core CORS
 origin and redirect target.
 
+Core and Web use the Cloud Run default of two consecutive successful readiness
+checks to recover after a failure. Leave `success_threshold` unset for both.
+The v2 API can omit the field on read, causing Terraform to keep planning an
+update even when the latest revision is ready.
+
 The AI startup and liveness probes send `Host` set to the canonical AI hostname.
 This lets `/health` pass its explicit `TrustedHostMiddleware` allowlist when
 Cloud Run otherwise uses a probe host that is not an allowed service hostname.

@@ -170,6 +170,17 @@ class CloudRunContractTest(unittest.TestCase):
                 )
         self.assertNotIn("readiness_probe", ai)
 
+    def test_core_and_web_keep_http_readiness_with_cloud_run_success_default(self) -> None:
+        for service, path in (("core", "/actuator/health/readiness"), ("web", "/login")):
+            with self.subTest(service=service):
+                block = resource_block(self.cloud_run, "google_cloud_run_v2_service", service)
+                probe = re.search(r"(?ms)^      readiness_probe \{(.*?)^      \}", block)
+                self.assertIsNotNone(probe)
+                contents = probe.group(1) if probe else ""
+                self.assertIn(f'path = "{path}"', contents)
+                self.assertIn("port = 8080", contents)
+                self.assertNotRegex(contents, r"(?m)^\s*success_threshold\s*=")
+
     def test_application_urls_and_oauth_configuration_remain_canonical(self) -> None:
         expected_hosts = {
             "ai": '${local.cloud_run_names.ai}-${var.project_number}.${var.region}.run.app',
