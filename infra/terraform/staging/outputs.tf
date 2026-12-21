@@ -44,7 +44,7 @@ output "cloud_sql_instance_name" {
 }
 
 output "cloud_sql_private_ip" {
-  description = "The private Cloud SQL endpoint used by Core and the migration job."
+  description = "The private Cloud SQL endpoint used by Core and both runtime jobs."
   value       = google_sql_database_instance.postgres.private_ip_address
   sensitive   = true
 }
@@ -62,10 +62,11 @@ output "secret_resource_names" {
 output "runtime_service_account_emails" {
   description = "Runtime service account emails used by the Cloud Run resources."
   value = {
-    ai       = google_service_account.staging["ai"].email
-    core     = google_service_account.staging["core"].email
-    migrator = google_service_account.staging["migrator"].email
-    web      = google_service_account.staging["web"].email
+    auth_mail = google_service_account.staging["auth_mail"].email
+    ai        = google_service_account.staging["ai"].email
+    core      = google_service_account.staging["core"].email
+    migrator  = google_service_account.staging["migrator"].email
+    web       = google_service_account.staging["web"].email
   }
 }
 

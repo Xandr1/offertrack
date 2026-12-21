@@ -563,8 +563,8 @@ class ComposeContractTest(unittest.TestCase):
         compose = read("compose.container-smoke.yml")
         self.assertIn(f"image: {POSTGRES_IMAGE}", compose)
         self.assertNotIn("redis", compose.lower())
-        self.assertEqual(5, compose.count("platform: linux/amd64"))
-        self.assertEqual(4, compose.count("pull_policy: never"))
+        self.assertEqual(7, compose.count("platform: linux/amd64"))
+        self.assertEqual(5, compose.count("pull_policy: never"))
         for image in ("web", "core-api", "ai-service"):
             self.assertIn(
                 f"image: offertrack/{image}:${{OFFERTRACK_IMAGE_TAG:?OFFERTRACK_IMAGE_TAG is required}}",
@@ -581,11 +581,11 @@ class ComposeContractTest(unittest.TestCase):
         )
         for port in expected_ports:
             self.assertIn(port, compose)
-        self.assertEqual(4, compose.count('read_only: true'))
-        self.assertEqual(4, compose.count('cap_drop: ["ALL"]'))
-        self.assertEqual(4, compose.count('security_opt: ["no-new-privileges:true"]'))
-        self.assertEqual(4, compose.count("stop_grace_period: 15s"))
-        self.assertEqual(4, compose.count("size=64m,mode=1777"))
+        self.assertEqual(5, compose.count('read_only: true'))
+        self.assertEqual(5, compose.count('cap_drop: ["ALL"]'))
+        self.assertEqual(5, compose.count('security_opt: ["no-new-privileges:true"]'))
+        self.assertEqual(5, compose.count("stop_grace_period: 15s"))
+        self.assertEqual(5, compose.count("size=64m,mode=1777"))
         self.assertIn(
             "/app/apps/web/.next/cache:rw,nosuid,nodev,size=128m,mode=0750,uid=1000,gid=1000",
             compose,
@@ -689,6 +689,20 @@ class ComposeContractTest(unittest.TestCase):
             self.assertIn("interval: 2s", block)
             self.assertIn("timeout: 5s", block)
             self.assertIn("retries: 30", block)
+
+    def test_auth_mail_smoke_uses_one_shot_core_with_only_mail_and_runtime_database(self) -> None:
+        compose = read("compose.container-smoke.yml")
+        worker = service_block(compose, "core-api-auth-mail")
+        self.assertIn('profiles: ["mail"]', worker)
+        self.assertIn("image: offertrack/core-api:", worker)
+        self.assertIn("OFFERTRACK_RUN_MODE: auth-mail", worker)
+        self.assertIn('SPRING_FLYWAY_ENABLED: "false"', worker)
+        self.assertIn("SMTP_HOST: mailpit", worker)
+        self.assertNotRegex(worker, r"(?m)^    ports:")
+        for unrelated in ("JWT_", "GOOGLE_", "AI_SERVICE_", "OAUTH_", "MIGRATOR"):
+            self.assertNotIn(unrelated, worker)
+        mailpit = service_block(compose, "mailpit")
+        self.assertIn("host_ip: 127.0.0.1", mailpit)
 
     def test_compose_files_render_without_an_engine_or_build(self) -> None:
         docker = shutil.which("docker")

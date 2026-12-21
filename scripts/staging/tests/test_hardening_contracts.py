@@ -37,7 +37,7 @@ class DeploymentArtifactTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", gate)
         self.assertLess(workflow.index(gate), workflow.index("gcloud run services update"))
         self.assertLess(workflow.index(gate), workflow.index("gcloud run jobs update"))
-        self.assertEqual(["AI", "CORE", "CORE", "WEB"], re.findall(r'--image "\$(\w+)_IMAGE"', workflow))
+        self.assertEqual(["AI", "CORE", "CORE", "WEB", "CORE"], re.findall(r'--image "\$(\w+)_IMAGE"', workflow))
         self.assertNotRegex(workflow, r"(?:cat|upload-artifact).*trivy")
 
     def test_workflow_orchestrates_the_repository_preparation_script(self):

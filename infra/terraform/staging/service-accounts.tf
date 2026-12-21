@@ -1,5 +1,13 @@
 locals {
   service_accounts = {
+    auth_mail = {
+      account_id   = "offertrack-stg-auth-mail"
+      display_name = "OfferTrack staging auth mail runtime"
+    }
+    mail_invoker = {
+      account_id   = "offertrack-stg-mail-invoker"
+      display_name = "OfferTrack staging scheduled mail invocation"
+    }
     ai = {
       account_id   = "offertrack-stg-ai"
       display_name = "OfferTrack staging AI runtime"

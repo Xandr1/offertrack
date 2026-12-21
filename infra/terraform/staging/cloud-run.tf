@@ -141,6 +141,32 @@ locals {
     SPRING_PROFILES_ACTIVE = "staging"
   }
 
+  auth_mail_environment = merge({
+    for key in [
+      "APP_WEB_URL", "DATABASE_URL", "DB_USER", "MAIL_FROM", "SMTP_HOST",
+      "SMTP_PORT", "SMTP_USERNAME", "SPRING_FLYWAY_ENABLED", "SPRING_PROFILES_ACTIVE",
+      "RATE_LIMIT_FAIL_OPEN", "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT",
+      "SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE",
+    ] : key => local.core_environment[key]
+    }, {
+    OFFERTRACK_RUN_MODE                        = "auth-mail"
+    SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE = "2"
+    MAIL_SMTP_STARTTLS_ENABLE                  = "true"
+    MAIL_SMTP_STARTTLS_REQUIRED                = "true"
+    MAIL_SMTP_CHECK_SERVER_IDENTITY            = "true"
+    MAIL_SMTP_CONNECTION_TIMEOUT               = "5000"
+    MAIL_SMTP_READ_TIMEOUT                     = "10000"
+    MAIL_SMTP_WRITE_TIMEOUT                    = "10000"
+    AUTH_MAIL_GLOBAL_ATTEMPTS                  = "60"
+    AUTH_MAIL_LINK_ATTEMPTS                    = "6"
+    AUTH_MAIL_NOTICE_ATTEMPTS                  = "6"
+  })
+
+  auth_mail_secret_environment = {
+    for key in ["DB_PASSWORD", "SMTP_PASSWORD", "RATE_LIMIT_KEY_SECRET"] :
+    key => local.core_secret_environment[key]
+  }
+
   web_environment = {
     APP_ENV = "staging"
   }

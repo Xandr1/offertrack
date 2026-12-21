@@ -13,6 +13,7 @@ DIAGNOSTICS_PARENT="$REPO_ROOT/test-results"
 SANITIZED_DIR="$DIAGNOSTICS_PARENT/container-smoke"
 
 NO_BUILD=false
+AUTH_MAIL_ONLY=false
 IMAGE_TAG="local"
 TAG_SEEN=false
 SMOKE_TOUCHED=false
@@ -24,10 +25,11 @@ PYTHON_BIN=""
 
 usage() {
   cat <<'EOF'
-Usage: run-smoke.sh [--no-build] [--tag TAG]
+Usage: run-smoke.sh [--no-build] [--tag TAG] [--auth-mail-only]
 
 Builds, starts, and verifies the production container images. --no-build uses
 only exact application images already present in the local Docker image store.
+--auth-mail-only runs the migration and auth-mail checks using only Core.
 EOF
 }
 
@@ -95,6 +97,11 @@ while [[ $# -gt 0 ]]; do
     --no-build)
       [[ "$NO_BUILD" == false ]] || fail "--no-build may only be specified once"
       NO_BUILD=true
+      shift
+      ;;
+    --auth-mail-only)
+      [[ "$AUTH_MAIL_ONLY" == false ]] || fail "--auth-mail-only may only be specified once"
+      AUTH_MAIL_ONLY=true
       shift
       ;;
     --tag)
@@ -234,6 +241,10 @@ collect_failure_diagnostics() {
           "Sanitization failed; raw migration logs were not preserved."
       fi
     done
+    if [[ -f "$RUNTIME_DIR/core-api-auth-mail.raw.log" ]]; then
+      sanitize_file "$RUNTIME_DIR/core-api-auth-mail.raw.log" "core-api-auth-mail.log" \
+        "Sanitization failed; raw logs were not preserved."
+    fi
 
     local raw_status="$RUNTIME_DIR/compose-status.raw.txt"
     if ! compose ps --all \
@@ -260,7 +271,7 @@ cleanup() {
     fi
   fi
   if [[ "$SMOKE_TOUCHED" == true ]]; then
-    if ! compose down --volumes --remove-orphans >/dev/null 2>&1; then
+    if ! COMPOSE_PROFILES=mail,migration compose down --volumes --remove-orphans >/dev/null 2>&1; then
       [[ "$exit_code" -ne 0 ]] || exit_code=1
     fi
   fi
@@ -296,22 +307,25 @@ verify_image() {
 }
 
 if [[ "$NO_BUILD" == false ]]; then
+  build_args=(--app-env e2e --next-public-api-url http://127.0.0.1:18081)
+  if [[ "$AUTH_MAIL_ONLY" == true ]]; then
+    build_args=(--components core-api)
+  fi
   OFFERTRACK_CODEGEN_PROJECT_NAME="$CODEGEN_PROJECT" \
     OFFERTRACK_CONTAINER_TEMP_ROOT="${OFFERTRACK_CONTAINER_TEMP_ROOT:-}" \
-    bash "$BUILD_SCRIPT" \
-      --app-env e2e \
-      --next-public-api-url http://127.0.0.1:18081 \
-      --tag "$IMAGE_TAG"
+    bash "$BUILD_SCRIPT" "${build_args[@]}" --tag "$IMAGE_TAG"
 fi
 
-verify_image "offertrack/web:$IMAGE_TAG"
 verify_image "offertrack/core-api:$IMAGE_TAG"
-verify_image "offertrack/ai-service:$IMAGE_TAG"
+if [[ "$AUTH_MAIL_ONLY" == false ]]; then
+  verify_image "offertrack/web:$IMAGE_TAG"
+  verify_image "offertrack/ai-service:$IMAGE_TAG"
+fi
 
 compose config --quiet
 
 SMOKE_TOUCHED=true
-compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+COMPOSE_PROFILES=mail,migration compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up --detach postgres
 
 container_id() {
@@ -465,6 +479,94 @@ SECOND_SCHEMA_SHA256="$(sha256sum "$SECOND_SCHEMA" | awk '{print $1}')"
 echo "Core migration container second run exited with code 0 and unchanged PostgreSQL state."
 echo "Flyway immutable history rows=$MIGRATION_ROW_COUNT first_sha256=$FIRST_HISTORY_SHA256 second_sha256=$SECOND_HISTORY_SHA256."
 echo "Representative schema first_sha256=$FIRST_SCHEMA_SHA256 second_sha256=$SECOND_SCHEMA_SHA256."
+
+verify_auth_mail() {
+  local binding inbox_address result active_hash new_hash
+  local worker_log="$RUNTIME_DIR/core-api-auth-mail.raw.log"
+  local mail_user="00000000-0000-0000-0000-000000000003"
+  local recipient="mail-worker@e2e.invalid"
+  binding="$("$PYTHON_BIN" -c 'import hmac, hashlib; print(hmac.new(b"container-smoke-rate-limit-key-not-for-production-0123456789abcdef", b"auth-mail-address:PASSWORD_RESET:mail-worker@e2e.invalid", hashlib.sha256).hexdigest())')"
+  [[ "$(postgres_psql -Atc "select count(*) from flyway_schema_history where version='14' and success;" | tr -d '\r')" == 1 ]] \
+    || fail "V14 has not been successfully migrated"
+  compose --profile mail up --detach mailpit
+  inbox_address="$(compose --profile mail port mailpit 8025 | tr -d '\r')"
+  [[ "$inbox_address" =~ ^127\.0\.0\.1:[0-9]+$ ]] || fail "Unexpected Mailpit listener"
+  wait_for_url "Mailpit" "http://$inbox_address/api/v1/messages"
+
+  run_worker() {
+    local port="$1"
+    if ! compose --profile mail run --rm --no-deps -e "SMTP_PORT=$port" core-api-auth-mail >"$worker_log" 2>&1; then
+      fail "Core auth-mail one-shot failed"
+    fi
+    [[ -z "$(compose --profile mail ps --all --quiet core-api-auth-mail)" ]] \
+      || fail "Core auth-mail container remained after one-shot execution"
+  }
+  run_worker 1025
+  grep -Fq 'auth_mail_worker_completed processed=0' "$worker_log" || fail "Empty mail queue was not processed successfully"
+  postgres_psql -v ON_ERROR_STOP=1 -v user_id="$mail_user" -v email="$recipient" >/dev/null <<'SQL'
+insert into users (id,email,password_hash,created_at,updated_at,email_verified_at)
+values (:'user_id', :'email', '$2a$10$0d3vyAe1FWFUcTVfYV/qlOKSFddLFo4fxOR/sP9J7WIcR8tgAT8Y.', now(), now(), now());
+insert into user_auth_tokens (id,user_id,purpose,token_hash,expires_at)
+values ('00000000-0000-0000-0000-000000000004', :'user_id', 'password_reset', repeat('a',64), now()+interval '1 hour');
+SQL
+  seed_reset() {
+    postgres_psql -v ON_ERROR_STOP=1 -v user_id="$mail_user" -v binding="$binding" -v intent="$1" >/dev/null <<'SQL'
+insert into auth_mail_outbox (id,user_id,purpose,address_binding,created_at,expires_at,due_at,state)
+values (:'intent', :'user_id', 'PASSWORD_RESET', :'binding', now(), now()+interval '1 hour', now(), 'PENDING');
+SQL
+  }
+  seed_reset "00000000-0000-0000-0000-000000000005"
+  run_worker 1025
+  result="$(postgres_psql -Atc "select count(*) from auth_mail_outbox where state='COMPLETE' and attempts=1;" | tr -d '\r')"
+  [[ "$result" == 1 ]] || fail "Eligible mail was not durably completed"
+  active_hash="$(postgres_psql -Atc "select token_hash from user_auth_tokens where user_id='$mail_user' and purpose='password_reset' and consumed_at is null;" | tr -d '\r')"
+  [[ "$active_hash" =~ ^[0-9a-f]{64}$ && "$active_hash" != "$(printf 'a%.0s' {1..64})" ]] || fail "Replacement reset was not activated"
+  # Verify the received fragment against the activated hash entirely in memory.
+  # No message bodies, URLs, token hashes or recipient details are printed.
+  EXPECTED_HASH="$active_hash" "$PYTHON_BIN" - "$inbox_address" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+from urllib.parse import quote
+from urllib.request import urlopen
+
+base = "http://" + sys.argv[1] + "/api/v1"
+try:
+    with urlopen(base + "/messages", timeout=5) as response:
+        messages = json.load(response)["messages"]
+    assert len(messages) == 1
+    with urlopen(base + "/message/" + quote(messages[0]["ID"], safe=""), timeout=5) as response:
+        message = json.load(response)
+    token = re.search(r"http://127\.0\.0\.1:13001/reset-password#token=([A-Za-z0-9_-]+)", message["Text"]).group(1)
+    assert hashlib.sha256(token.encode()).hexdigest() == os.environ["EXPECTED_HASH"]
+except Exception:
+    sys.exit("Mailpit delivery or active reset hash did not match")
+PY
+  seed_reset "00000000-0000-0000-0000-000000000006"
+  # The same isolated relay on a closed port simulates an SMTP connection failure.
+  run_worker 1
+  result="$(postgres_psql -Atc "select count(*) from auth_mail_outbox where state='PENDING' and attempts=1 and outcome='transient_or_unknown' and due_at>now();" | tr -d '\r')"
+  [[ "$result" == 1 ]] || fail "Transient mail failure was not deferred"
+  new_hash="$(postgres_psql -Atc "select token_hash from user_auth_tokens where user_id='$mail_user' and purpose='password_reset' and consumed_at is null;" | tr -d '\r')"
+  [[ "$new_hash" == "$active_hash" ]] || fail "Failed SMTP replaced the previous active reset"
+  "$PYTHON_BIN" - "$inbox_address" <<'PY'
+import json
+import sys
+from urllib.request import urlopen
+
+with urlopen("http://" + sys.argv[1] + "/api/v1/messages", timeout=5) as response:
+    if len(json.load(response)["messages"]) != 1:
+        sys.exit("Unexpected message count after SMTP failure")
+PY
+  echo "Core auth-mail image passed empty queue, accepted delivery/activation and SMTP failure preservation."
+}
+
+verify_auth_mail
+if [[ "$AUTH_MAIL_ONLY" == true ]]; then
+  exit 0
+fi
 
 compose up --detach
 wait_for_health ai-service

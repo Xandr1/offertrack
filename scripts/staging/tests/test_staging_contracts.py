@@ -81,6 +81,39 @@ class CloudRunContractTest(unittest.TestCase):
         self.assertEqual(1, self.cloud_run.count('resource "google_cloud_run_v2_job"'))
         self.assertEqual(4, self.cloud_run.count("ignore_changes = ["))
 
+    def test_auth_mail_provisioning_fences_initial_invocation_and_release_ownership(self) -> None:
+        terraform = read("infra/terraform/staging/auth-mail.tf")
+        job = resource_block(terraform, "google_cloud_run_v2_job", "auth_mail")
+        scheduler = resource_block(terraform, "google_cloud_scheduler_job", "auth_mail")
+        capture = resource_block(terraform, "terraform_data", "mail_initial_pause")
+        invoker = resource_block(terraform, "google_cloud_run_v2_job_iam_member", "mail_invoker")
+        for gated in (job, scheduler, capture, invoker):
+            self.assertRegex(gated, r"count\s*=\s*var.enable_cloud_run_runtime \? 1 : 0")
+        self.assertIn("image = local.runtime_images.core_api", job)
+        self.assertRegex(job, r"ignore_changes\s*=\s*\[template\[0\]\.template\[0\]\.containers\[0\]\.image\]")
+        self.assertIn('egress = "PRIVATE_RANGES_ONLY"', job)
+        self.assertRegex(job, r"max_retries\s*=\s*0")
+        self.assertRegex(job, r'timeout\s*=\s*"110s"')
+        self.assertRegex(scheduler, r"paused\s*=\s*true")
+        self.assertRegex(scheduler, r"retry_count\s*=\s*0")
+        self.assertRegex(scheduler, r"prevent_destroy\s*=\s*true")
+        self.assertRegex(scheduler, r"ignore_changes\s*=\s*\[paused\]")
+        self.assertIn('oauth_token {', scheduler)
+        self.assertIn('google_cloud_run_v2_job.auth_mail[0].name}:run', scheduler)
+        self.assertIn('google_cloud_scheduler_job.auth_mail[0].state', capture)
+        self.assertRegex(capture, r'self.output == "PAUSED"')
+        self.assertIn('ignore_changes = [input]', capture)
+        self.assertIn('terraform_data.mail_initial_pause', invoker)
+        self.assertIn('roles/run.invoker', invoker)
+        self.assertIn('google_cloud_run_v2_job.auth_mail[0].name', invoker)
+        self.assertIn('staging["mail_invoker"].email', invoker)
+        control = resource_block(terraform, "google_project_iam_custom_role", "scheduler_control")
+        self.assertEqual({"get", "fullView", "pause", "enable"},
+                         set(re.findall(r'"cloudscheduler.jobs.(\w+)"', control)))
+        release = resource_block(terraform, "google_project_iam_custom_role", "mail_release")
+        self.assertEqual({"jobs.get", "jobs.update", "executions.list"},
+                         set(re.findall(r'"run\.(\w+\.\w+)"', release)))
+
     def test_core_and_migration_use_private_only_direct_vpc(self) -> None:
         core = resource_block(self.cloud_run, "google_cloud_run_v2_service", "core")
         migration = resource_block(self.cloud_run, "google_cloud_run_v2_job", "migrate")
@@ -249,11 +282,11 @@ class CloudRunContractTest(unittest.TestCase):
 
         deployer_runtimes = set(
             re.findall(
-                r'deployer_[a-z]+ = \{\s+actor\s+= "deployer"\s+runtime = "([a-z]+)"',
+                r'deployer_[a-z_]+ = \{\s+actor\s+= "deployer"\s+runtime = "([a-z_]+)"',
                 service_account_grants,
             )
         )
-        self.assertEqual({"ai", "core", "migrator", "web"}, deployer_runtimes)
+        self.assertEqual({"ai", "auth_mail", "core", "migrator", "web"}, deployer_runtimes)
 
     def test_runtime_secret_access_is_exact_per_identity(self) -> None:
         grants = assignment_block(self.iam, "secret_access_grants")
@@ -261,7 +294,7 @@ class CloudRunContractTest(unittest.TestCase):
             self.iam, "google_secret_manager_secret_iam_member", "runtime_access"
         )
         parsed = re.findall(
-            r'[a-z0-9_]+ = \{\s+service_account = "([a-z]+)"\s+secret\s+= "([a-z0-9_]+)"',
+            r'[a-z0-9_]+ = \{\s+service_account = "([a-z_]+)"\s+secret\s+= "([a-z0-9_]+)"',
             grants,
         )
         by_identity: dict[str, set[str]] = {}
@@ -282,6 +315,8 @@ class CloudRunContractTest(unittest.TestCase):
             by_identity["core"],
         )
         self.assertEqual({"ai_internal_key", "openai_api_key"}, by_identity["ai"])
+        self.assertEqual({"db_app_password", "rate_limit_key", "smtp_password"}, by_identity["auth_mail"])
+        self.assertNotIn("mail_invoker", by_identity)
         self.assertEqual({"db_migrator_password"}, by_identity["migrator"])
         self.assertEqual({"dependency_health_key"}, by_identity["deployer"])
         self.assertEqual({"dependency_health_key"}, by_identity["lifecycle"])
@@ -677,7 +712,7 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
         self.assertIn('"ai_image=$ai_image"', self.image_preparation)
         self.assertIn('"web_image=$web_image"', self.image_preparation)
         self.assertEqual(
-            ["AI", "CORE", "CORE", "WEB"],
+            ["AI", "CORE", "CORE", "WEB", "CORE"],
             re.findall(r'--image "\$(\w+)_IMAGE"', self.workflow),
         )
         self.assertIn("X-Dependency-Health-Key", self.workflow)
