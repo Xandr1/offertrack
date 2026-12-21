@@ -331,7 +331,7 @@ Runtime access is narrowly scoped:
 | Migrator | migration DB password container                                                                                                                                                              |
 | Web      | no secret access                                                                                                                                                                             |
 | Deployer | dedicated dependency-health secret only; repository writer; developer on exactly three services and one job; job execution; AI invocation; `serviceAccountUser` on the four runtime accounts; SQL/project status and lifecycle object lock access |
-| Lifecycle | exact SQL/service activation, migration status, lifecycle object, AI invocation, dedicated dependency-health secret, project/edge status; detailed scopes below |
+| Lifecycle | SQL/service activation, `serviceAccountUser` on AI, Core and Web, migration status, lifecycle object, AI invocation, dedicated dependency-health secret, project/edge status |
 
 The deployer has no project-wide Cloud Run or Secret Manager role, no access to
 the AI internal key or other runtime secrets, and no Owner, Editor,
@@ -883,6 +883,7 @@ Lifecycle IAM is deliberately limited:
 | --- | --- |
 | Exact SQL instance, conditional project binding | `cloudsql.instances.get`, `cloudsql.instances.update`; read/poll operations and patch activation only |
 | Three service IAM policies | `run.services.get`, `run.services.update`, `run.revisions.get`; scaling/tag cleanup and effective Core revision verification |
+| AI, Core and Web service accounts | `roles/iam.serviceAccountUser` on each identity for the `iam.serviceAccounts.actAs` check during Cloud Run scaling updates |
 | Migration job IAM policy | `run.jobs.get`, `run.executions.list`; status only, no execute/cancel/update |
 | Lifecycle object only | `storage.objects.get/create/delete`; overwrite requires delete, generation preconditions fence updates |
 | Exact dependency-health secret | `roles/secretmanager.secretAccessor`, numeric serving-revision pin only |
@@ -893,10 +894,13 @@ The deployer additionally gets SQL **get only**, project identity read, and
 read/write on this same metadata object to hold/release its lock. IAM cannot
 restrict a JSON object's individual fields, or SQL/Run update permissions to
 specific patch fields: the reviewed script uses precise SQL settings and Run
-update masks. Lifecycle automation does not deploy images. Its identity has no
-Artifact Registry, migration execution, IAM modification, application-secret, or
-runtime/infra impersonation grants. SQL/Run update permissions cannot enforce
-field masks through IAM; workflow scope and reviewed code enforce this boundary.
+update masks. Cloud Run checks the existing service identity even on scaling
+updates. Terraform grants lifecycle `actAs` only when the runtime is enabled,
+excluding the migrator, deployer and infra accounts. Combined with service
+update access, this permits changes beyond scaling. Protect the trusted workflow
+and review its update masks. The grant does not allow direct token creation for
+the runtime identities. Lifecycle has no direct Artifact Registry, migration
+execution or IAM administration grants.
 No broad project SQL/Run administrator role is added. The initial live
 IAM acceptance must verify all these REST calls, especially conditional SQL
 operation reads and scaling-only service updates, without broadening access on
@@ -1018,6 +1022,7 @@ before issuing a new field-masked write. Workflow timeouts are also bounded.
 | --- | --- |
 | SQL startup failure/timeout | Lease remains `activating`; services stay disabled until SQL is ready. Rerun ON under the same lease, explicitly renew if expired, or OFF. |
 | Partial Run shutdown/tag propagation failure | Phase remains `stopping`; SQL stays running. Rerun OFF; it reconciles already-disabled services and waits for pending operations. |
+| Cloud Run UpdateService denies `iam.serviceAccounts.actAs` during OFF | Verify the affected runtime identity in Audit Logs. Reconcile its service-account binding through Terraform while workflows are idle. After IAM propagation, check for scheduled recovery. If still stopping, run ordinary OFF without initialization and require **OFF verified**. |
 | Workflow/runner interruption | Wait for/cancel the previous GitHub attempt and confirm it is terminal; the next workflow verifies that status before taking its lock. Do not manually clear a live lock. |
 | `publish-result` failure | The observed deadline passed before the worker could report ON or an unexpired lease. Check the latest lifecycle outcome because another attempt may have renewed the lease. Verify OFF from a subsequent scheduled reconciliation, or use approved manual OFF on `main` and verify its outcome if shutdown is needed. |
 | Expired lease during deployment | Running deployment keeps the lock; scheduled OFF waits. After completion it shuts down, unless an explicit renewal actually completed first. |
