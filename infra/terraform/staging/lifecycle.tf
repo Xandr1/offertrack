@@ -135,6 +135,16 @@ resource "google_cloud_run_v2_service_iam_member" "lifecycle_run" {
   member   = "serviceAccount:${google_service_account.staging["lifecycle"].email}"
 }
 
+# Cloud Run checks actAs on the existing service identity even for a scaling
+# update. Keep the migration job and all control-plane identities out of scope.
+resource "google_service_account_iam_member" "lifecycle_runtime_user" {
+  for_each = var.enable_cloud_run_runtime ? toset(["ai", "core", "web"]) : toset([])
+
+  service_account_id = google_service_account.staging[each.key].name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.staging["lifecycle"].email}"
+}
+
 resource "google_project_iam_custom_role" "lifecycle_migration_status" {
   project     = var.project_id
   role_id     = "offertrackStgMigrationStatus"

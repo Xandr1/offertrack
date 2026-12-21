@@ -982,6 +982,21 @@ class LifecycleContractTest(unittest.TestCase):
         self.assertIn('assertion.workflow_ref == "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main"', terraform)
         self.assertIn('assertion.sub == "repo:Xandr1/offertrack:ref:refs/heads/main"', terraform)
 
+    def test_lifecycle_act_as_is_limited_to_enabled_cloud_run_service_identities(self):
+        terraform = read("infra/terraform/staging/lifecycle.tf")
+        grant = resource_block(terraform, "google_service_account_iam_member", "lifecycle_runtime_user")
+        targets = re.search(
+            r"(?m)^  for_each\s*=\s*var\.enable_cloud_run_runtime \? toset\((\[.*\])\) : toset\(\[\]\)$",
+            grant,
+        )
+        self.assertIsNotNone(targets)
+        self.assertCountEqual(["ai", "core", "web"], ast.literal_eval(targets.group(1)))
+        self.assertIn("service_account_id = google_service_account.staging[each.key].name", grant)
+        self.assertIn('role               = "roles/iam.serviceAccountUser"', grant)
+        self.assertIn('member             = "serviceAccount:${google_service_account.staging["lifecycle"].email}"', grant)
+        self.assertEqual(1, terraform.count('"roles/iam.serviceAccountUser"'))
+        self.assertNotIn('"roles/iam.serviceAccountTokenCreator"', terraform)
+
     def test_bucket_bootstrap_grants_are_available_before_creation_without_storage_admin(self):
         terraform = read("infra/terraform/staging/lifecycle.tf")
         creation = resource_block(terraform, "google_project_iam_custom_role", "lifecycle_bucket_create")
