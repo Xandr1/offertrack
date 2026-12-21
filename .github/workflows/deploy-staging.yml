@@ -315,11 +315,13 @@ jobs:
             --no-traffic \
             --tag candidate \
             --quiet
+          echo "Checking Core candidate ready revision"
           ready_revision="$(gcloud run services describe "$CORE_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
             --format='value(status.latestReadyRevisionName)')"
           [[ "$ready_revision" == "$expected_revision" ]]
 
+          echo "Checking Core candidate readiness"
           curl --fail --silent --show-error \
             --connect-timeout 5 --max-time 20 --retry 4 --retry-all-errors --retry-delay 2 \
             --output "$response" \
@@ -327,17 +329,24 @@ jobs:
             "$candidate_url/actuator/health/readiness"
           jq -e '.status == "UP"' "$response" >/dev/null
 
+          echo "Checking Core candidate environment"
           gcloud run revisions describe "$expected_revision" \
             --project "$PROJECT_ID" --region "$REGION" --format=json > "$revision_config"
           jq -e --arg web "$WEB_PUBLIC_URL" --arg core "$CORE_PUBLIC_URL" '
-            [.spec.containers[0].env[] | select(has("value")) | {key: .name, value: .value}] | from_entries |
+            .spec.containers[0].env as $env |
+            # Cloud Run may omit value for an empty literal. Require exactly one host-only setting.
+            [$env[] | select(.name == "AUTH_COOKIE_DOMAIN")] as $domain |
+            [$env[] | select(has("value")) | {key: .name, value: .value}] | from_entries |
+            ($domain == [{"name": "AUTH_COOKIE_DOMAIN"}] or
+             $domain == [{"name": "AUTH_COOKIE_DOMAIN", "value": ""}]) and
             .APP_WEB_URL == $web and .APP_CORE_URL == $core and .CORS_ALLOWED_ORIGINS == $web and
             .GOOGLE_REDIRECT_URI == ($core + "/login/oauth2/code/google") and
-            .AUTH_COOKIE_SAME_SITE == "Lax" and .AUTH_COOKIE_DOMAIN == "" and
+            .AUTH_COOKIE_SAME_SITE == "Lax" and
             .JWT_ACCESS_TOKEN_TTL == "15m" and .AUTH_SESSION_INACTIVITY_TTL == "7d" and
             .AUTH_SESSION_ABSOLUTE_TTL == "30d" and .AUTH_SESSION_MAX_ACTIVE == "10" and
             .CORE_MAX_REQUEST_BODY_BYTES == "262144"
           ' "$revision_config" >/dev/null
+          echo "Checking Core dependency health secret reference"
           health_secret_name="$(jq -er \
             '.spec.containers[0].env[] | select(.name == "DEPENDENCY_HEALTH_KEY") | .valueFrom.secretKeyRef.name' \
             "$revision_config")"
@@ -347,6 +356,7 @@ jobs:
           [[ "$health_secret_name" == "offertrack-stg-dependency-health-key" ]]
           [[ "$health_secret_version" =~ ^[1-9][0-9]*$ ]]
 
+          echo "Checking Core candidate dependency health"
           set +x
           dependency_health_key="$(gcloud secrets versions access "$health_secret_version" \
             --secret "$health_secret_name" --project "$PROJECT_ID")"
@@ -360,6 +370,7 @@ jobs:
           unset dependency_health_key
           jq -e '.status == "UP"' "$response" >/dev/null
 
+          echo "Promoting Core candidate"
           gcloud run services update-traffic "$CORE_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
             --to-latest --clear-tags --quiet
