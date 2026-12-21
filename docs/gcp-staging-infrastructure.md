@@ -937,7 +937,7 @@ remaining tags with an instruction to clean them through OFF. It persists the
 lease **before** enabling anything, waits for pending SQL operations, patches
 only `activationPolicy=ALWAYS` with `settingsVersion`, and bounds SQL polling.
 It restores **AI → Core → Web** to service-level `AUTOMATIC`, preserving existing
-revisions, all min/max settings, template/image, and traffic distribution. The
+revisions, revision limits, template/image, and traffic distribution. The
 REST PATCH sends
 `scalingMode: AUTOMATIC` and `manualInstanceCount: null` with exactly
 `updateMask=scaling.scalingMode,scaling.manualInstanceCount`; shutdown keeps
@@ -947,7 +947,18 @@ validation and does not set a template, image, `forceNewRevision`, or launch sta
 Google's example also changes launch stage; lifecycle intentionally limits the
 mask to the two fields it owns, per the [PATCH API schema](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.services/patch)
 and [manual-to-automatic example](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling#rest_api).
-It verifies AI
+
+Staging configures revision limits of 0–2 and leaves service min/max unset.
+The API can omit the automatic service maximum in `MANUAL/0`. Only during a
+switch between those modes may a service maximum appear on the automatic
+side alone. It must be an integer at least as large as the revision maximum.
+Two reported maxima must match. Changes to the minimum, other scaling fields,
+or the revision template still fail reconciliation. Neither request writes
+min/max. The controller does not persist service maxima across separate runs.
+Compare the automatic maxima before OFF and after ON during live acceptance.
+If an explicit service limit is introduced, revise this check before rollout.
+
+ON verifies AI
 `/health` with IAM, Core readiness, authenticated Core dependency health using
 the **serving** revision's pinned dedicated key, and Web `/login`. Dependency
 health proves the private DB/Core-to-AI path; the GitHub runner never connects

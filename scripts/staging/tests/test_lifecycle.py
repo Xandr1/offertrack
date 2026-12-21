@@ -289,6 +289,89 @@ class LifecycleTest(unittest.TestCase):
         controller.scale("core", False)
         self.assertEqual(1, len(http.resource_writes()), "Repeated OFF must not create an update/revision")
 
+    def test_manual_zero_omits_automatic_limits_on_resumed_off_and_expiration(self):
+        for operation in ("off", "expire"):
+            with self.subTest(operation=operation):
+                http = FakeHttp(True)
+                http.state.update(state="stopping", phase="disable-web", activated_at=None, expires_at=None)
+                http.services["web"]["scaling"] = {"scalingMode": "MANUAL", "manualInstanceCount": 0}
+                http.services["core"]["scaling"] = {"maxInstanceCount": 10}
+                http.services["ai"]["scaling"] = {"maxInstanceCount": 20}
+                original = http.request
+
+                def request(method, url, **kwargs):
+                    result = original(method, url, **kwargs)
+                    if method == "PATCH" and "/services/" in url:
+                        name = kwargs["body"]["name"].rsplit("-", 1)[1]
+                        http.services[name]["scaling"].pop("maxInstanceCount")
+                    return result
+
+                http.request = request
+                self.assertEqual("off", self.controller(http).execute(operation))
+                writes = http.resource_writes()
+                self.assertEqual(3, len(writes))
+                self.assertIn("core?", writes[0][1])
+                self.assertIn("ai?", writes[1][1])
+                self.assertIn("/instances/", writes[2][1])
+                self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+                self.assertEqual("off", http.state["state"])
+                self.assertIsNone(http.state["lock"])
+
+    def test_automatic_service_max_can_reappear_when_manual_zero_is_cleared(self):
+        http = FakeHttp()
+        core = http.services["core"]
+        core["scaling"] = {"scalingMode": "MANUAL", "manualInstanceCount": 0}
+        original = http.request
+
+        def request(method, url, **kwargs):
+            result = original(method, url, **kwargs)
+            if method == "PATCH":
+                core["scaling"] = {"maxInstanceCount": 10}
+            return result
+
+        http.request = request
+        controller = self.controller(http)
+        controller.scale("core", True)
+        controller.scale("core", True)
+        self.assertEqual(1, len(http.resource_writes()))
+        self.assertEqual({"maxInstanceCount": 10}, core["scaling"])
+        self.assertEqual({"maxInstanceCount": 2}, core["template"]["scaling"])
+
+    def test_scaling_transition_rejects_other_service_or_revision_changes(self):
+        manual = {"scalingMode": "MANUAL", "manualInstanceCount": 0}
+        automatic = {"maxInstanceCount": 10}
+        for enabled, before, after, change_revision in (
+            (False, automatic, dict(manual, maxInstanceCount=12), False),
+            (False, automatic, dict(manual, minInstanceCount=1), False),
+            (False, automatic, dict(manual, extraLimit=1), False),
+            (False, automatic, manual, True),
+            (False, dict(manual, manualInstanceCount=1, maxInstanceCount=10), manual, False),
+            (False, automatic, dict(manual, manualInstanceCount=1), False),
+            (False, {"maxInstanceCount": 1}, manual, False),
+            (True, manual, dict(automatic, minInstanceCount=1), False),
+            (True, dict(manual, maxInstanceCount=10), {"maxInstanceCount": 15}, False),
+            (True, manual, {"maxInstanceCount": True}, False),
+            (True, manual, {"maxInstanceCount": 0}, False),
+            (True, manual, {"maxInstanceCount": 1}, False),
+        ):
+            with self.subTest(enabled=enabled, after=after, change_revision=change_revision):
+                http = FakeHttp(not enabled)
+                core = http.services["core"]
+                core["scaling"] = before.copy()
+                original = http.request
+
+                def request(method, url, **kwargs):
+                    result = original(method, url, **kwargs)
+                    if method == "PATCH":
+                        core["scaling"] = after.copy()
+                        if change_revision:
+                            core["template"]["scaling"]["maxInstanceCount"] = 20
+                    return result
+
+                http.request = request
+                with self.assertRaisesRegex(lc.Failure, "scaling limits|template/image"):
+                    self.controller(http).scale("core", enabled)
+
     def test_mock_rejects_old_automatic_zero_payload_and_invalid_masks_or_etags(self):
         for scenario in ("old-zero", "missing-clear", "mask", "etag", "template", "manual-null"):
             http = FakeHttp()
@@ -961,6 +1044,11 @@ class LifecycleContractTest(unittest.TestCase):
             block = resource_block(run, "google_cloud_run_v2_service", name)
             self.assertIn('scaling_mode          = "MANUAL"', block)
             self.assertIn("manual_instance_count = 0", block)
+            # Only revision limits are configured. Explicit service limits
+            # would need a separate policy for switching scaling modes.
+            service_scaling = re.search(r"(?ms)^  scaling \{(.*?)^  \}", block)
+            self.assertIsNotNone(service_scaling)
+            self.assertNotRegex(service_scaling.group(1), r"\b(?:min|max)_instance_count\s*=")
             self.assertIn("ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]", block)
             self.assertNotIn("ignore_changes = all", block)
             self.assertIn("deletion_protection", block)
