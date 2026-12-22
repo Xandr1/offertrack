@@ -309,6 +309,33 @@ class LifecycleTest(unittest.TestCase):
             self.controller(http).execute("on")
         self.assertEqual("PAUSED", http.schedule["state"])
 
+    def test_on_checks_maintenance_and_mail_release_before_starting_infrastructure(self):
+        for scenario in ("missing release", "stale release", "maintenance unavailable", "mail job unavailable"):
+            with self.subTest(scenario=scenario):
+                self.clock = Clock()
+                http = FakeHttp()
+                http.maintenance = False
+                if scenario != "missing release":
+                    http.state["mail_release"] = http.release_marker()
+                if scenario == "stale release":
+                    http.mail_job.update(generation="2", observedGeneration="2")
+                    http.schedule["state"] = "ENABLED"
+                elif scenario == "maintenance unavailable":
+                    http.failure = ("GET", "compute.googleapis.com", 503)
+                elif scenario == "mail job unavailable":
+                    http.failure = ("GET", lc.MAIL_URL, 503)
+                expected = "HTTP 503" if "unavailable" in scenario else "deployment required"
+                with self.assertRaisesRegex(lc.Failure, expected):
+                    self.controller(http).execute("on")
+                self.assertEqual("off", http.state["state"])
+                self.assertIsNone(http.state["activated_at"])
+                self.assertIsNone(http.state["expires_at"])
+                self.assertIsNone(http.state["lock"])
+                self.assertEqual([], http.resource_writes())
+                self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+                self.assertTrue(all(lc.Lifecycle.disabled(value) for value in http.services.values()))
+                self.assertEqual("PAUSED", http.schedule["state"])
+
     def test_mail_release_is_preserved_across_off_on_renew_and_expiry(self):
         http = FakeHttp(True)
         marker = http.release_marker()
@@ -425,15 +452,89 @@ class LifecycleTest(unittest.TestCase):
                 self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
                 self.assertIsNone(http.state["lock"])
 
-    def test_enabled_schedule_drift_is_paused_during_on(self):
+    def test_unexpired_mail_check_retries_transient_reads_without_pausing(self):
+        for target, failure in (
+            (lc.SCHEDULE_URL, cloud.ApiFailure(503)),
+            (lc.MAIL_URL, cloud.ApiFailure(503)),
+            (lc.MAIL_URL, cloud.Failure("API connection failed or timed out")),
+        ):
+            with self.subTest(target=target, failure=type(failure).__name__):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.state["mail_release"] = http.release_marker()
+                http.schedule["state"] = "ENABLED"
+                original = http.request
+                attempts = 0
+
+                def request(method, url, **kwargs):
+                    nonlocal attempts
+                    if method == "GET" and url == target:
+                        attempts += 1
+                        if attempts == 1:
+                            raise failure
+                    return original(method, url, **kwargs)
+
+                with patch.object(http, "request", side_effect=request):
+                    self.assertEqual("unexpired", self.controller(http).execute("expire"))
+                self.assertEqual(2, attempts)
+                self.assertEqual("ENABLED", http.schedule["state"])
+                self.assertFalse(any(method == "POST" and "cloudscheduler" in url for method, url, _ in http.calls))
+                self.assertEqual([], http.resource_writes())
+
+    def test_expiration_reconciles_off_if_lease_ends_during_mail_read_retry(self):
         http = FakeHttp(True)
         http.state["mail_release"] = http.release_marker()
+        http.state["expires_at"] = lc.stamp(NOW + timedelta(seconds=3))
         http.schedule["state"] = "ENABLED"
-        http.schedule["retryConfig"]["retryCount"] = 1
-        with self.assertRaisesRegex(lc.Failure, "schedule differs"):
-            self.controller(http).execute("on", renew=True)
+        original = http.request
+
+        def request(method, url, **kwargs):
+            if method == "GET" and url == lc.MAIL_URL and self.clock.seconds == 0:
+                raise cloud.ApiFailure(503)
+            return original(method, url, **kwargs)
+
+        with patch.object(http, "request", side_effect=request):
+            self.assertEqual("off", self.controller(http).execute("expire"))
+        self.assertEqual("off", http.state["state"])
         self.assertEqual("PAUSED", http.schedule["state"])
-        self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+        self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+
+    def test_unexpired_mail_check_reports_unavailability_without_pausing(self):
+        for target in (lc.SCHEDULE_URL, lc.MAIL_URL):
+            for status, attempts in ((503, 3), (403, 1)):
+                with self.subTest(target=target, status=status):
+                    self.clock = Clock()
+                    http = FakeHttp(True)
+                    http.state["mail_release"] = http.release_marker()
+                    http.schedule["state"] = "ENABLED"
+                    expiry = http.state["expires_at"]
+                    http.failure = ("GET", target, status)
+                    code, summary, error = self.run_controller("expire", self.controller(http))
+                    self.assertEqual(1, code)
+                    self.assertIn(f"HTTP {status}", error)
+                    self.assertNotIn("Unexpired lease verified", summary)
+                    self.assertIn("status unavailable (schedule unchanged)", summary)
+                    self.assertEqual(attempts, sum(method == "GET" and url == target for method, url, _ in http.calls))
+                    self.assertEqual("ENABLED", http.schedule["state"])
+                    self.assertFalse(any(method == "POST" and "cloudscheduler" in url for method, url, _ in http.calls))
+                    self.assertEqual([], http.resource_writes())
+                    self.assertEqual("on", http.state["state"])
+                    self.assertEqual(expiry, http.state["expires_at"])
+                    self.assertIsNone(http.state["lock"])
+
+    def test_enabled_schedule_drift_is_paused_during_on_and_expiration(self):
+        for operation in ("on", "expire"):
+            with self.subTest(operation=operation):
+                http = FakeHttp(True)
+                http.state["mail_release"] = http.release_marker()
+                http.schedule["state"] = "ENABLED"
+                http.schedule["retryConfig"]["retryCount"] = 1
+                if operation == "expire":
+                    http.failure = ("GET", lc.MAIL_URL, 503)
+                with self.assertRaisesRegex(lc.Failure, "schedule differs"):
+                    self.controller(http).execute(operation, renew=operation == "on")
+                self.assertEqual("PAUSED", http.schedule["state"])
+                self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
 
     def test_only_a_rollout_that_prepares_migration_fences_the_previous_release(self):
         for failure in ("preparation", "drain", "migration"):
@@ -533,6 +634,9 @@ class LifecycleTest(unittest.TestCase):
                 else:
                     http.services["core"]["trafficStatuses"][0]["revision"] += "-changed"
                 http.schedule["state"] = "ENABLED"
+                with self.assertRaisesRegex(lc.Failure, "Mail schedule differs from the verified release"):
+                    self.controller(http).execute("expire")
+                self.assertEqual("PAUSED", http.schedule["state"])
                 self.controller(http).execute("on")
                 self.assertIsNone(http.state["mail_release"])
                 self.assertEqual("PAUSED", http.schedule["state"])
@@ -1295,7 +1399,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("Failure phase: health", summary)
         self.assertIn(f"Last confirmed lease expiry (UTC): {lc.stamp(NOW + timedelta(hours=8))}", summary)
         self.assertNotIn("ON verified", summary)
-        self.assertNotIn("Observed maintenance", summary)
+        self.assertIn("Observed maintenance: enabled", summary)
         self.assertNotIn(SENTINEL, stderr)
         self.assertEqual("activating", http.state["state"])
 

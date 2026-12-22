@@ -284,14 +284,14 @@ never versions or values:
 | -------------------------------------- | ---------------------------------------: | ------------------------------ |
 | `offertrack-stg-jwt-secret`            |                           32 UTF-8 bytes | Core                           |
 | `offertrack-stg-oauth-cookie-secret`   |              32 bytes, distinct from JWT | Core                           |
-| `offertrack-stg-rate-limit-key-secret` |        32 bytes, distinct from JWT/OAuth | Core                           |
+| `offertrack-stg-rate-limit-key-secret` |        32 bytes, distinct from JWT/OAuth | Core and auth-mail job         |
 | `offertrack-stg-dependency-health-key` | 32 bytes, distinct from application keys | Core, deployer, lifecycle       |
-| `offertrack-stg-db-app-password`       |            operational policy: 32+ bytes | Core and DB bootstrap          |
+| `offertrack-stg-db-app-password`       |            operational policy: 32+ bytes | Core, auth-mail job and DB bootstrap |
 | `offertrack-stg-db-migrator-password`  |  operational policy: 32+ bytes, distinct | migration job and DB bootstrap |
 | `offertrack-stg-google-client-secret`  |                           16 UTF-8 bytes | Core                           |
 | `offertrack-stg-ai-internal-key`       |                           32 UTF-8 bytes | Core and AI                    |
 | `offertrack-stg-openai-api-key`        |                       valid provider key | AI                             |
-| `offertrack-stg-smtp-password`         |                           12 UTF-8 bytes | Core                           |
+| `offertrack-stg-smtp-password`         |                           12 UTF-8 bytes | Core and auth-mail job         |
 
 Create a value without echoing it or passing it in an argument:
 
@@ -322,17 +322,35 @@ the exact Core revision instead of duplicating a version number. Rotation is:
    new pinned versions;
 3. change only the relevant numeric `secret_versions` value in an ignored local
    variable file;
-4. review and apply Terraform to create affected Cloud Run revisions; and
+4. review and apply Terraform to update affected Cloud Run revisions and job definitions; and
 5. verify health before disabling the old version.
 
 JWT, OAuth cookie, rate-limit, Google OAuth, application DB, and SMTP rotation
 requires a new Core revision. OpenAI rotation requires AI. The AI internal key
 requires coordinated AI and Core revisions; perform it in a staging maintenance
 window because the application accepts one internal key at a time. Migration DB
-rotation requires the job definition to update. Application DB password rotation
-also needs the database role and Core revision coordinated. Secret environment
+rotation requires the job definition to update. Secret environment
 values are resolved when an instance starts, so merely adding a version does
 nothing while numeric references remain unchanged.
+
+The application DB password, SMTP password and `RATE_LIMIT_KEY_SECRET` are shared
+by Core and auth-mail. Use a maintenance window, stop new auth requests and
+pause the schedule and drain active mail executions before updating shared
+credentials. For DB password rotation, coordinate the role reconciliation
+through the [approved private DB procedure](#database-roles-and-migrations)
+with SQL available and delivery paused. Apply the single numeric pin update
+to both runtime definitions. Keep maintenance and delivery paused until the
+ordered mail-aware deployment revalidates the Core revision and worker
+UID/generation. Verify health and controlled delivery before reopening or
+disabling the old secret version.
+
+For planned `RATE_LIMIT_KEY_SECRET` rotation, first enable maintenance while
+the old verified sender remains active. Allow in-flight requests to finish
+and drain the outstanding outbox under the old key. Verify zero pending and
+claimed intents using aggregate counts, then run ordinary OFF to pause and
+drain executions. Apply the new shared pin while OFF, activate under maintenance
+and complete the mail-aware deployment. Existing address HMAC bindings depend
+on the old key, so changing it while intents remain would make them obsolete.
 
 Dependency-health rotation requires updating its numeric `secret_versions`
 entry and applying Terraform so Core receives the new pin. The next deployment
@@ -1057,21 +1075,21 @@ min/max. The controller does not persist service maxima across separate runs.
 Compare the automatic maxima before OFF and after ON during live acceptance.
 If an explicit service limit is introduced, revise this check before rollout.
 
+Before activating SQL or services, ON checks maintenance, the schedule and the
+mail release against the serving Core revision and reconciled sender UID/generation.
+An absent or incompatible release outside maintenance fails before activation.
+Under maintenance, ON may activate infrastructure with delivery paused for
+first adoption or recovery.
+
 ON verifies AI
 `/health` with IAM, Core readiness, authenticated Core dependency health using
 the **serving** revision's pinned dedicated key, and Web `/login`. Dependency
 health proves the private DB/Core-to-AI path; the GitHub runner never connects
-to the private SQL address. ON also checks the schedule and last successful
-mail release. The marker must match the serving Core revision and reconciled
-sender UID/generation. It resumes
-the schedule with a valid lease, including while maintenance remains enabled.
-If mail readiness is unproved, ON keeps delivery paused and permits
-infrastructure activation under maintenance to support the first deployment
-or a roll-forward. Outside maintenance report failure and restore maintenance
-through its separately authorized Terraform procedure. The summary distinguishes
-the enabled trigger from actual delivery. The `/login` probe can pass despite maintenance. If edge maintenance
-remains enabled, ON reports operator action through
-the existing Terraform rollout; it does not reopen auth/application traffic.
+to the private SQL address. ON rechecks mail compatibility before resuming the
+schedule under a valid lease, and rechecks maintenance before allowing recovery
+with mail paused. The summary distinguishes the enabled trigger from actual
+delivery. If maintenance remains enabled, follow the existing Terraform rollout
+before reopening auth/application traffic.
 
 OFF checks for active, pending, or cancelling migration executions before any
 runtime write, pauses the mail schedule, and checks its target and retry policy.
@@ -1110,8 +1128,11 @@ relying on it. Manual invocation and parallel changes invalidate that boundary.
 
 The same workflow runs at **:13 and :43 UTC every hour**. It checks durable state
 under the same lock as manual operations/deployment. Unexpired ON makes no
-runtime changes when the trigger matches the release; an enabled schedule with
-unverified release is paused and reported as a failure. An expired
+runtime changes when the trigger matches the release. A confirmed schedule or
+release mismatch pauses delivery and reports failure. Transient Scheduler or
+mail-job read failures are retried up to three attempts, with five seconds
+between attempts. If the read remains inconclusive, the check fails visibly
+with the schedule unchanged. An expired
 ON/activation or an incomplete OFF reconciles OFF.
 An unexpired but interrupted activation fails visibly and asks for ON/OFF
 recovery; its expired lease can subsequently close it. Missing, malformed, or
@@ -1123,7 +1144,7 @@ or approval dependency, and approval jobs do not own shared concurrency. GitHub
 schedules can still be delayed, skipped, or disabled; active operations, pending
 run replacement, queues, and GCP operation times add delay. This is **best-effort cost
 control, not a strict shutdown deadline**. Monitor Actions and the actual lease
-and resource state, and run manual OFF when a check does not complete. A renewal
+and resource state. Run manual OFF if an expired lease has not shut staging down. A renewal
 is effective only when its workflow has written the durable new expiration.
 Neither pending renewal nor ON execution implicitly extends it.
 

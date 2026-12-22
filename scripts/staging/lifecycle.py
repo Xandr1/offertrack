@@ -73,6 +73,10 @@ class MissingState(Failure):
     pass
 
 
+class MailStatusUnavailable(Failure):
+    pass
+
+
 def validate_state(state, now=None):
     fields = {
         "version", "project", "region", "state", "expires_at", "activated_at",
@@ -288,8 +292,19 @@ class Lifecycle:
         require(job.get("name") == f"{PARENT}/jobs/{JOB}", "Unexpected migration job")
         require(self.executions_idle(url), "Active or pending migration execution prevents lifecycle changes; wait for it to finish")
 
-    def schedule(self):
-        value = self.api("GET", SCHEDULE_URL)
+    def retry_mail_read(self, url):
+        # A failed status read is inconclusive. Validate the returned resource separately.
+        for attempt in range(3):
+            try:
+                return self.api("GET", url)
+            except Failure as error:
+                transient = not isinstance(error, ApiFailure) or error.status in {408, 429, 500, 502, 503, 504}
+                if attempt == 2 or not transient:
+                    raise MailStatusUnavailable(f"Mail status read unavailable. {error}") from None
+                self.pause(5)
+
+    def schedule(self, *, retry_read=False):
+        value = self.retry_mail_read(SCHEDULE_URL) if retry_read else self.api("GET", SCHEDULE_URL)
         require(value.get("name") == SCHEDULE_NAME and value.get("state") in {"ENABLED", "PAUSED"},
                 "Mail schedule is missing or has an unexpected state")
         return value
@@ -335,8 +350,8 @@ class Lifecycle:
         except (Exception, KeyboardInterrupt):
             print("staging-lifecycle: mail pause could not be confirmed; reconcile before shutdown", file=sys.stderr)
 
-    def mail_job(self):
-        job = self.api("GET", MAIL_URL)
+    def mail_job(self, *, retry_read=False):
+        job = self.retry_mail_read(MAIL_URL) if retry_read else self.api("GET", MAIL_URL)
         require(job.get("name") == SCHEDULE_NAME and not job.get("deleteTime"), "Unexpected mail job")
         return job
 
@@ -388,13 +403,16 @@ class Lifecycle:
                     and release["job_uid"] == job.get("uid") and release["job_generation"] == str(job.get("generation")))
 
     def verify_mail_active(self, core):
-        schedule = self.schedule()
         try:
+            schedule = self.schedule(retry_read=True)
             self.check_schedule(schedule)
-            verified = self.mail_release_matches(core, self.mail_job())
+            verified = self.mail_release_matches(core, self.mail_job(retry_read=True))
             require((schedule["state"] == "ENABLED") == verified, "Mail schedule differs from the verified release; run Staging ON to reconcile")
             self.mail_status = "release verified; schedule enabled (inbox delivery unverified)" if verified else "paused; successful mail-aware deployment required"
-        except (Exception, KeyboardInterrupt):
+        except MailStatusUnavailable:
+            self.mail_status = "status unavailable (schedule unchanged)"
+            raise
+        except Failure:
             self.pause_mail_after_failure()
             raise
 
@@ -710,6 +728,9 @@ class Lifecycle:
         require(bool(key) and not any(c in key for c in "\r\n"), "Invalid dependency-health credential")
         # Credential travels in memory through a request header, never argv/files/logs.
         self.dependency_health(key)
+        return core
+
+    def maintenance_enabled(self):
         edge = self.api("GET", f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/global/urlMaps/offertrack-stg-browser")
         matchers = edge.get("pathMatchers", [])
         require(edge.get("name") == "offertrack-stg-browser" and {matcher.get("name") for matcher in matchers} == {"core", "web"},
@@ -723,12 +744,7 @@ class Lifecycle:
                         "Browser edge maintenance rule is inconsistent")
             maintenance_flags.append(bool(rules))
         require(len(set(maintenance_flags)) == 1, "Browser services disagree on maintenance; reconcile through Terraform")
-        maintenance = maintenance_flags[0]
-        self.maintenance = maintenance
-        print("staging-lifecycle: auth_maintenance_enabled=" + str(maintenance).lower())
-        if maintenance:
-            print("staging-lifecycle: operator action required: use the Terraform-controlled auth-security rollout before reopening application traffic")
-        return core
+        return maintenance_flags[0]
 
     def dependency_health(self, key):
         # Keep custom header support at the same HTTP boundary as every other check.
@@ -741,11 +757,14 @@ class Lifecycle:
         require(not any(item.get("tag") for value in services.values() for key in ("traffic", "trafficStatuses")
                         for item in value.get(key, [])), "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
         self.no_migrations()
-        schedule = self.schedule()
         try:
+            schedule = self.schedule()
             self.check_schedule(schedule)
+            self.maintenance = self.maintenance_enabled()
+            verified = self.mail_release_matches(services["core"], self.mail_job())
+            require(verified or self.maintenance is True, "Mail-aware deployment required before activation outside maintenance")
             if schedule["state"] == "ENABLED" and (
-                    self.state["state"] != "on" or not self.mail_release_matches(services["core"], self.mail_job())):
+                    self.state["state"] != "on" or not verified):
                 self.set_mail_schedule(schedule, False)
             current = self.now()
             if self.state["state"] == "off" or self.state["expires_at"] is None or renew:
@@ -764,11 +783,16 @@ class Lifecycle:
             require(instant(self.state["expires_at"]) > self.now(), "Lease expired during activation; run Staging OFF")
             self.phase = "mail-ready"
             verified = self.mail_release_matches(core, self.mail_job())
+            if not verified:
+                self.maintenance = self.maintenance_enabled()
+                require(self.maintenance is True, "Mail-aware deployment required before activation outside maintenance")
             self.set_mail_schedule(self.schedule(), verified)
             if not verified:
-                require(self.maintenance is True, "Mail-aware deployment required before activation outside maintenance")
                 self.mail_status = "paused; successful mail-aware deployment required"
                 print("staging-lifecycle: infrastructure healthy; mail release pending")
+            print("staging-lifecycle: auth_maintenance_enabled=" + str(self.maintenance).lower())
+            if self.maintenance:
+                print("staging-lifecycle: operator action required: use the Terraform-controlled auth-security rollout before reopening application traffic")
             self.save(state="on", phase="ready", mail_release=self.state.get("mail_release") if verified else None)
         except (Exception, KeyboardInterrupt):
             self.pause_mail_after_failure()

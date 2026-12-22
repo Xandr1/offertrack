@@ -63,6 +63,7 @@ resource "google_cloud_run_v2_job" "auth_mail" {
   depends_on = [
     google_project_service.required["run.googleapis.com"],
     google_secret_manager_secret_iam_member.runtime_access,
+    google_service_account_iam_member.runtime_service_account_user["infra_auth_mail"],
   ]
 }
 

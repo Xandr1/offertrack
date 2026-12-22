@@ -94,6 +94,9 @@ class CloudRunContractTest(unittest.TestCase):
         self.assertIn('egress = "PRIVATE_RANGES_ONLY"', job)
         self.assertRegex(job, r"max_retries\s*=\s*0")
         self.assertRegex(job, r'timeout\s*=\s*"110s"')
+        dependencies = re.search(r"(?ms)^  depends_on\s*=\s*\[(.*?)^  \]", job)
+        self.assertIsNotNone(dependencies)
+        self.assertRegex(dependencies.group(1), r'(?m)^\s+google_service_account_iam_member\.runtime_service_account_user\["infra_auth_mail"\],\s*$')
         for key, value in (
             ("schedule", '"* * * * *"'),
             ("time_zone", '"Etc/UTC"'),
