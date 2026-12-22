@@ -37,7 +37,7 @@
 		<jackson-2-bom.version>2.21.7</jackson-2-bom.version>
 		<!-- Boot 4.0.8 manages 11.0.24, affected by CVE-2026-65905, CVE-2026-65182,
 		     and CVE-2026-68525. Keep the Servlet 6.1 stack on the fixed 11.0.x patch. -->
-		<tomcat.version>11.0.26</tomcat.version>
+		<tomcat.version>11.0.29</tomcat.version>
 		<database.url>jdbc:postgresql://localhost:5432/offertrack</database.url>
 		<database.username>offertrack</database.username>
 		<database.password>offertrack</database.password>

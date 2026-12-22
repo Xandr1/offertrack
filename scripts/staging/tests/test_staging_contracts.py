@@ -564,6 +564,48 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
             any("HEALTH" in line or "health_key" in line for line in github_env_lines)
         )
 
+    def test_core_candidate_checks_explicit_host_only_cookie_environment(self) -> None:
+        step = self.step("Deploy and verify the Core candidate revision")
+        query = re.search(
+            r"""--arg core "\$CORE_PUBLIC_URL" '([^']+)' "\$revision_config" """,
+            step,
+        )
+        self.assertIsNotNone(query)
+        web, core = "https://staging.example.com", "https://api.staging.example.com"
+        expected = {
+            "APP_WEB_URL": web, "APP_CORE_URL": core, "CORS_ALLOWED_ORIGINS": web,
+            "GOOGLE_REDIRECT_URI": core + "/login/oauth2/code/google",
+            "AUTH_COOKIE_SAME_SITE": "Lax", "JWT_ACCESS_TOKEN_TTL": "15m",
+            "AUTH_SESSION_INACTIVITY_TTL": "7d", "AUTH_SESSION_ABSOLUTE_TTL": "30d",
+            "AUTH_SESSION_MAX_ACTIVE": "10", "CORE_MAX_REQUEST_BODY_BYTES": "262144",
+        }
+        domain = {"name": "AUTH_COOKIE_DOMAIN"}
+        secret = {"secretKeyRef": {"name": "test-key", "key": "1"}}
+        for label, entries, ok in (
+            ("empty", [dict(domain, value="")], True),
+            ("omitted value", [domain], True),
+            ("absent variable", [], False),
+            ("nonempty", [dict(domain, value="private.example.com")], False),
+            ("secret", [dict(domain, valueFrom=secret)], False),
+            ("null", [dict(domain, value=None)], False),
+            ("false", [dict(domain, value=False)], False),
+            ("duplicate", [dict(domain, value="private.example.com"), dict(domain, value="")], False),
+            ("wrong callback", [domain], False),
+        ):
+            with self.subTest(label=label):
+                values = expected.copy()
+                if label == "wrong callback":
+                    values["GOOGLE_REDIRECT_URI"] = "https://private.example.com"
+                env = [{"name": k, "value": v} for k, v in values.items()] + entries
+                env.append({"name": "DEPENDENCY_HEALTH_KEY", "valueFrom": secret})
+                result = subprocess.run(
+                    ["jq", "-e", "--arg", "web", web, "--arg", "core", core, query.group(1)],
+                    input=json.dumps({"spec": {"containers": [{"env": env}]}}),
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertNotIn("private.example.com", result.stdout + result.stderr)
+
     def test_rollout_order_blocks_on_ai_and_migration(self) -> None:
         ordered_markers = (
             "Prepare immutable deployment images",

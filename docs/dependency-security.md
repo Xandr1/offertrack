@@ -182,7 +182,7 @@ checks, and advisory-ignore configuration are unchanged.
 
 Core uses Java 25 and Spring Boot 4.0.8 with its managed Spring Framework 7.0.9,
 Spring Security 7.0.7. Jackson uses the security patches 3.1.7 and 2.21.7;
-Tomcat uses 11.0.26 / Servlet 6.1, as described below.
+Tomcat uses 11.0.29 / Servlet 6.1, as described below.
 The MVC, OAuth client, Flyway, MVC test, security test, and jOOQ test dependencies
 use Boot 4's modular starters. Application JSON uses Jackson 3; Jackson annotations
 retain their upstream `com.fasterxml.jackson.annotation` package. Flyway and JJWT
@@ -219,15 +219,17 @@ The retained security version overrides are:
   [Jackson 3.1.7](https://github.com/FasterXML/jackson/wiki/Jackson-Release-3.1.7)
   and [Jackson 2.21.7](https://github.com/FasterXML/jackson/wiki/Jackson-Release-2.21.7)
   releases contain the fixes. Jackson 2 remains confined to third-party use.
-- `tomcat.version=11.0.26`.
+- `tomcat.version=11.0.29`.
 
 The resolved OSV scan flags Boot's 11.0.24 for Critical advisories
 `GHSA-9xv2-5v5q-p794` / `CVE-2026-65905`, `GHSA-gcx9-497g-6cp6` /
 `CVE-2026-65182`, and `GHSA-h3x4-894j-xpx5` / `CVE-2026-68525`.
 [Apache's Tomcat 11 security notes](https://tomcat.apache.org/security-11.html)
 document fixes in 11.0.25; 11.0.26 also addresses the subsequent HTTP/2 regression
-`CVE-2026-86350`. Remove each override when a supported Boot 4.0 patch manages
-at least its fixed baseline and the Maven, smoke, and scan checks pass without it.
+`CVE-2026-86350`. Tomcat 11.0.29 fixes Critical `CVE-2026-118028`
+(`GHSA-hjgg-fgrg-v37h`). Remove each override when a supported Boot 4.0 patch
+manages at least its fixed baseline and the Maven, smoke, and scan checks pass
+without it.
 
 The Core runtime image requires Alpine's `libexpat` at `2.8.5-r0` or later.
 The original update from `2.8.4-r0` addressed the fixable HIGH `CVE-2026-93990`

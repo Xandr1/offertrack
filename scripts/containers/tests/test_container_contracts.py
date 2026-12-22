@@ -12,7 +12,9 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-PACKAGE_MANAGER = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["packageManager"]
+PACKAGE_MANAGER = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))[
+    "packageManager"
+]
 PACKAGE_MANAGER_MATCH = re.fullmatch(r"pnpm@(.+)", PACKAGE_MANAGER)
 if PACKAGE_MANAGER_MATCH is None:
     raise RuntimeError("Root packageManager must pin pnpm")
@@ -38,7 +40,15 @@ ALPINE_MINIMUMS = {
 }
 DEBIAN_PACKAGE_NAMES = {
     "web": {"libpcre2-8-0", "perl-base"},
-    "ai-service": {"gzip", "libpcre2-8-0", "libsqlite3-0", "libssl3t64", "openssl", "openssl-provider-legacy", "perl-base"},
+    "ai-service": {
+        "gzip",
+        "libpcre2-8-0",
+        "libsqlite3-0",
+        "libssl3t64",
+        "openssl",
+        "openssl-provider-legacy",
+        "perl-base",
+    },
 }
 
 
@@ -46,7 +56,12 @@ def instructions(dockerfile: str) -> list[tuple[str, str]]:
     dockerfile = dockerfile.replace("\r\n", "\n")
     without_comments = re.sub(r"(?m)^[ \t]*#[^\n]*\n", "", dockerfile)
     logical = re.sub(r"\\[ \t]*\n", " ", without_comments)
-    return [(verb.upper(), argument.strip()) for verb, argument in re.findall(r"(?m)^[ \t]*([A-Za-z]+)[ \t]+([^\n]+)", logical)]
+    return [
+        (verb.upper(), argument.strip())
+        for verb, argument in re.findall(
+            r"(?m)^[ \t]*([A-Za-z]+)[ \t]+([^\n]+)", logical
+        )
+    ]
 
 
 def reviewed_apk_version(value: str) -> tuple[int, ...]:
@@ -59,7 +74,11 @@ def reviewed_apk_version(value: str) -> tuple[int, ...]:
 
 def check_base_image(test: unittest.TestCase, component: str, dockerfile: str) -> None:
     commands = instructions(dockerfile)
-    stages = [(index, shlex.split(argument)) for index, (verb, argument) in enumerate(commands) if verb == "FROM"]
+    stages = [
+        (index, shlex.split(argument))
+        for index, (verb, argument) in enumerate(commands)
+        if verb == "FROM"
+    ]
     test.assertTrue(stages)
     first = stages[0][1]
     patterns = {
@@ -78,98 +97,194 @@ def check_base_image(test: unittest.TestCase, component: str, dockerfile: str) -
         test.assertEqual(1, len(first))
         release, build = match[1].split("_")
         parts = tuple(map(int, release.split(".")))
-        test.assertGreaterEqual(parts + (0,) * (4 - len(parts)) + (int(build),), (25, 0, 5, 1, 2))
+        test.assertGreaterEqual(
+            parts + (0,) * (4 - len(parts)) + (int(build),), (25, 0, 5, 1, 2)
+        )
         return
-    test.assertEqual(["as", "base"], [token.lower() for token in first[offset + 1:]])
+    test.assertEqual(["as", "base"], [token.lower() for token in first[offset + 1 :]])
     test.assertGreater(len(stages), 1)
     test.assertEqual(stages[0][0] + 1, stages[1][0], "External base must be pristine")
     expected = {
-        "web": [["base", "as", "build-base"], ["build-base", "as", "dependencies"],
-                ["dependencies", "as", "builder"], ["--platform=linux/amd64", "base", "as", "runtime"]],
+        "web": [
+            ["base", "as", "build-base"],
+            ["build-base", "as", "dependencies"],
+            ["dependencies", "as", "builder"],
+            ["--platform=linux/amd64", "base", "as", "runtime"],
+        ],
         "ai-service": [["base", "as", "dependencies"], ["base", "as", "runtime"]],
     }
-    test.assertEqual(expected[component], [[token.lower() for token in tokens] for _, tokens in stages[1:]])
-    runtime = commands[stages[-1][0] + 1:]
+    test.assertEqual(
+        expected[component],
+        [[token.lower() for token in tokens] for _, tokens in stages[1:]],
+    )
+    runtime = commands[stages[-1][0] + 1 :]
     copies = [shlex.split(argument) for verb, argument in runtime if verb == "COPY"]
+
     def normalized_copy(arguments: list[str]) -> list[str]:
-        return sorted(arg for arg in arguments if arg.startswith("--")) + [arg for arg in arguments if not arg.startswith("--")]
+        return sorted(arg for arg in arguments if arg.startswith("--")) + [
+            arg for arg in arguments if not arg.startswith("--")
+        ]
+
     expected_copies = {
         "web": [
-            ["--from=builder", "--chown=1000:1000", "/workspace/apps/web/.next/standalone/", "/app/"],
-            ["--from=builder", "--chown=1000:1000", "/workspace/apps/web/public/", "/app/apps/web/public/"],
-            ["--from=builder", "--chown=1000:1000", "/workspace/apps/web/.next/static/", "/app/apps/web/.next/static/"],
+            [
+                "--from=builder",
+                "--chown=1000:1000",
+                "/workspace/apps/web/.next/standalone/",
+                "/app/",
+            ],
+            [
+                "--from=builder",
+                "--chown=1000:1000",
+                "/workspace/apps/web/public/",
+                "/app/apps/web/public/",
+            ],
+            [
+                "--from=builder",
+                "--chown=1000:1000",
+                "/workspace/apps/web/.next/static/",
+                "/app/apps/web/.next/static/",
+            ],
         ],
         "ai-service": [
             ["--from=dependencies", "/opt/venv", "/opt/venv"],
             ["--chown=10001:10001", "app", "./app"],
-            ["--chown=10001:10001", "--chmod=0555", "docker-entrypoint.sh", "/usr/local/bin/docker-entrypoint.sh"],
+            [
+                "--chown=10001:10001",
+                "--chmod=0555",
+                "docker-entrypoint.sh",
+                "/usr/local/bin/docker-entrypoint.sh",
+            ],
         ],
     }
-    test.assertCountEqual([normalized_copy(copy) for copy in expected_copies[component]], [normalized_copy(copy) for copy in copies])
+    test.assertCountEqual(
+        [normalized_copy(copy) for copy in expected_copies[component]],
+        [normalized_copy(copy) for copy in copies],
+    )
     for verb, argument in runtime:
         if verb == "RUN":
-            test.assertNotRegex(argument, r"(?:npm|pnpm|pip)\s+install\b|python\s+-m\s+venv\b")
+            test.assertNotRegex(
+                argument, r"(?:npm|pnpm|pip)\s+install\b|python\s+-m\s+venv\b"
+            )
 
 
 def check_apk_minimums(test: unittest.TestCase, dockerfile: str) -> None:
     runs = [argument for verb, argument in instructions(dockerfile) if verb == "RUN"]
-    installs = [re.match(r"apk\s+add\s+([^&]+)&&", run) for run in runs if re.match(r"apk\s+add\b", run)]
+    installs = [
+        re.match(r"apk\s+add\s+([^&]+)&&", run)
+        for run in runs
+        if re.match(r"apk\s+add\b", run)
+    ]
     test.assertEqual(1, len(installs))
     test.assertIsNotNone(installs[0])
     arguments = installs[0][1].split()
-    test.assertCountEqual(["--no-cache", "--upgrade"], [arg for arg in arguments if arg.startswith("--")])
+    test.assertCountEqual(
+        ["--no-cache", "--upgrade"], [arg for arg in arguments if arg.startswith("--")]
+    )
     packages = {}
     for argument in arguments:
         if argument.startswith("--"):
             continue
-        match = re.fullmatch(r"(['\"])([a-zA-Z0-9][a-zA-Z0-9+_.-]*)>=([0-9][a-zA-Z0-9._+]*-r\d+)\1", argument)
+        match = re.fullmatch(
+            r"(['\"])([a-zA-Z0-9][a-zA-Z0-9+_.-]*)>=([0-9][a-zA-Z0-9._+]*-r\d+)\1",
+            argument,
+        )
         test.assertIsNotNone(match, f"Expected a quoted APK floor: {argument}")
         test.assertNotIn(match[2], packages)
         packages[match[2]] = match[3]
     for name, minimum in ALPINE_MINIMUMS.items():
         test.assertIn(name, packages)
-        test.assertGreaterEqual(reviewed_apk_version(packages[name]), reviewed_apk_version(minimum))
-    for name, minimum in {"busybox-binsh": "1.37.0-r34", "ssl_client": "1.37.0-r34", "musl-utils": "1.2.5-r24"}.items():
+        test.assertGreaterEqual(
+            reviewed_apk_version(packages[name]), reviewed_apk_version(minimum)
+        )
+    for name, minimum in {
+        "busybox-binsh": "1.37.0-r34",
+        "ssl_client": "1.37.0-r34",
+        "musl-utils": "1.2.5-r24",
+    }.items():
         if name in packages:
-            test.assertGreaterEqual(reviewed_apk_version(packages[name]), reviewed_apk_version(minimum))
+            test.assertGreaterEqual(
+                reviewed_apk_version(packages[name]), reviewed_apk_version(minimum)
+            )
     test.assertNotRegex("\n".join(runs), r"apk\s+upgrade\b|--allow-untrusted|/edge/")
 
 
-def check_debian_packages(test: unittest.TestCase, component: str, dockerfile: str) -> None:
+def check_debian_packages(
+    test: unittest.TestCase, component: str, dockerfile: str
+) -> None:
     commands = instructions(dockerfile)
     for argument in ("DEBIAN_SNAPSHOT", "DEBIAN_SECURITY_SNAPSHOT"):
-        values = [value.split("=", 1)[1] for verb, value in commands if verb == "ARG" and value.startswith(argument + "=")]
+        values = [
+            value.split("=", 1)[1]
+            for verb, value in commands
+            if verb == "ARG" and value.startswith(argument + "=")
+        ]
         test.assertEqual(1, len(values))
         test.assertRegex(values[0], r"\A\d{8}T\d{6}Z\Z")
         datetime.datetime.strptime(values[0], "%Y%m%dT%H%M%SZ")
     runs = [argument for verb, argument in commands if verb == "RUN"]
-    updates = [shlex.split(match[1]) for run in runs for match in re.finditer(r"\bapt-get\s+update\s*([^&]*)&&", run)]
+    updates = [
+        shlex.split(match[1])
+        for run in runs
+        for match in re.finditer(r"\bapt-get\s+update\s*([^&]*)&&", run)
+    ]
     test.assertEqual([["--error-on=any"]], updates)
-    installs = [match[1] for run in runs for match in re.finditer(r"\bapt-get\s+install\s+([^&]+)&&", run)]
+    installs = [
+        match[1]
+        for run in runs
+        for match in re.finditer(r"\bapt-get\s+install\s+([^&]+)&&", run)
+    ]
     test.assertEqual(1, len(installs))
     arguments = shlex.split(installs[0])
-    test.assertCountEqual(["--yes", "--no-remove", "--no-install-recommends"], [arg for arg in arguments if arg.startswith("--")])
+    test.assertCountEqual(
+        ["--yes", "--no-remove", "--no-install-recommends"],
+        [arg for arg in arguments if arg.startswith("--")],
+    )
     packages = set()
     for argument in arguments:
         if argument.startswith("--"):
             continue
-        match = re.fullmatch(r"([a-z0-9][a-z0-9+.-]+)=(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~:-]*", argument)
-        test.assertIsNotNone(match, f"Expected an exact Debian package version: {argument}")
+        match = re.fullmatch(
+            r"([a-z0-9][a-z0-9+.-]+)=(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~:-]*", argument
+        )
+        test.assertIsNotNone(
+            match, f"Expected an exact Debian package version: {argument}"
+        )
         test.assertNotIn(match[1], packages)
         packages.add(match[1])
     test.assertTrue(DEBIAN_PACKAGE_NAMES[component] <= packages)
-    test.assertNotRegex("\n".join(runs), r"apt-get\s+(?:dist-)?upgrade\b|--allow-downgrades|--allow-unauthenticated|trusted=yes")
-    source_commands = [match[1] for run in runs for match in re.finditer(r"printf\s+'%s\\n'\s+(.*?)\s*>\s*/etc/apt/sources.list.d/debian.sources", run)]
+    test.assertNotRegex(
+        "\n".join(runs),
+        r"apt-get\s+(?:dist-)?upgrade\b|--allow-downgrades|--allow-unauthenticated|trusted=yes",
+    )
+    source_commands = [
+        match[1]
+        for run in runs
+        for match in re.finditer(
+            r"printf\s+'%s\\n'\s+(.*?)\s*>\s*/etc/apt/sources.list.d/debian.sources",
+            run,
+        )
+    ]
     test.assertEqual(1, len(source_commands))
     suite = {"web": "bookworm", "ai-service": "trixie"}[component]
-    test.assertEqual([
-        "Types: deb", "URIs: https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/",
-        f"Suites: {suite} {suite}-updates", "Components: main",
-        "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg", "Check-Valid-Until: no", "",
-        "Types: deb", "URIs: https://snapshot.debian.org/archive/debian-security/${DEBIAN_SECURITY_SNAPSHOT}/",
-        f"Suites: {suite}-security", "Components: main",
-        "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg", "Check-Valid-Until: no",
-    ], shlex.split(source_commands[0]))
+    test.assertEqual(
+        [
+            "Types: deb",
+            "URIs: https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/",
+            f"Suites: {suite} {suite}-updates",
+            "Components: main",
+            "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg",
+            "Check-Valid-Until: no",
+            "",
+            "Types: deb",
+            "URIs: https://snapshot.debian.org/archive/debian-security/${DEBIAN_SECURITY_SNAPSHOT}/",
+            f"Suites: {suite}-security",
+            "Components: main",
+            "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg",
+            "Check-Valid-Until: no",
+        ],
+        shlex.split(source_commands[0]),
+    )
 
 
 def read(relative_path: str) -> str:
@@ -267,7 +382,8 @@ class ImageContractTest(unittest.TestCase):
                 runtime = dockerfile[dockerfile.rindex("FROM ") :]
                 check_debian_packages(self, app, dockerfile)
                 self.assertIn(
-                    "https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/", runtime
+                    "https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/",
+                    runtime,
                 )
                 self.assertIn(
                     "https://snapshot.debian.org/archive/debian-security/${DEBIAN_SECURITY_SNAPSHOT}/",
@@ -279,7 +395,10 @@ class ImageContractTest(unittest.TestCase):
                 self.assertEqual(2, runtime.count("Components: main"))
                 self.assertEqual(2, runtime.count("Check-Valid-Until: no"))
                 self.assertEqual(
-                    2, runtime.count("Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg")
+                    2,
+                    runtime.count(
+                        "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg"
+                    ),
                 )
                 self.assertLess(
                     runtime.index("> /etc/apt/sources.list.d/debian.sources"),
@@ -328,8 +447,10 @@ class ImageContractTest(unittest.TestCase):
             "security-test",
             "jooq",
         ):
-            self.assertIn(f"<artifactId>spring-boot-starter-{starter}</artifactId>", pom)
-        self.assertIn("<tomcat.version>11.0.26</tomcat.version>", pom)
+            self.assertIn(
+                f"<artifactId>spring-boot-starter-{starter}</artifactId>", pom
+            )
+        self.assertIn("<tomcat.version>11.0.29</tomcat.version>", pom)
         self.assertIn("<jackson-bom.version>3.1.7</jackson-bom.version>", pom)
         self.assertIn("<jackson-2-bom.version>2.21.7</jackson-2-bom.version>", pom)
         for override in ("spring-framework", "spring-security", "netty"):
@@ -347,13 +468,17 @@ class ImageContractTest(unittest.TestCase):
             ("osv-scan.yml", 1),
         ):
             text = read(f".github/workflows/{workflow}")
-            self.assertEqual(["25"] * setup_count, re.findall(r"java-version:\s*(\d+)", text))
+            self.assertEqual(
+                ["25"] * setup_count, re.findall(r"java-version:\s*(\d+)", text)
+            )
             self.assertEqual(setup_count, text.count("distribution: temurin"))
         self.assertIn(
-            '[[ "$JAVA_SPEC_VERSION" == "25" ]]', read("scripts/containers/build-images.sh")
+            '[[ "$JAVA_SPEC_VERSION" == "25" ]]',
+            read("scripts/containers/build-images.sh"),
         )
         self.assertIn(
-            "java.specification.version = 25", read("scripts/containers/tests/test-build-images-flow.sh")
+            "java.specification.version = 25",
+            read("scripts/containers/tests/test-build-images-flow.sh"),
         )
 
     def test_maven_wrapper_distribution_has_official_sha256(self) -> None:
@@ -495,7 +620,8 @@ class BuildScriptContractTest(unittest.TestCase):
         )
         self.assertIn('DB_USER="offertrack_codegen"', script)
         self.assertIn(
-            'DB_PASSWORD="container-codegen-postgres-password-not-for-production"', script
+            'DB_PASSWORD="container-codegen-postgres-password-not-for-production"',
+            script,
         )
         self.assertIn(
             '"${MAVEN_COMMAND[@]}" clean flyway:migrate package -DskipTests', script
@@ -507,7 +633,9 @@ class BuildScriptContractTest(unittest.TestCase):
             "org/springframework/boot/loader/launch/JarLauncher.class", script
         )
         self.assertIn("Start-Class: com.offertrack.CoreApiApplication", script)
-        self.assertIn("BOOT-INF/classes/com/offertrack/CoreApiApplication.class", script)
+        self.assertIn(
+            "BOOT-INF/classes/com/offertrack/CoreApiApplication.class", script
+        )
         self.assertIn("^BOOT-INF/lib/.*\\.jar$", script)
         self.assertIn('cp -- "$CORE_JAR" "$CORE_CONTEXT/app.jar"', script)
 
@@ -522,9 +650,11 @@ class BuildScriptContractTest(unittest.TestCase):
         self.assertIn("{{.Os}}/{{.Architecture}}", script)
         self.assertIn('[[ "$platform" == "linux/amd64" ]]', script)
 
-    def test_cleanup_is_scoped_to_validated_project_and_temporary_directory(self) -> None:
+    def test_cleanup_is_scoped_to_validated_project_and_temporary_directory(
+        self,
+    ) -> None:
         script = read("scripts/containers/build-images.sh")
-        self.assertIn('^[a-z0-9][a-z0-9_-]*$', script)
+        self.assertIn("^[a-z0-9][a-z0-9_-]*$", script)
         self.assertIn('--project-name "$CODEGEN_PROJECT"', script)
         self.assertIn("down --volumes --remove-orphans", script)
         self.assertIn('"$TEMP_PARENT"/codegen."$CODEGEN_PROJECT".*', script)
@@ -581,7 +711,7 @@ class ComposeContractTest(unittest.TestCase):
         )
         for port in expected_ports:
             self.assertIn(port, compose)
-        self.assertEqual(5, compose.count('read_only: true'))
+        self.assertEqual(5, compose.count("read_only: true"))
         self.assertEqual(5, compose.count('cap_drop: ["ALL"]'))
         self.assertEqual(5, compose.count('security_opt: ["no-new-privileges:true"]'))
         self.assertEqual(5, compose.count("stop_grace_period: 15s"))
@@ -690,7 +820,9 @@ class ComposeContractTest(unittest.TestCase):
             self.assertIn("timeout: 5s", block)
             self.assertIn("retries: 30", block)
 
-    def test_auth_mail_smoke_uses_one_shot_core_with_only_mail_and_runtime_database(self) -> None:
+    def test_auth_mail_smoke_uses_one_shot_core_with_only_mail_and_runtime_database(
+        self,
+    ) -> None:
         compose = read("compose.container-smoke.yml")
         worker = service_block(compose, "core-api-auth-mail")
         self.assertIn('profiles: ["mail"]', worker)
@@ -770,7 +902,9 @@ class ComposeContractTest(unittest.TestCase):
 
 
 class SmokeAndE2EContractTest(unittest.TestCase):
-    def test_smoke_builds_with_the_required_public_values_and_always_verifies_images(self) -> None:
+    def test_smoke_builds_with_the_required_public_values_and_always_verifies_images(
+        self,
+    ) -> None:
         script = read("scripts/containers/run-smoke.sh")
         self.assertIn("--app-env e2e", script)
         self.assertIn("--next-public-api-url http://127.0.0.1:18081", script)
@@ -778,7 +912,7 @@ class SmokeAndE2EContractTest(unittest.TestCase):
             self.assertIn(f'verify_image "{image}:$IMAGE_TAG"', script)
         self.assertIn("linux/amd64", script)
         self.assertIn("compose down --volumes --remove-orphans", script)
-        self.assertIn('^[a-z0-9][a-z0-9_-]*$', script)
+        self.assertIn("^[a-z0-9][a-z0-9_-]*$", script)
 
     def test_smoke_keeps_bounded_web_api_runtime_and_restart_checks(self) -> None:
         script = read("scripts/containers/run-smoke.sh")
@@ -800,7 +934,7 @@ class SmokeAndE2EContractTest(unittest.TestCase):
         self.assertIn("wait_for_health web", script)
         self.assertIn("http://127.0.0.1:13001/login", script)
         self.assertIn("{{json .Config.Cmd}}", script)
-        self.assertIn("'[\"node\",\"server.js\"]'", script)
+        self.assertIn('\'["node","server.js"]\'', script)
         self.assertIn("local deadline=$((SECONDS + 120))", script)
         self.assertIn('--max-time "$request_timeout"', script)
         self.assertNotIn("find /", script)
@@ -839,13 +973,9 @@ class SmokeAndE2EContractTest(unittest.TestCase):
         self.assertNotIn("compose exec -T postgres psql", script)
         self.assertEqual(1, len(re.findall(r"\bpsql\b", script)))
         self.assertEqual(7, script.count("postgres_psql \\"))
-        self.assertIn(
-            "installed_rank, version, description, type, script", script
-        )
+        self.assertIn("installed_rank, version, description, type, script", script)
         self.assertIn("coalesce(checksum::text", script)
-        self.assertIn(
-            'cmp --silent "$FIRST_SCHEMA" "$SECOND_SCHEMA"', script
-        )
+        self.assertIn('cmp --silent "$FIRST_SCHEMA" "$SECOND_SCHEMA"', script)
         self.assertIn(
             "compose --profile migration run --rm --no-deps core-api-migrate",
             script,
@@ -922,20 +1052,24 @@ class CIContractTest(unittest.TestCase):
 
     def test_ai_job_checks_committed_locks_without_regenerating_them(self) -> None:
         workflow = read(".github/workflows/ci.yml")
-        job = workflow[workflow.index("  ai-service:") : workflow.index("\n  container-smoke:")]
+        job = workflow[
+            workflow.index("  ai-service:") : workflow.index("\n  container-smoke:")
+        ]
 
         self.assertEqual(1, job.count("sha256sum --check pylock.toml.sha256"))
         self.assertEqual(1, job.count("sha256sum --check pylock.test.toml.sha256"))
         self.assertIn("python -m pip install --requirement requirements-pip.txt", job)
-        self.assertIn(
-            "python -m pip install --requirement pylock.test.toml", job
-        )
+        self.assertIn("python -m pip install --requirement pylock.test.toml", job)
         self.assertNotIn("lock-dependencies.sh", workflow)
         self.assertNotIn("pip lock", workflow)
 
-    def test_container_job_builds_once_scans_independently_then_smokes_and_gates(self) -> None:
+    def test_container_job_builds_once_scans_independently_then_smokes_and_gates(
+        self,
+    ) -> None:
         workflow = read(".github/workflows/ci.yml")
-        job = workflow[workflow.index("  container-smoke:") : workflow.index("\n  e2e:")]
+        job = workflow[
+            workflow.index("  container-smoke:") : workflow.index("\n  e2e:")
+        ]
 
         self.assertIn("timeout-minutes: 40", job)
         for prerequisite in ("frontend", "backend", "ai-service"):
@@ -982,14 +1116,19 @@ class CIContractTest(unittest.TestCase):
         self.assertLess(ai_scan_index, smoke_index)
         self.assertLess(smoke_index, gate_index)
         for component in ("web", "core-api", "ai-service"):
-            self.assertIn(f'--scan {component} "offertrack/{component}:$OFFERTRACK_IMAGE_TAG"', job[gate_index:])
+            self.assertIn(
+                f'--scan {component} "offertrack/{component}:$OFFERTRACK_IMAGE_TAG"',
+                job[gate_index:],
+            )
         self.assertIn("steps.trivy_web.outcome", job[gate_index:])
         self.assertIn("steps.trivy_core.outcome", job[gate_index:])
         self.assertIn("steps.trivy_ai.outcome", job[gate_index:])
 
     def test_ci_scope_and_always_cleanup_are_exact(self) -> None:
         workflow = read(".github/workflows/ci.yml")
-        job = workflow[workflow.index("  container-smoke:") : workflow.index("\n  e2e:")]
+        job = workflow[
+            workflow.index("  container-smoke:") : workflow.index("\n  e2e:")
+        ]
 
         self.assertIn(
             "offertrack-smoke-${{ github.run_id }}-${{ github.run_attempt }}", job
@@ -1002,7 +1141,9 @@ class CIContractTest(unittest.TestCase):
         )
         self.assertIn("^offertrack-smoke-[0-9]+-[0-9]+$", job)
         self.assertIn("^offertrack-codegen-[0-9]+-[0-9]+$", job)
-        cleanup = job[job.index("Clean up exact container projects and temporary files") :]
+        cleanup = job[
+            job.index("Clean up exact container projects and temporary files") :
+        ]
         self.assertIn("if: always()", cleanup)
         self.assertIn("--file compose.container-smoke.yml", cleanup)
         self.assertIn("--file compose.container-codegen.yml", cleanup)
