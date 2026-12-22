@@ -26,7 +26,16 @@ done
 
 ## Production container and auth-mail coverage
 
-[Production container smoke](../scripts/containers/run-smoke.sh) exercises Core `server` and `migrate` modes in the [smoke Compose configuration](../compose.container-smoke.yml). Local E2E exercises `auth-mail` through the packaged Core JAR using the [mail-worker loop](../scripts/auth-mail-loop.sh) and Mailpit. Production-image `auth-mail` worker execution is a coverage gap. Add targeted production-image worker validation for changes to its entrypoint or runtime contract before claiming that coverage.
+[Production container smoke](../scripts/containers/run-smoke.sh) exercises Core `server`, `migrate` and `auth-mail` modes with disposable PostgreSQL and Mailpit. The mail-only test verifies V14, an empty queue, two accepted messages in one worker invocation, committed replacement reset activation and SMTP failure preserving the prior reset. Message bodies and links stay private.
+
+From the root, use a unique Compose project and free local database port, then run:
+
+```bash
+bash scripts/containers/build-images.sh --components core-api --tag local-mail-validation
+bash scripts/containers/run-smoke.sh --no-build --auth-mail-only --tag local-mail-validation
+```
+
+Full CI smoke includes this check. Local E2E uses the packaged JAR through the [mail-worker loop](../scripts/auth-mail-loop.sh). Live Scheduler, IAM, SMTP TLS and inbox delivery require the separately approved [staging gate](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate).
 
 ## What the shared commands do
 

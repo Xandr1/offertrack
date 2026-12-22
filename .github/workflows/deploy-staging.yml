@@ -12,6 +12,7 @@ env:
   AI_SERVICE: offertrack-stg-ai
   CORE_SERVICE: offertrack-stg-core
   MIGRATION_JOB: offertrack-stg-migrate
+  AUTH_MAIL_JOB: offertrack-stg-auth-mail
   WEB_SERVICE: offertrack-stg-web
   STAGING_BASE_DOMAIN: ${{ vars.STAGING_BASE_DOMAIN }}
   OFFERTRACK_CODEGEN_PROJECT_NAME: offertrack-codegen-${{ github.run_id }}-${{ github.run_attempt }}
@@ -447,6 +448,18 @@ jobs:
             --core-revision "$CORE_REVISION" \
             --web-revision "$WEB_REVISION"
 
+      - name: Update and activate the verified auth-mail worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud run jobs update "$AUTH_MAIL_JOB" \
+            --project "$PROJECT_ID" \
+            --region "$REGION" \
+            --image "$CORE_IMAGE" \
+            --async \
+            --quiet
+          python scripts/staging/lifecycle.py deploy-complete
+
       - name: Report immutable deployment identifiers
         if: success()
         shell: bash
@@ -454,6 +467,7 @@ jobs:
           {
             echo "## Staging deployment"
             echo
+            echo "- Auth mail: verified matching image and enabled schedule. Inbox delivery requires separate acceptance."
             echo "- Commit: \`$DEPLOY_SHA\`"
             echo "- AI revision: \`$AI_REVISION\`"
             echo "- Core revision: \`$CORE_REVISION\`"
@@ -472,6 +486,7 @@ jobs:
             echo "## Staging deployment failed"
             echo
             echo "The named failed step identifies the component and phase. No database rollback was attempted."
+            echo "Inspect the mail release fence and schedule state before reconciling staging."
             echo
             echo "- Commit: \`${DEPLOY_SHA:-unavailable}\`"
             echo "- Intended revision suffix: \`${REVISION_SUFFIX:-unavailable}\`"

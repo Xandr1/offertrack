@@ -62,6 +62,17 @@ def service(name, active):
     entries = [{"name": key, "value": value} for key, value in env.items()]
     entries.append({"name": "DEPENDENCY_HEALTH_KEY", "valueSource": {"secretKeyRef": {
         "secret": "offertrack-stg-dependency-health-key", "version": "7"}}})
+    for key, value in {
+        "DATABASE_URL": "jdbc:postgresql://db.test/offertrack?sslmode=require", "DB_USER": "offertrack_app",
+        "MAIL_FROM": "test@example.test", "SMTP_HOST": "smtp.example.test", "SMTP_PORT": "587",
+        "SMTP_USERNAME": "test", "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT": "5000",
+        "SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE": "0",
+    }.items():
+        entries.append({"name": key, "value": value})
+    for key, secret in {"DB_PASSWORD": "db-app-password", "RATE_LIMIT_KEY_SECRET": "rate-limit-key-secret",
+                        "SMTP_PASSWORD": "smtp-password"}.items():
+        entries.append({"name": key, "valueSource": {"secretKeyRef": {
+            "secret": "offertrack-stg-" + secret, "version": "7"}}})
     component = {"ai": "ai-service", "core": "core-api", "web": "web"}[name]
     full_name = f"{lc.PARENT}/services/offertrack-stg-{name}"
     return {"name": full_name, "etag": "etag", "generation": "1", "observedGeneration": "1",
@@ -89,6 +100,35 @@ class FakeHttp(cloud.Http):
         self.sql = {"name": lc.SQL, "project": lc.PROJECT, "region": lc.REGION, "databaseVersion": "POSTGRES_16",
                     "state": "RUNNABLE", "settings": {"activationPolicy": "ALWAYS" if active else "NEVER", "settingsVersion": "1"}}
         self.calls, self.executions = [], []
+        self.mail_executions = []
+        self.schedule = {"name": lc.SCHEDULE_NAME, "state": "PAUSED", "schedule": "* * * * *",
+                         "timeZone": "Etc/UTC", "attemptDeadline": "30s",
+                         "retryConfig": {"retryCount": 0, "maxRetryDuration": "0s"},
+                         "httpTarget": {"uri": lc.MAIL_URL + ":run", "httpMethod": "POST", "body": "e30=",
+                                        "oauthToken": {"serviceAccountEmail": lc.MAIL_INVOKER,
+                                                       "scope": "https://www.googleapis.com/auth/cloud-platform"}}}
+        core = self.services["core"]["template"]["containers"][0]
+        shared = {"APP_WEB_URL", "DATABASE_URL", "DB_USER", "MAIL_FROM", "SMTP_HOST", "SMTP_PORT",
+                  "SMTP_USERNAME", "SPRING_FLYWAY_ENABLED", "SPRING_PROFILES_ACTIVE",
+                  "RATE_LIMIT_FAIL_OPEN", "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT",
+                  "SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE", "RATE_LIMIT_KEY_SECRET", "DB_PASSWORD", "SMTP_PASSWORD"}
+        env = [copy.deepcopy(entry) for entry in core["env"] if entry["name"] in shared]
+        env.extend({"name": key, "value": value} for key, value in {
+            "OFFERTRACK_RUN_MODE": "auth-mail", "SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE": "2",
+            "MAIL_SMTP_STARTTLS_ENABLE": "true", "MAIL_SMTP_STARTTLS_REQUIRED": "true",
+            "MAIL_SMTP_CHECK_SERVER_IDENTITY": "true",
+        }.items())
+        self.mail_job = {"name": lc.SCHEDULE_NAME, "uid": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+                         "generation": "1", "observedGeneration": "1",
+                         "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
+                         "template": {"taskCount": 1, "parallelism": 1, "template": {
+                             "serviceAccount": f"offertrack-stg-auth-mail@{lc.PROJECT}.iam.gserviceaccount.com",
+                             "timeout": "110s", "vpcAccess": {"egress": "PRIVATE_RANGES_ONLY"},
+                             "containers": [{"image": core["image"], "env": env}]}}}
+        self.migration_job = {"name": f"{lc.PARENT}/jobs/{lc.JOB}",
+                              "template": {"template": {"containers": [{"image": core["image"]}]}},
+                              "latestCreatedExecution": {"completionStatus": "EXECUTION_SUCCEEDED",
+                                                         "completionTime": lc.stamp(NOW)}}
         self.failure = None
         self.operation_error = False
         self.pending_operations = 0
@@ -104,7 +144,7 @@ class FakeHttp(cloud.Http):
     def request(self, method, url, *, token=None, body=None, headers=None, json_response=True):
         self.calls.append((method, url, copy.deepcopy(body)))
         if self.failure and method == self.failure[0] and self.failure[1] in url:
-            raise cloud.ApiFailure(503)
+            raise cloud.ApiFailure(self.failure[2] if len(self.failure) == 3 else 503)
         parts = urlsplit(url)
         query = parse_qs(parts.query)
         if parts.netloc == "storage.googleapis.com":
@@ -143,13 +183,20 @@ class FakeHttp(cloud.Http):
             return copy.deepcopy(self.sql)
         if parts.netloc == "run.googleapis.com":
             if parts.path.endswith("/executions"):
-                return {"executions": copy.deepcopy(self.executions)}
+                if lc.MAIL_JOB not in parts.path:
+                    return {"executions": copy.deepcopy(self.executions)}
+                start = int(query.get("pageToken", ["0"])[0])
+                end = start + int(query.get("pageSize", ["100"])[0])
+                return {"executions": copy.deepcopy(self.mail_executions[start:end]),
+                        **({"nextPageToken": str(end)} if end < len(self.mail_executions) else {})}
             if "/jobs/" in parts.path:
-                return {"name": f"{lc.PARENT}/jobs/{lc.JOB}"}
+                return copy.deepcopy(self.mail_job if lc.MAIL_JOB in parts.path else self.migration_job)
             name = parts.path.split("/services/offertrack-stg-")[1].split("/")[0]
             value = self.services[name]
             if "/revisions/" in parts.path:
-                return {"containers": copy.deepcopy(value["template"]["containers"]), "timeout": value["template"]["timeout"]}
+                return {"containers": copy.deepcopy(value["template"]["containers"]),
+                        "timeout": value["template"]["timeout"],
+                        "vpcAccess": copy.deepcopy(value["template"]["vpcAccess"])}
             if method == "PATCH":
                 expected_keys = {"name", "etag", "scaling"} | ({"traffic"} if "traffic" in body else set())
                 expected_mask = "scaling.scalingMode,scaling.manualInstanceCount" + (",traffic" if "traffic" in body else "")
@@ -181,6 +228,11 @@ class FakeHttp(cloud.Http):
                 self.busy -= 1
                 return dict(copy.deepcopy(value), reconciling=True)
             return copy.deepcopy(value)
+        if parts.netloc == "cloudscheduler.googleapis.com":
+            if method == "POST":
+                assert body is None and parts.path.endswith((":pause", ":resume"))
+                self.schedule["state"] = "PAUSED" if parts.path.endswith(":pause") else "ENABLED"
+            return copy.deepcopy(self.schedule)
         if parts.netloc == "secretmanager.googleapis.com":
             return {"payload": {"data": base64.b64encode(SENTINEL.encode()).decode()}}
         if parts.netloc == "compute.googleapis.com":
@@ -198,6 +250,15 @@ class FakeHttp(cloud.Http):
     def lock_writes(self):
         return [body["lock"] for method, url, body in self.calls
                 if method == "POST" and urlsplit(url).netloc == "storage.googleapis.com"]
+
+    def release_marker(self):
+        return {"core": self.services["core"]["latestReadyRevision"].rsplit("/", 1)[-1],
+                "job_generation": self.mail_job["generation"], "job_uid": self.mail_job["uid"]}
+
+    def release_expected(self):
+        core = self.services["core"]
+        return {"CORE_REVISION": core["latestReadyRevision"].rsplit("/", 1)[-1],
+                "CORE_IMAGE": core["template"]["containers"][0]["image"]}
 
 
 class LifecycleTest(unittest.TestCase):
@@ -233,6 +294,356 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(2, http.services[name]["scaling"]["maxInstanceCount"])
         self.assertIn("operator action required", self.output.getvalue())
         self.assertNotIn(SENTINEL, self.output.getvalue())
+
+    def test_legacy_adoption_under_maintenance_does_not_infer_mail_readiness(self):
+        http = FakeHttp()
+        http.state = None
+        self.controller(http).execute("off", initialize=True)
+        self.controller(http).execute("on")
+        self.assertIsNone(http.state.get("mail_release"))
+        self.assertEqual("PAUSED", http.schedule["state"])
+        self.assertEqual("on", http.state["state"])
+        self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+        http.maintenance = False
+        with self.assertRaisesRegex(lc.Failure, "deployment required"):
+            self.controller(http).execute("on")
+        self.assertEqual("PAUSED", http.schedule["state"])
+
+    def test_on_checks_maintenance_and_mail_release_before_starting_infrastructure(self):
+        for scenario in ("missing release", "stale release", "maintenance unavailable", "mail job unavailable"):
+            with self.subTest(scenario=scenario):
+                self.clock = Clock()
+                http = FakeHttp()
+                http.maintenance = False
+                if scenario != "missing release":
+                    http.state["mail_release"] = http.release_marker()
+                if scenario == "stale release":
+                    http.mail_job.update(generation="2", observedGeneration="2")
+                    http.schedule["state"] = "ENABLED"
+                elif scenario == "maintenance unavailable":
+                    http.failure = ("GET", "compute.googleapis.com", 503)
+                elif scenario == "mail job unavailable":
+                    http.failure = ("GET", lc.MAIL_URL, 503)
+                expected = "HTTP 503" if "unavailable" in scenario else "deployment required"
+                with self.assertRaisesRegex(lc.Failure, expected):
+                    self.controller(http).execute("on")
+                self.assertEqual("off", http.state["state"])
+                self.assertIsNone(http.state["activated_at"])
+                self.assertIsNone(http.state["expires_at"])
+                self.assertIsNone(http.state["lock"])
+                self.assertEqual([], http.resource_writes())
+                self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+                self.assertTrue(all(lc.Lifecycle.disabled(value) for value in http.services.values()))
+                self.assertEqual("PAUSED", http.schedule["state"])
+
+    def test_mail_release_is_preserved_across_off_on_renew_and_expiry(self):
+        http = FakeHttp(True)
+        marker = http.release_marker()
+        # Older v1 release metadata also recorded AI/Web revisions.
+        http.state["mail_release"] = {**marker, "ai": "offertrack-stg-ai-old", "web": "offertrack-stg-web-old"}
+        http.schedule["state"] = "ENABLED"
+        self.controller(http).execute("off")
+        self.assertEqual(marker, http.state["mail_release"])
+        self.assertEqual("PAUSED", http.schedule["state"])
+        for component in ("ai", "web"):
+            service = http.services[component]
+            revision = service["name"] + f"/revisions/offertrack-stg-{component}-new"
+            service.update(latestCreatedRevision=revision, latestReadyRevision=revision)
+            service["trafficStatuses"] = [{"revision": revision, "percent": 100}]
+        http.calls.clear()
+        self.controller(http).execute("on")
+        self.assertEqual("ENABLED", http.schedule["state"])
+        self.assertFalse(any(lc.MAIL_JOB + "/executions" in url for _, url, _ in http.calls))
+        http.calls.clear()
+        self.controller(http).execute("on", hours=2, renew=True)
+        self.controller(http).execute("expire")
+        self.assertFalse(any(method == "POST" and "cloudscheduler" in url for method, url, _ in http.calls))
+        self.assertFalse(any(lc.MAIL_JOB + "/executions" in url for _, url, _ in http.calls))
+        self.assertEqual(marker, http.state["mail_release"])
+        self.clock.pause(2 * 3600)
+        self.controller(http).execute("expire")
+        self.assertEqual("PAUSED", http.schedule["state"])
+        self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+        http.calls.clear()
+        self.controller(http).execute("expire")
+        self.assertTrue(all(method == "GET" for method, _, _ in http.calls))
+
+    def test_mail_shutdown_drains_a_late_dispatch_and_an_older_cancelling_execution(self):
+        http = FakeHttp(True)
+        http.schedule["state"] = "ENABLED"
+        # A newer completed execution cannot prove an older one is idle,
+        # including one beyond the first history page.
+        older = {"name": lc.SCHEDULE_NAME + "/executions/older", "reconciling": True,
+                 "completionTime": lc.stamp(NOW)}
+        http.mail_executions = [{"name": f"{lc.SCHEDULE_NAME}/executions/completed-{index}",
+                                 "completionTime": lc.stamp(NOW)} for index in range(100)] + [older]
+        late = {"name": lc.SCHEDULE_NAME + "/executions/late", "runningCount": 1}
+        original_pause = self.clock.pause
+        controller = self.controller(http)
+
+        def pause(seconds):
+            original_pause(seconds)
+            if self.clock.seconds >= 30 and late not in http.mail_executions:
+                http.mail_executions.insert(0, late)
+                http.mail_job.update(executionCount=len(http.mail_executions),
+                                     latestCreatedExecution={"name": late["name"], "completionStatus": "EXECUTION_RUNNING"})
+            if self.clock.seconds >= 90:
+                late.update(completionTime=lc.stamp(self.clock.now()), runningCount=0)
+                http.mail_job["latestCreatedExecution"].update(completionTime=late["completionTime"],
+                                                               completionStatus="EXECUTION_SUCCEEDED")
+            if self.clock.seconds >= lc.MAIL_DISPATCH_GRACE_SECONDS + 15:
+                older["reconciling"] = False
+
+        controller.pause = pause
+        controller.execute("off")
+        self.assertFalse(older["reconciling"])
+        self.assertEqual(0, late["runningCount"])
+        self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+        pause_index = next(i for i, (_, url, _) in enumerate(http.calls) if url.endswith(":pause"))
+        sql_index = next(i for i, (method, url, _) in enumerate(http.calls)
+                         if method == "PATCH" and "/instances/" in url)
+        self.assertLess(pause_index, sql_index)
+
+    def test_unfinished_dispatch_keeps_sql_available_even_before_list_visibility(self):
+        for appears_during_scan in (False, True):
+            with self.subTest(appears_during_scan=appears_during_scan):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                pending = {"executionCount": 1, "latestCreatedExecution": {
+                    "name": lc.SCHEDULE_NAME + "/executions/late", "completionStatus": "EXECUTION_PENDING"}}
+                if appears_during_scan:
+                    original = http.request
+
+                    def request(method, url, **kwargs):
+                        result = original(method, url, **kwargs)
+                        if lc.MAIL_JOB + "/executions" in url:
+                            http.mail_job.update(pending)
+                        return result
+
+                    http.request = request
+                else:
+                    http.mail_job.update(pending)
+                with self.assertRaisesRegex(lc.Failure, "Timed out during mail execution drain"):
+                    self.controller(http).execute("off")
+                self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+                self.assertEqual("stopping", http.state["state"])
+                # The pending job blocks shutdown without rescanning old history.
+                self.assertEqual(int(appears_during_scan), sum(lc.MAIL_JOB + "/executions" in url for _, url, _ in http.calls))
+
+    def test_mail_shutdown_failures_keep_sql_available(self):
+        for scenario in ("missing schedule", "missing job permission", "missing execution permission", "retry drift", "interrupted"):
+            with self.subTest(scenario=scenario):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.schedule["state"] = "ENABLED"
+                controller = self.controller(http)
+                if scenario == "missing schedule":
+                    http.failure = ("GET", "cloudscheduler.googleapis.com", 404)
+                elif scenario == "missing job permission":
+                    http.failure = ("GET", lc.MAIL_URL, 403)
+                elif scenario == "missing execution permission":
+                    http.failure = ("GET", lc.MAIL_JOB + "/executions", 403)
+                elif scenario == "retry drift":
+                    http.schedule["retryConfig"]["retryCount"] = 1
+                else:
+                    controller.pause = Mock(side_effect=KeyboardInterrupt)
+                with self.assertRaises((lc.Failure, KeyboardInterrupt)):
+                    controller.execute("off")
+                self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+                self.assertIsNone(http.state["lock"])
+
+    def test_unexpired_mail_check_retries_transient_reads_without_pausing(self):
+        for target, failure in (
+            (lc.SCHEDULE_URL, cloud.ApiFailure(503)),
+            (lc.MAIL_URL, cloud.ApiFailure(503)),
+            (lc.MAIL_URL, cloud.Failure("API connection failed or timed out")),
+        ):
+            with self.subTest(target=target, failure=type(failure).__name__):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.state["mail_release"] = http.release_marker()
+                http.schedule["state"] = "ENABLED"
+                original = http.request
+                attempts = 0
+
+                def request(method, url, **kwargs):
+                    nonlocal attempts
+                    if method == "GET" and url == target:
+                        attempts += 1
+                        if attempts == 1:
+                            raise failure
+                    return original(method, url, **kwargs)
+
+                with patch.object(http, "request", side_effect=request):
+                    self.assertEqual("unexpired", self.controller(http).execute("expire"))
+                self.assertEqual(2, attempts)
+                self.assertEqual("ENABLED", http.schedule["state"])
+                self.assertFalse(any(method == "POST" and "cloudscheduler" in url for method, url, _ in http.calls))
+                self.assertEqual([], http.resource_writes())
+
+    def test_expiration_reconciles_off_if_lease_ends_during_mail_read_retry(self):
+        http = FakeHttp(True)
+        http.state["mail_release"] = http.release_marker()
+        http.state["expires_at"] = lc.stamp(NOW + timedelta(seconds=3))
+        http.schedule["state"] = "ENABLED"
+        original = http.request
+
+        def request(method, url, **kwargs):
+            if method == "GET" and url == lc.MAIL_URL and self.clock.seconds == 0:
+                raise cloud.ApiFailure(503)
+            return original(method, url, **kwargs)
+
+        with patch.object(http, "request", side_effect=request):
+            self.assertEqual("off", self.controller(http).execute("expire"))
+        self.assertEqual("off", http.state["state"])
+        self.assertEqual("PAUSED", http.schedule["state"])
+        self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+
+    def test_unexpired_mail_check_reports_unavailability_without_pausing(self):
+        for target in (lc.SCHEDULE_URL, lc.MAIL_URL):
+            for status, attempts in ((503, 3), (403, 1)):
+                with self.subTest(target=target, status=status):
+                    self.clock = Clock()
+                    http = FakeHttp(True)
+                    http.state["mail_release"] = http.release_marker()
+                    http.schedule["state"] = "ENABLED"
+                    expiry = http.state["expires_at"]
+                    http.failure = ("GET", target, status)
+                    code, summary, error = self.run_controller("expire", self.controller(http))
+                    self.assertEqual(1, code)
+                    self.assertIn(f"HTTP {status}", error)
+                    self.assertNotIn("Unexpired lease verified", summary)
+                    self.assertIn("status unavailable (schedule unchanged)", summary)
+                    self.assertEqual(attempts, sum(method == "GET" and url == target for method, url, _ in http.calls))
+                    self.assertEqual("ENABLED", http.schedule["state"])
+                    self.assertFalse(any(method == "POST" and "cloudscheduler" in url for method, url, _ in http.calls))
+                    self.assertEqual([], http.resource_writes())
+                    self.assertEqual("on", http.state["state"])
+                    self.assertEqual(expiry, http.state["expires_at"])
+                    self.assertIsNone(http.state["lock"])
+
+    def test_enabled_schedule_drift_is_paused_during_on_and_expiration(self):
+        for operation in ("on", "expire"):
+            with self.subTest(operation=operation):
+                http = FakeHttp(True)
+                http.state["mail_release"] = http.release_marker()
+                http.schedule["state"] = "ENABLED"
+                http.schedule["retryConfig"]["retryCount"] = 1
+                if operation == "expire":
+                    http.failure = ("GET", lc.MAIL_URL, 503)
+                with self.assertRaisesRegex(lc.Failure, "schedule differs"):
+                    self.controller(http).execute(operation, renew=operation == "on")
+                self.assertEqual("PAUSED", http.schedule["state"])
+                self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+
+    def test_only_a_rollout_that_prepares_migration_fences_the_previous_release(self):
+        for failure in ("preparation", "drain", "migration"):
+            with self.subTest(failure=failure):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                previous = http.release_marker()
+                http.state["mail_release"] = previous
+                http.schedule["state"] = "ENABLED"
+                code, _, error = self.run_controller("deploy-acquire", self.controller(http))
+                self.assertEqual(0, code, error)
+                if failure != "preparation":
+                    if failure == "drain":
+                        http.failure = ("GET", lc.MAIL_JOB + "/executions", 403)
+                    code, _, error = self.run_controller("deploy-check", self.controller(http))
+                    self.assertEqual(1 if failure == "drain" else 0, code, error)
+                    self.assertEqual("PAUSED", http.schedule["state"])
+                    http.failure = None
+                code, _, error = self.run_controller("deploy-release", self.controller(http))
+                self.assertEqual(0, code, error)
+                self.controller(http).execute("on")
+                self.assertEqual("PAUSED" if failure == "migration" else "ENABLED", http.schedule["state"])
+                self.assertEqual(None if failure == "migration" else previous, http.state["mail_release"])
+
+    def test_release_requires_fence_migration_verified_core_and_sender(self):
+        for scenario in ("missing fence", "migration failed", "stale sender digest", "stale Core revision",
+                         "bad secret pin", "wrong mode", "disabled TLS", "success"):
+            with self.subTest(scenario=scenario):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                deployment = self.controller(http)
+                deployment.acquire("deploy")
+                if scenario != "missing fence":
+                    deployment.deploy_check()
+                if scenario == "migration failed":
+                    http.migration_job["latestCreatedExecution"]["completionStatus"] = "EXECUTION_FAILED"
+                if scenario == "stale sender digest":
+                    http.mail_job["template"]["template"]["containers"][0]["image"] += "stale"
+                expected = http.release_expected()
+                if scenario == "stale Core revision":
+                    expected["CORE_REVISION"] += "-stale"
+                env = {entry["name"]: entry for entry in http.mail_job["template"]["template"]["containers"][0]["env"]}
+                if scenario == "bad secret pin":
+                    env["RATE_LIMIT_KEY_SECRET"]["valueSource"]["secretKeyRef"]["version"] = "latest"
+                if scenario == "wrong mode":
+                    env["OFFERTRACK_RUN_MODE"]["value"] = "server"
+                if scenario == "disabled TLS":
+                    env["MAIL_SMTP_STARTTLS_REQUIRED"]["value"] = "false"
+                if scenario == "success":
+                    deployment.deploy_complete(expected)
+                    self.assertEqual(http.release_marker(), http.state["mail_release"])
+                    self.assertEqual("ENABLED", http.schedule["state"])
+                else:
+                    with self.assertRaises(lc.Failure):
+                        deployment.deploy_complete(expected)
+                    self.assertIsNone(http.state.get("mail_release"))
+                    self.assertEqual("PAUSED", http.schedule["state"])
+                deployment.release()
+
+    def test_mail_resume_recovers_only_after_durable_release_verification(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                deployment = self.controller(http)
+                deployment.acquire("deploy")
+                deployment.deploy_check()
+                original = http.request
+
+                def request(method, url, **kwargs):
+                    if method == "POST" and url.endswith(":resume"):
+                        self.assertEqual(http.release_marker(), http.state["mail_release"])
+                        raise cloud.ApiFailure(503)
+                    if not committed and method == "POST" and (kwargs.get("body") or {}).get("mail_release"):
+                        raise KeyboardInterrupt
+                    return original(method, url, **kwargs)
+
+                with patch.object(http, "request", side_effect=request):
+                    with self.assertRaises(cloud.ApiFailure if committed else KeyboardInterrupt):
+                        deployment.deploy_complete(http.release_expected())
+                self.assertEqual(http.release_marker() if committed else None, http.state["mail_release"])
+                self.assertEqual("PAUSED", http.schedule["state"])
+                deployment.release()
+                self.controller(http).execute("on")
+                self.assertEqual("ENABLED" if committed else "PAUSED", http.schedule["state"])
+
+    def test_stale_release_or_unapproved_schedule_resume_cannot_restart_mail(self):
+        for change in ("job update", "job replacement", "Core revision"):
+            with self.subTest(change=change):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.state["mail_release"] = http.release_marker()
+                if change == "job update":
+                    http.mail_job.update(generation="2", observedGeneration="2")
+                elif change == "job replacement":
+                    http.mail_job["uid"] = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"
+                else:
+                    http.services["core"]["trafficStatuses"][0]["revision"] += "-changed"
+                http.schedule["state"] = "ENABLED"
+                with self.assertRaisesRegex(lc.Failure, "Mail schedule differs from the verified release"):
+                    self.controller(http).execute("expire")
+                self.assertEqual("PAUSED", http.schedule["state"])
+                self.controller(http).execute("on")
+                self.assertIsNone(http.state["mail_release"])
+                self.assertEqual("PAUSED", http.schedule["state"])
+                http.schedule["state"] = "ENABLED"
+                with self.assertRaisesRegex(lc.Failure, "Mail schedule differs from the verified release"):
+                    self.controller(http).execute("expire")
+                self.assertEqual("PAUSED", http.schedule["state"])
 
     def test_off_from_on_and_repeated_off_with_no_resource_writes(self):
         http = FakeHttp(True)
@@ -528,8 +939,9 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual("stopping", http.state["state"])
         self.assertIsNone(http.state["expires_at"])
         http.failure = None
+        activation = self.clock.now()
         self.controller(http).execute("on", hours=8)
-        self.assertEqual(lc.stamp(NOW + timedelta(hours=8)), http.state["expires_at"])
+        self.assertEqual(lc.stamp(activation + timedelta(hours=8)), http.state["expires_at"])
 
     def test_active_pending_or_cancelling_migration_prevents_shutdown(self):
         for fields in ({}, {"runningCount": 1}, {"completionTime": "done", "reconciling": True}):
@@ -695,6 +1107,8 @@ class LifecycleTest(unittest.TestCase):
             with self.subTest(maintenance=maintenance):
                 http = FakeHttp()
                 http.maintenance = maintenance
+                if not maintenance:
+                    http.state["mail_release"] = http.release_marker()
                 code, summary, _ = self.run_controller("on", self.controller(http))
                 self.assertEqual(0, code)
                 self.assertIn("Operation: on", summary)
@@ -736,7 +1150,7 @@ class LifecycleTest(unittest.TestCase):
                         if method == "POST" and urlsplit(url).netloc == "storage.googleapis.com":
                             if delay_at == "unlock" and body["lock"] is None:
                                 self.clock.pause(delay)
-                            elif delay_at == "ready write" and http.state["phase"] == "health" and body["state"] == "on":
+                            elif delay_at == "ready write" and http.state["state"] == "activating" and body["state"] == "on":
                                 self.clock.pause(delay)
                         return request(method, url, body=body, **kwargs)
 
@@ -985,7 +1399,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("Failure phase: health", summary)
         self.assertIn(f"Last confirmed lease expiry (UTC): {lc.stamp(NOW + timedelta(hours=8))}", summary)
         self.assertNotIn("ON verified", summary)
-        self.assertNotIn("Observed maintenance", summary)
+        self.assertIn("Observed maintenance: enabled", summary)
         self.assertNotIn(SENTINEL, stderr)
         self.assertEqual("activating", http.state["state"])
 
@@ -1242,7 +1656,6 @@ class LifecycleContractTest(unittest.TestCase):
         self.assertLess(deploy.index("Verify successful CI push run for the selected commit"),
                         deploy.index("Authenticate to Google Cloud"))
         self.assertLess(deploy.index("lifecycle.py deploy-acquire"), deploy.index("Prepare immutable deployment images"))
-        self.assertLess(deploy.index("lifecycle.py deploy-check"), deploy.index('gcloud run jobs update "$MIGRATION_JOB"'))
         self.assertIn("always() && steps.lifecycle_lock.outcome == 'success'", deploy)
         self.assertIn("lifecycle.py deploy-release", deploy)
 

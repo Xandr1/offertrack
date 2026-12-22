@@ -15,6 +15,18 @@ locals {
   ])
 
   secret_access_grants = {
+    auth_mail_db_app_password = {
+      service_account = "auth_mail"
+      secret          = "db_app_password"
+    }
+    auth_mail_rate_limit_key = {
+      service_account = "auth_mail"
+      secret          = "rate_limit_key"
+    }
+    auth_mail_smtp_password = {
+      service_account = "auth_mail"
+      secret          = "smtp_password"
+    }
     ai_ai_internal_key = {
       service_account = "ai"
       secret          = "ai_internal_key"
@@ -70,6 +82,18 @@ locals {
   }
 
   runtime_service_account_user_grants = {
+    deployer_auth_mail = {
+      actor   = "deployer"
+      runtime = "auth_mail"
+    }
+    infra_auth_mail = {
+      actor   = "infra"
+      runtime = "auth_mail"
+    }
+    infra_mail_invoker = {
+      actor   = "infra"
+      runtime = "mail_invoker"
+    }
     deployer_ai = {
       actor   = "deployer"
       runtime = "ai"

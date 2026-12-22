@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand staging. Only field-masked scaling, tag cleanup, and SQL activation writes.
+"""On-demand staging with field-masked scaling, SQL activation and mail schedule control.
 
 All cloud I/O goes through Http.request; no SDK or third-party dependencies.
 GCS generations fence every state/lock update. GitHub proves abandoned lock owners
@@ -24,18 +24,26 @@ NUMBER = "765846644391"
 REGION = "europe-central2"
 SQL = "offertrack-stg-postgres"
 JOB = "offertrack-stg-migrate"
+MAIL_JOB = "offertrack-stg-auth-mail"
 BUCKET = "offertrack-staging-lifecycle-765846644391"
 OBJECT = "lifecycle.json"
 REPO = "Xandr1/offertrack"
 PARENT = f"projects/{PROJECT}/locations/{REGION}"
 RUN = "https://run.googleapis.com/v2/"
+SCHEDULE_NAME = PARENT + "/jobs/" + MAIL_JOB
+MAIL_URL = RUN + SCHEDULE_NAME
+SCHEDULE_URL = "https://cloudscheduler.googleapis.com/v1/" + SCHEDULE_NAME
+MAIL_INVOKER = f"offertrack-stg-mail-invoker@{PROJECT}.iam.gserviceaccount.com"
+MAIL_DISPATCH_GRACE_SECONDS = 120
 SQL_API = f"https://sqladmin.googleapis.com/v1/projects/{PROJECT}"
 SERVICES = ("ai", "core", "web")
 REVISION_MAX_INSTANCES = 2
 STATES = {"off", "on", "activating", "stopping"}
+# Retain earlier v1 phase values so interrupted operations remain recoverable.
 PHASES = {"validate", "lease", "sql-start", "enable-ai", "enable-core", "enable-web",
           "health", "disable-web", "disable-core", "disable-ai", "drain", "sql-stop",
-          "verify-off", "ready", "deploy"}
+          "verify-off", "ready", "deploy", "mail-pause", "mail-ready",
+          "deploy-mail-paused", "deploy-mail-ready"}
 LOCK_RELEASE_WARNING = "Could not release lifecycle lock. Check the owning attempt before retrying."
 
 
@@ -65,11 +73,17 @@ class MissingState(Failure):
     pass
 
 
+class MailStatusUnavailable(Failure):
+    pass
+
+
 def validate_state(state, now=None):
-    require(isinstance(state, dict) and set(state) == {
+    fields = {
         "version", "project", "region", "state", "expires_at", "activated_at",
         "updated_at", "phase", "lock",
-    }, "Lifecycle state is missing or malformed; use the documented recovery procedure")
+    }
+    require(isinstance(state, dict) and set(state) in (fields, fields | {"mail_release"}),
+            "Lifecycle state is missing or malformed; use the documented recovery procedure")
     require(type(state["version"]) is int and state["version"] == 1 and state["project"] == PROJECT and state["region"] == REGION,
             "Lifecycle state targets an unexpected environment")
     require(state["state"] in STATES and state["phase"] in PHASES, "Invalid lifecycle state or phase")
@@ -89,6 +103,19 @@ def validate_state(state, now=None):
         require(all(isinstance(lock[key], str) and re.fullmatch(r"[1-9][0-9]*", lock[key])
                     for key in ("run_id", "attempt")), "Malformed lifecycle lock owner")
         require(lock["operation"] in {"on", "off", "expire", "deploy"}, "Malformed lifecycle lock operation")
+    release = state.get("mail_release")
+    if release is not None:
+        release_fields = {"core", "job_generation", "job_uid"}
+        require(isinstance(release, dict) and set(release) in (release_fields, release_fields | {"ai", "web"}),
+                "Malformed mail release metadata")
+        require(isinstance(release["core"], str) and re.fullmatch(r"offertrack-stg-core-[a-z0-9-]+", release["core"]),
+                "Malformed mail release revision")
+        require(isinstance(release["job_generation"], str) and re.fullmatch(r"[1-9][0-9]*", release["job_generation"])
+                and isinstance(release["job_uid"], str) and re.fullmatch(r"[0-9a-f-]{36}", release["job_uid"]),
+                "Malformed mail release job identity")
+        # Preserve the verified producer/job pair in earlier v1 metadata.
+        if "ai" in release:
+            state = {**state, "mail_release": {key: release[key] for key in release_fields}}
     return state
 
 
@@ -139,12 +166,13 @@ class Lifecycle:
         self.phase = "validate"
         self.verified_expiry = None
         self.maintenance = None
+        self.mail_status = None
         self.lock_release_failed = False
 
     def api(self, method, url, body=None):
         return self.http.request(method, url, token=self.token, body=body)
 
-    def poll(self, check, seconds, description):
+    def poll(self, check, seconds, description, *, interval=5):
         deadline = self.monotonic() + seconds
         while True:
             value = check()
@@ -152,7 +180,7 @@ class Lifecycle:
                 return value
             remaining = deadline - self.monotonic()
             require(remaining > 0, f"Timed out during {description}; rerun ON/OFF to reconcile")
-            self.pause(min(5, remaining))
+            self.pause(min(interval, remaining))
 
     def save(self, **changes):
         candidate = {**self.state, **changes, "updated_at": stamp(self.now())}
@@ -248,14 +276,240 @@ class Lifecycle:
             require(isinstance(token, str), "Malformed pagination token")
         raise Failure("Resource-status pagination exceeded the bound")
 
+    def executions_idle(self, url):
+        prefix = url.removeprefix(RUN) + "/executions/"
+        query = urlencode({"pageSize": 100, "fields": "nextPageToken,executions(name,completionTime,reconciling,runningCount)"})
+        for execution in self.pages(url + "/executions?" + query, "executions"):
+            require(isinstance(execution.get("name"), str) and execution["name"].startswith(prefix),
+                    "Unexpected job execution")
+            if not execution.get("completionTime") or execution.get("reconciling") or execution.get("runningCount", 0):
+                return False
+        return True
+
     def no_migrations(self):
         url = RUN + PARENT + f"/jobs/{JOB}"
         job = self.api("GET", url)
         require(job.get("name") == f"{PARENT}/jobs/{JOB}", "Unexpected migration job")
-        for execution in self.pages(url + "/executions?pageSize=100", "executions"):
-            require(isinstance(execution.get("name"), str) and execution["name"].startswith(f"{PARENT}/jobs/{JOB}/executions/"), "Unexpected migration execution")
-            require(bool(execution.get("completionTime")) and not execution.get("reconciling")
-                    and not execution.get("runningCount", 0), "Active or pending migration execution prevents lifecycle changes; wait for it to finish")
+        require(self.executions_idle(url), "Active or pending migration execution prevents lifecycle changes; wait for it to finish")
+
+    def retry_mail_read(self, url):
+        # A failed status read is inconclusive. Validate the returned resource separately.
+        for attempt in range(3):
+            try:
+                return self.api("GET", url)
+            except Failure as error:
+                transient = not isinstance(error, ApiFailure) or error.status in {408, 429, 500, 502, 503, 504}
+                if attempt == 2 or not transient:
+                    raise MailStatusUnavailable(f"Mail status read unavailable. {error}") from None
+                self.pause(5)
+
+    def schedule(self, *, retry_read=False):
+        value = self.retry_mail_read(SCHEDULE_URL) if retry_read else self.api("GET", SCHEDULE_URL)
+        require(value.get("name") == SCHEDULE_NAME and value.get("state") in {"ENABLED", "PAUSED"},
+                "Mail schedule is missing or has an unexpected state")
+        return value
+
+    @staticmethod
+    def check_schedule(value):
+        target = value.get("httpTarget", {})
+        oauth = target.get("oauthToken", {})
+        retry = value.get("retryConfig", {})
+        require(value.get("schedule") == "* * * * *" and value.get("timeZone") == "Etc/UTC"
+                and value.get("attemptDeadline") == "30s"
+                and retry.get("retryCount", 0) == 0 and retry.get("maxRetryDuration", "0s") == "0s"
+                and target.get("uri") == MAIL_URL + ":run" and target.get("httpMethod") == "POST"
+                and target.get("body") == "e30=" and not target.get("oidcToken")
+                and oauth.get("serviceAccountEmail") == MAIL_INVOKER
+                and oauth.get("scope") == "https://www.googleapis.com/auth/cloud-platform",
+                "Mail schedule differs from the invocation and drain contract")
+
+    def set_mail_schedule(self, schedule, enabled):
+        desired = "ENABLED" if enabled else "PAUSED"
+        if enabled:
+            self.check_schedule(schedule)
+            require(instant(self.state["expires_at"]) > self.now(), "Lease expired before mail resume")
+        if schedule["state"] != desired:
+            schedule = self.api("POST", SCHEDULE_URL + (":resume" if enabled else ":pause"))
+            require(schedule.get("name") == SCHEDULE_NAME and schedule.get("state") == desired,
+                    "Mail schedule transition was not confirmed")
+        if enabled:
+            require(instant(self.state["expires_at"]) > self.now(), "Lease expired during mail resume")
+        self.mail_status = "release verified; schedule enabled (inbox delivery unverified)" if enabled else "paused"
+
+    def pause_mail(self):
+        schedule = self.schedule()
+        self.set_mail_schedule(schedule, False)
+        # Acknowledge the pause even if the configured target or retry policy drifted.
+        self.check_schedule(schedule)
+
+    def pause_mail_after_failure(self):
+        # SQL stays available on these failure paths. Draining is required before
+        # migration and shutdown, not to suspend a potentially stale release.
+        try:
+            self.set_mail_schedule(self.schedule(), False)
+        except (Exception, KeyboardInterrupt):
+            print("staging-lifecycle: mail pause could not be confirmed; reconcile before shutdown", file=sys.stderr)
+
+    def mail_job(self, *, retry_read=False):
+        job = self.retry_mail_read(MAIL_URL) if retry_read else self.api("GET", MAIL_URL)
+        require(job.get("name") == SCHEDULE_NAME and not job.get("deleteTime"), "Unexpected mail job")
+        return job
+
+    def mail_idle(self):
+        schedule = self.schedule()
+        require(schedule["state"] == "PAUSED", "Mail schedule is enabled; SQL must remain available")
+        self.check_schedule(schedule)
+        job = self.mail_job()
+        latest = job.get("latestCreatedExecution", {})
+        count = job.get("executionCount", 0)
+        require(type(count) is int and count >= 0 and isinstance(latest, dict),
+                "Mail execution accounting is malformed")
+        # A dispatch can appear in the job before the execution list.
+        if job.get("reconciling") or (count and not latest) or (
+                latest and (not latest.get("name") or not latest.get("completionTime")
+                            or latest.get("completionStatus") not in {"EXECUTION_SUCCEEDED", "EXECUTION_FAILED", "EXECUTION_CANCELLED"})):
+            return False
+        # A newer execution may finish before an older one. Check all retained
+        # executions, but fetch only status fields and stop at the first unfinished one.
+        if not self.executions_idle(MAIL_URL):
+            return False
+        # Detect a new dispatch during the paginated read without retaining history.
+        after = self.mail_job()
+        return (not after.get("reconciling") and after.get("executionCount", 0) == count
+                and after.get("latestCreatedExecution", {}) == latest)
+
+    def wait_jobs_idle(self):
+        def idle():
+            self.no_migrations()
+            return self.mail_idle()
+        self.poll(idle, 360, "mail execution drain", interval=15)
+        self.mail_status = "paused and idle"
+
+    @staticmethod
+    def job_ready(job):
+        return (not job.get("reconciling") and str(job.get("generation")) == str(job.get("observedGeneration"))
+                and job.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED")
+
+    @staticmethod
+    def serving_core_revision(core):
+        traffic = [item for item in core.get("trafficStatuses", []) if item.get("percent", 0) > 0]
+        if len(traffic) == 1 and traffic[0]["percent"] == 100:
+            return traffic[0].get("revision", "").rsplit("/", 1)[-1]
+        return None
+
+    def mail_release_matches(self, core, job):
+        release = self.state.get("mail_release")
+        return bool(release and self.job_ready(job) and release["core"] == self.serving_core_revision(core)
+                    and release["job_uid"] == job.get("uid") and release["job_generation"] == str(job.get("generation")))
+
+    def verify_mail_active(self, core):
+        try:
+            schedule = self.schedule(retry_read=True)
+            self.check_schedule(schedule)
+            verified = self.mail_release_matches(core, self.mail_job(retry_read=True))
+            require((schedule["state"] == "ENABLED") == verified, "Mail schedule differs from the verified release; run Staging ON to reconcile")
+            self.mail_status = "release verified; schedule enabled (inbox delivery unverified)" if verified else "paused; successful mail-aware deployment required"
+        except MailStatusUnavailable:
+            self.mail_status = "status unavailable (schedule unchanged)"
+            raise
+        except Failure:
+            self.pause_mail_after_failure()
+            raise
+
+    def deploy_check(self):
+        self.active(minutes=20)
+        self.no_migrations()
+        self.phase = "mail-pause"
+        self.pause_mail()
+        self.pause(MAIL_DISPATCH_GRACE_SECONDS)
+        self.wait_jobs_idle()
+        self.require_active_lease(minutes=20)
+        # Fence before returning to the migration step. If drain fails, the
+        # previous compatible release can still be recovered with ON.
+        self.phase = "deploy-mail-paused"
+        self.save(mail_release=None, phase=self.phase)
+
+    def verify_mail_job(self, job, core_revision, image):
+        # Verify the sender once, after migration and the existing staging smoke.
+        # Its UID/generation and the immutable serving Core revision fence later ONs.
+        template = job["template"]
+        task = template["template"]
+        containers = task["containers"]
+        require(template.get("taskCount", 1) == 1 and template.get("parallelism", 1) == 1
+                and task.get("maxRetries", 0) == 0 and task.get("timeout") == "110s"
+                and task.get("serviceAccount") == f"offertrack-stg-auth-mail@{PROJECT}.iam.gserviceaccount.com"
+                and task.get("vpcAccess", {}).get("egress") == "PRIVATE_RANGES_ONLY"
+                and task.get("vpcAccess") == core_revision.get("vpcAccess")
+                and len(containers) == 1 and not containers[0].get("command") and not containers[0].get("args"),
+                "Mail job differs from the runtime contract")
+        core = core_revision["containers"][0]
+        require(containers[0].get("image") == core.get("image") == image, "Mail job and serving Core digests differ")
+        self.core_environment(core)
+        env = {entry["name"]: entry for entry in containers[0].get("env", [])}
+        core_env = {entry["name"]: entry for entry in core.get("env", [])}
+        shared = ("APP_WEB_URL", "DATABASE_URL", "DB_USER", "MAIL_FROM", "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME",
+                  "SPRING_PROFILES_ACTIVE", "SPRING_FLYWAY_ENABLED", "RATE_LIMIT_FAIL_OPEN",
+                  "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT", "SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE")
+        expected_env = {key: core_env[key].get("value", "") for key in shared}
+        expected_env.update({
+            "OFFERTRACK_RUN_MODE": "auth-mail", "SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE": "2",
+            "MAIL_SMTP_STARTTLS_ENABLE": "true", "MAIL_SMTP_STARTTLS_REQUIRED": "true",
+            "MAIL_SMTP_CHECK_SERVER_IDENTITY": "true",
+        })
+        require(expected_env["DB_USER"] == "offertrack_app"
+                and {key: entry.get("value", "") for key, entry in env.items() if not entry.get("valueSource")} == expected_env,
+                "Mail runtime differs from protected Core configuration")
+        secrets = {"RATE_LIMIT_KEY_SECRET": "offertrack-stg-rate-limit-key-secret",
+                   "DB_PASSWORD": "offertrack-stg-db-app-password", "SMTP_PASSWORD": "offertrack-stg-smtp-password"}
+        require({key for key, entry in env.items() if entry.get("valueSource")} == set(secrets),
+                "Mail job must reference only the required secrets")
+        for key, name in secrets.items():
+            pin = env[key]["valueSource"].get("secretKeyRef", {})
+            core_pin = core_env.get(key, {}).get("valueSource", {}).get("secretKeyRef", {})
+            allowed = (name, f"projects/{PROJECT}/secrets/{name}", f"projects/{NUMBER}/secrets/{name}")
+            require(pin.get("secret") in allowed and core_pin.get("secret") in allowed
+                    and bool(re.fullmatch(r"[1-9][0-9]*", pin.get("version", "")))
+                    and pin.get("version") == core_pin.get("version"),
+                    "Mail secret reference or numeric version differs from serving Core")
+
+    def deploy_complete(self, expected):
+        self.require_active_lease()
+        require(self.state["phase"] == "deploy-mail-paused" and self.state.get("mail_release") is None,
+                "Mail rollout did not establish the paused release fence")
+        schedule = self.schedule()
+        require(schedule["state"] == "PAUSED", "Mail schedule must remain paused during deployment")
+        self.check_schedule(schedule)
+        image = expected.get("CORE_IMAGE", "")
+        require(bool(re.fullmatch(rf"{REGION}-docker\.pkg\.dev/{PROJECT}/offertrack/core-api@sha256:[0-9a-f]{{64}}", image)),
+                "Scanned Core image is required")
+        migration = self.api("GET", RUN + PARENT + "/jobs/" + JOB)
+        latest = migration.get("latestCreatedExecution", {})
+        require(migration.get("template", {}).get("template", {}).get("containers", [{}])[0].get("image") == image
+                and latest.get("completionTime") and latest.get("completionStatus") == "EXECUTION_SUCCEEDED",
+                "Successful migration on the scanned Core image is required")
+        core = self.serving_core_revision(self.poll(lambda: self.settled("core"), 180, "serving Core reconciliation"))
+        require(bool(core) and core == expected.get("CORE_REVISION"), "Core is not serving the verified deployment revision")
+
+        def updated():
+            job = self.mail_job()
+            containers = job.get("template", {}).get("template", {}).get("containers", [])
+            if (job.get("reconciling") or str(job.get("generation")) != str(job.get("observedGeneration"))
+                    or len(containers) != 1 or containers[0].get("image") != image):
+                return None
+            require(self.job_ready(job), "Mail job reconciliation failed")
+            return job
+
+        job = self.poll(updated, 180, "mail job reconciliation")
+        self.verify_mail_job(job, self.revision("core", core), image)
+        # Once the release has passed its gates, commit the proof before enabling
+        # the trigger. A failed resume is recoverable with an ordinary ON.
+        self.save(mail_release={"core": core, "job_uid": job.get("uid"), "job_generation": str(job.get("generation"))},
+                  phase="ready")
+        try:
+            self.set_mail_schedule(self.schedule(), True)
+        except (Exception, KeyboardInterrupt):
+            self.pause_mail_after_failure()
+            raise
 
     def wait_sql_operations(self):
         def complete():
@@ -265,6 +519,10 @@ class Lifecycle:
 
     def set_sql(self, policy):
         self.wait_sql_operations()
+        if policy == "NEVER":
+            # OFF has already paused the trigger and allowed the dispatch grace.
+            # Confirm quiescence after pending SQL operations, before stopping SQL.
+            self.wait_jobs_idle()
         value = self.sql()
         if value["settings"]["activationPolicy"] != policy:
             operation = self.api("PATCH", SQL_API + f"/instances/{SQL}", {"settings": {
@@ -412,20 +670,29 @@ class Lifecycle:
         self.wait_sql_operations()
         sql = self.sql()
         require(sql["state"] == "RUNNABLE" and sql["settings"]["activationPolicy"] == "NEVER", "OFF state is inconsistent: Cloud SQL is not owner-stopped; run Staging OFF")
+        require(self.mail_idle(), "OFF state is inconsistent: mail executions are unfinished; run Staging OFF")
+        self.mail_status = "paused and idle"
+
+    def require_active_lease(self, minutes=0):
+        require(self.state["state"] == "on", "Staging is OFF or incomplete; run Staging ON, then retry deployment")
+        remaining = instant(self.state["expires_at"]) - self.now()
+        require(remaining > timedelta(0) and remaining >= timedelta(minutes=minutes),
+                f"Activation lease has less than {minutes} minutes remaining; explicitly renew with Staging ON before deployment")
 
     def active(self, minutes=0):
-        require(self.state["state"] == "on", "Staging is OFF or incomplete; run Staging ON, then retry deployment")
-        require(instant(self.state["expires_at"]) - self.now() >= timedelta(minutes=minutes),
-                f"Activation lease has less than {minutes} minutes remaining; explicitly renew with Staging ON before deployment")
+        self.require_active_lease(minutes)
         self.verify_active_runtime()
 
     def verify_active_runtime(self):
         sql = self.sql()
         require(sql["state"] == "RUNNABLE" and sql["settings"]["activationPolicy"] == "ALWAYS", "Cloud SQL is not running; run Staging ON to reconcile")
         self.wait_sql_operations()
+        services = {}
         for name in SERVICES:
             value = self.poll(lambda name=name: self.settled(name), 300, "serving Cloud Run reconciliation")
             require(value.get("scaling", {}).get("scalingMode", "AUTOMATIC") == "AUTOMATIC", "Cloud Run is disabled; run Staging ON to reconcile")
+            services[name] = value
+        return services
 
     def health(self):
         ai_token = os.environ.get("AI_ID_TOKEN", "").strip()
@@ -461,6 +728,9 @@ class Lifecycle:
         require(bool(key) and not any(c in key for c in "\r\n"), "Invalid dependency-health credential")
         # Credential travels in memory through a request header, never argv/files/logs.
         self.dependency_health(key)
+        return core
+
+    def maintenance_enabled(self):
         edge = self.api("GET", f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/global/urlMaps/offertrack-stg-browser")
         matchers = edge.get("pathMatchers", [])
         require(edge.get("name") == "offertrack-stg-browser" and {matcher.get("name") for matcher in matchers} == {"core", "web"},
@@ -474,11 +744,7 @@ class Lifecycle:
                         "Browser edge maintenance rule is inconsistent")
             maintenance_flags.append(bool(rules))
         require(len(set(maintenance_flags)) == 1, "Browser services disagree on maintenance; reconcile through Terraform")
-        maintenance = maintenance_flags[0]
-        self.maintenance = maintenance
-        print("staging-lifecycle: auth_maintenance_enabled=" + str(maintenance).lower())
-        if maintenance:
-            print("staging-lifecycle: operator action required: use the Terraform-controlled auth-security rollout before reopening application traffic")
+        return maintenance_flags[0]
 
     def dependency_health(self, key):
         # Keep custom header support at the same HTTP boundary as every other check.
@@ -491,22 +757,46 @@ class Lifecycle:
         require(not any(item.get("tag") for value in services.values() for key in ("traffic", "trafficStatuses")
                         for item in value.get(key, [])), "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
         self.no_migrations()
-        current = self.now()
-        if self.state["state"] == "off" or self.state["expires_at"] is None or renew:
-            self.phase_start("lease")
-            self.save(state="activating", activated_at=stamp(current), expires_at=stamp(current + timedelta(hours=hours)))
-        else:
-            require(instant(self.state["expires_at"]) > current, "Activation lease expired; run OFF or explicitly renew with Staging ON")
-            self.save(state="activating")
-        self.phase_start("sql-start")
-        self.set_sql("ALWAYS")
-        for name in SERVICES:
-            self.phase_start("enable-" + name)
-            self.scale(name, True)
-        self.phase_start("health")
-        self.health()
-        require(instant(self.state["expires_at"]) > self.now(), "Lease expired during activation; run Staging OFF")
-        self.save(state="on", phase="ready")
+        try:
+            schedule = self.schedule()
+            self.check_schedule(schedule)
+            self.maintenance = self.maintenance_enabled()
+            verified = self.mail_release_matches(services["core"], self.mail_job())
+            require(verified or self.maintenance is True, "Mail-aware deployment required before activation outside maintenance")
+            if schedule["state"] == "ENABLED" and (
+                    self.state["state"] != "on" or not verified):
+                self.set_mail_schedule(schedule, False)
+            current = self.now()
+            if self.state["state"] == "off" or self.state["expires_at"] is None or renew:
+                self.phase_start("lease")
+                self.save(state="activating", activated_at=stamp(current), expires_at=stamp(current + timedelta(hours=hours)))
+            else:
+                require(instant(self.state["expires_at"]) > current, "Activation lease expired; run OFF or explicitly renew with Staging ON")
+                self.save(state="activating")
+            self.phase_start("sql-start")
+            self.set_sql("ALWAYS")
+            for name in SERVICES:
+                self.phase_start("enable-" + name)
+                self.scale(name, True)
+            self.phase_start("health")
+            core = self.health()
+            require(instant(self.state["expires_at"]) > self.now(), "Lease expired during activation; run Staging OFF")
+            self.phase = "mail-ready"
+            verified = self.mail_release_matches(core, self.mail_job())
+            if not verified:
+                self.maintenance = self.maintenance_enabled()
+                require(self.maintenance is True, "Mail-aware deployment required before activation outside maintenance")
+            self.set_mail_schedule(self.schedule(), verified)
+            if not verified:
+                self.mail_status = "paused; successful mail-aware deployment required"
+                print("staging-lifecycle: infrastructure healthy; mail release pending")
+            print("staging-lifecycle: auth_maintenance_enabled=" + str(self.maintenance).lower())
+            if self.maintenance:
+                print("staging-lifecycle: operator action required: use the Terraform-controlled auth-security rollout before reopening application traffic")
+            self.save(state="on", phase="ready", mail_release=self.state.get("mail_release") if verified else None)
+        except (Exception, KeyboardInterrupt):
+            self.pause_mail_after_failure()
+            raise
 
     def off(self):
         services = self.preflight()
@@ -526,7 +816,10 @@ class Lifecycle:
         # Preserve any existing activation lease through failures. OFF/bootstrap
         # never invents one; an interrupted shutdown always resumes regardless
         # of expiration, and a later first ON can establish its normal lease.
-        self.save(state="stopping")
+        self.phase = "mail-pause"
+        self.save(state="stopping", phase=self.phase)
+        self.pause_mail()
+        mail_dispatch_deadline = self.monotonic() + MAIL_DISPATCH_GRACE_SECONDS
         for name in reversed(SERVICES):
             self.phase_start("disable-" + name)
             self.scale(name, False)
@@ -540,7 +833,12 @@ class Lifecycle:
                 require(value is not None and self.disabled(value), "Service changed while draining; SQL remains running")
             return self.monotonic() >= deadline
         self.poll(drained, drain_seconds + 5, "in-flight request drain")
-        self.no_migrations()
+        # Overlap the dispatch allowance with the existing HTTP drain and only
+        # wait for the remaining time. No execution-history scans during the grace.
+        remaining = mail_dispatch_deadline - self.monotonic()
+        if remaining > 0:
+            self.pause(remaining)
+            drained()
         self.phase_start("sql-stop")
         self.set_sql("NEVER")
         self.phase_start("verify-off")
@@ -559,7 +857,9 @@ class Lifecycle:
                 self.preflight()
                 if expiry > self.now():
                     require(state == "on", "Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
-                    self.verify_active_runtime()
+                    services = self.verify_active_runtime()
+                    if expiry > self.now():
+                        self.verify_mail_active(services["core"])
                     if expiry > self.now():
                         return "unexpired"
         self.off()
@@ -638,6 +938,8 @@ def write_summary(operation, result=None, lifecycle=None, *, failed=False):
         lines.append(f"- {label}: {stamp(instant(lifecycle.verified_expiry))}")
     if lifecycle and type(lifecycle.maintenance) is bool:
         lines.append(f"- Observed maintenance: {'enabled' if lifecycle.maintenance else 'disabled'}")
+    if lifecycle and lifecycle.mail_status:
+        lines.append(f"- Auth mail: {lifecycle.mail_status}")
     try:
         with open(path, "w", encoding="utf-8") as summary:
             summary.write("\n".join(lines) + "\n")
@@ -647,7 +949,8 @@ def write_summary(operation, result=None, lifecycle=None, *, failed=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("on", "off", "expire", "deploy-acquire", "deploy-check", "deploy-release"))
+    parser.add_argument("operation", choices=("on", "off", "expire", "deploy-acquire", "deploy-check",
+                                              "deploy-complete", "deploy-release"))
     parser.add_argument("--hours", type=int, default=8)
     parser.add_argument("--renew", action="store_true")
     parser.add_argument("--initialize", action="store_true")
@@ -667,18 +970,23 @@ def main():
                 lifecycle.preflight()
                 lifecycle.active(minutes=70)
                 lifecycle.no_migrations()
+                lifecycle.check_schedule(lifecycle.schedule())
+                lifecycle.mail_job()
                 lifecycle.phase_start("deploy")
             except BaseException:
                 lifecycle.cleanup_lock(operation_failed=True)
                 raise
-        elif args.operation in {"deploy-release", "deploy-check"}:
+        elif args.operation in {"deploy-release", "deploy-check", "deploy-complete"}:
             lifecycle.state, lifecycle.generation = lifecycle.store.read()
             require(lifecycle.state["lock"] == dict(owner, operation="deploy"), "Deployment does not own the lifecycle lock")
+            lifecycle.phase = lifecycle.state["phase"]
             lifecycle.locked = True
             if args.operation == "deploy-release":
                 lifecycle.cleanup_lock(operation_failed=False)
+            elif args.operation == "deploy-complete":
+                lifecycle.deploy_complete(os.environ)
             else:
-                lifecycle.active(minutes=20)
+                lifecycle.deploy_check()
         else:
             result = lifecycle.execute(args.operation, args.hours, args.renew, args.initialize)
     except Exception as error:

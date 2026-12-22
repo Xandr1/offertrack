@@ -17,7 +17,12 @@ roles, execute a migration, publish an image, or deploy to Google Cloud.
 | Terraform state bucket       | `offertrack-staging-tfstate-2908` |
 | State prefix                 | `staging`                         |
 | Artifact Registry repository | `offertrack`                      |
+| Confirmed base domain        | `myoffertrack.com`                |
+| Existing browser HTTPS edge  | `offertrack-stg-browser`          |
 
+The owner confirmed the domain and edge names. DNS/TLS, lifecycle adoption,
+effective grants and actual mail operation require live verification in an
+approved rollout. Use the existing domain inputs for both hosts.
 The state bucket remains an external bootstrap resource. Terraform does not
 create, import, grant IAM on, or delete it.
 
@@ -36,6 +41,11 @@ Browser
 
 offertrack-stg-migrate (one-shot job)
   └── private-range Direct VPC egress -> Cloud SQL private IP
+
+Cloud Scheduler (one-minute cadence while active)
+  └── OAuth -> offertrack-stg-auth-mail (one-shot Core job)
+                ├── private-range Direct VPC egress -> Cloud SQL private IP
+                └── authenticated SMTP with required STARTTLS
 ```
 
 The Core and Web services are browser reachable because Terraform sets
@@ -94,12 +104,17 @@ Future `verify-full` would require appropriate server certificates and hostname 
 | `offertrack-stg-ai` service   | `offertrack-stg-ai`       | IAM only                | min 0, max 2, concurrency 4           | `/health`                   |
 | `offertrack-stg-core` service | `offertrack-stg-core`     | public edge             | min 0, max 2, concurrency 20          | actuator liveness/readiness |
 | `offertrack-stg-migrate` job  | `offertrack-stg-migrator` | deployer execution only | one task, parallelism 1, zero retries | process exit status         |
+| `offertrack-stg-auth-mail` job | `offertrack-stg-auth-mail` | dedicated Scheduler invoker | one task, parallelism 1, zero retries, 110s timeout | process exit and aggregate mail outcomes |
 | `offertrack-stg-web` service  | `offertrack-stg-web`      | public                  | min 0, max 2, concurrency 40          | `/login`                    |
 
 All services use second-generation execution, one CPU, conservative staging
 memory, startup CPU boost, and bounded maximum instances. Scale-to-zero is
 enabled. The Core Hikari pool is explicitly limited to five connections, so the
 configured maximum is ten pooled application connections across two instances.
+The mail job uses a two-connection Hikari pool with minimum idle zero. Its
+90-second application deadline fits within the 110-second task timeout and
+120-second outbox lease. One task and parallelism one constrain each execution;
+minute cadence can overlap executions, which are fenced by the outbox leases.
 The migration job has an independent connection and one task per execution;
 the workflow concurrency group serializes deployments. Operators must not start
 a second manual migration execution concurrently.
@@ -145,7 +160,7 @@ Terraform owns:
 
 The deployment workflow owns only application revisions:
 
-- it updates the three service images and the migration job image by digest;
+- it updates the three service images and both job images by digest;
 - it temporarily creates a zero-traffic `candidate` tag;
 - it executes the already-defined migration job; and
 - after candidate checks, it restores the Terraform-shaped `100% latest`
@@ -159,7 +174,11 @@ artifact; scanner failure, malformed/missing reports, identity mismatch, and fix
 CRITICAL findings block rollout. Fixable HIGH findings and unfixed HIGH/CRITICAL
 findings remain visible as non-blocking residual risk. Only sanitized summaries are logged.
 
-Terraform ignores the four deployment-owned container image fields and service
+Terraform owns the mail schedule, invocation target, cadence and retry policy.
+The lifecycle and deployment workers own its paused/enabled state. Terraform
+creates it paused and ignores subsequent changes to `paused`.
+
+Terraform ignores the five deployment-owned container image fields and service
 traffic. It also ignores exactly Cloud SQL `settings[0].activation_policy` and
 Cloud Run service-level `scaling[0].scaling_mode` / `manual_instance_count`, owned
 by lifecycle automation. Revision min/max instances (currently 0/2), service
@@ -223,8 +242,12 @@ and grants the migrator `CREATE` on database `offertrack`. Both grants are revok
 before the final security checks and commit. Those checks verify `public`
 ownership and that neither temporary privilege remains.
 
-The application role receives no schema creation or object ownership. The
-migrator is not used by the server service.
+The application role receives no schema creation or object ownership. Core
+server and auth-mail both use `offertrack_app`. The current provisioning script
+grants SELECT/INSERT/UPDATE/DELETE on **all current and future public-schema
+tables**, plus sequence read/usage. The sender's Google service account is
+dedicated, but its actual PostgreSQL DML scope includes other application data.
+Review that scope before rollout. Migration uses its independent role.
 
 Initial role creation necessarily needs a separately authorized database
 administrator. From a trusted machine that can reach the VPC, start a Cloud SQL
@@ -261,14 +284,14 @@ never versions or values:
 | -------------------------------------- | ---------------------------------------: | ------------------------------ |
 | `offertrack-stg-jwt-secret`            |                           32 UTF-8 bytes | Core                           |
 | `offertrack-stg-oauth-cookie-secret`   |              32 bytes, distinct from JWT | Core                           |
-| `offertrack-stg-rate-limit-key-secret` |        32 bytes, distinct from JWT/OAuth | Core                           |
+| `offertrack-stg-rate-limit-key-secret` |        32 bytes, distinct from JWT/OAuth | Core and auth-mail job         |
 | `offertrack-stg-dependency-health-key` | 32 bytes, distinct from application keys | Core, deployer, lifecycle       |
-| `offertrack-stg-db-app-password`       |            operational policy: 32+ bytes | Core and DB bootstrap          |
+| `offertrack-stg-db-app-password`       |            operational policy: 32+ bytes | Core, auth-mail job and DB bootstrap |
 | `offertrack-stg-db-migrator-password`  |  operational policy: 32+ bytes, distinct | migration job and DB bootstrap |
 | `offertrack-stg-google-client-secret`  |                           16 UTF-8 bytes | Core                           |
 | `offertrack-stg-ai-internal-key`       |                           32 UTF-8 bytes | Core and AI                    |
 | `offertrack-stg-openai-api-key`        |                       valid provider key | AI                             |
-| `offertrack-stg-smtp-password`         |                           12 UTF-8 bytes | Core                           |
+| `offertrack-stg-smtp-password`         |                           12 UTF-8 bytes | Core and auth-mail job         |
 
 Create a value without echoing it or passing it in an argument:
 
@@ -299,17 +322,35 @@ the exact Core revision instead of duplicating a version number. Rotation is:
    new pinned versions;
 3. change only the relevant numeric `secret_versions` value in an ignored local
    variable file;
-4. review and apply Terraform to create affected Cloud Run revisions; and
+4. review and apply Terraform to update affected Cloud Run revisions and job definitions; and
 5. verify health before disabling the old version.
 
 JWT, OAuth cookie, rate-limit, Google OAuth, application DB, and SMTP rotation
 requires a new Core revision. OpenAI rotation requires AI. The AI internal key
 requires coordinated AI and Core revisions; perform it in a staging maintenance
 window because the application accepts one internal key at a time. Migration DB
-rotation requires the job definition to update. Application DB password rotation
-also needs the database role and Core revision coordinated. Secret environment
+rotation requires the job definition to update. Secret environment
 values are resolved when an instance starts, so merely adding a version does
 nothing while numeric references remain unchanged.
+
+The application DB password, SMTP password and `RATE_LIMIT_KEY_SECRET` are shared
+by Core and auth-mail. Use a maintenance window, stop new auth requests and
+pause the schedule and drain active mail executions before updating shared
+credentials. For DB password rotation, coordinate the role reconciliation
+through the [approved private DB procedure](#database-roles-and-migrations)
+with SQL available and delivery paused. Apply the single numeric pin update
+to both runtime definitions. Keep maintenance and delivery paused until the
+ordered mail-aware deployment revalidates the Core revision and worker
+UID/generation. Verify health and controlled delivery before reopening or
+disabling the old secret version.
+
+For planned `RATE_LIMIT_KEY_SECRET` rotation, first enable maintenance while
+the old verified sender remains active. Allow in-flight requests to finish
+and drain the outstanding outbox under the old key. Verify zero pending and
+claimed intents using aggregate counts, then run ordinary OFF to pause and
+drain executions. Apply the new shared pin while OFF, activate under maintenance
+and complete the mail-aware deployment. Existing address HMAC bindings depend
+on the old key, so changing it while intents remain would make them obsolete.
 
 Dependency-health rotation requires updating its numeric `secret_versions`
 entry and applying Terraform so Core receives the new pin. The next deployment
@@ -329,9 +370,11 @@ Runtime access is narrowly scoped:
 | Core     | its eight secret containers, including the dedicated dependency-health key; invoke only AI                                                                                                   |
 | AI       | OpenAI and shared internal-key containers                                                                                                                                                    |
 | Migrator | migration DB password container                                                                                                                                                              |
+| Auth mail | application DB password, SMTP password and shared rate-limit key containers |
+| Mail invoker | `roles/run.invoker` on the auth-mail job alone |
 | Web      | no secret access                                                                                                                                                                             |
-| Deployer | dedicated dependency-health secret only; repository writer; developer on exactly three services and one job; job execution; AI invocation; `serviceAccountUser` on the four runtime accounts; SQL/project status and lifecycle object lock access |
-| Lifecycle | SQL/service activation, `serviceAccountUser` on AI, Core and Web, migration status, lifecycle object, AI invocation, dedicated dependency-health secret, project/edge status |
+| Deployer | dedicated dependency-health secret only; repository writer; developer on exactly three services and migration job; migration execution; auth-mail job get/update and execution list; Scheduler control; AI invocation; `serviceAccountUser` on the five runtime accounts; SQL/project status and lifecycle object lock access |
+| Lifecycle | SQL/service activation, `serviceAccountUser` on AI, Core and Web, migration and mail job status, Scheduler control, lifecycle object, AI invocation, dedicated dependency-health secret, project/edge status |
 
 The deployer has no project-wide Cloud Run or Secret Manager role, no access to
 the AI internal key or other runtime secrets, and no Owner, Editor,
@@ -340,6 +383,52 @@ Manager accessor binding is resource-level on the dependency-health container.
 Terraform uses the separate privileged `offertrack-stg-infra` account and
 receives `roles/run.admin` only because it owns the service/job definitions and
 IAM.
+
+Cloud Scheduler supports IAM on the project only, with no individual-job
+resource policies or resource-name conditions. The custom provisioning role
+has create/get/fullView/update/delete/pause/enable, and the control role shared
+by the two protected workers has get/fullView/pause/enable. These permissions
+apply to all Scheduler jobs in the project. **Owner review is required before
+rollout**, including any other schedules in the project. The control role has
+no create, update, run or delete; the separate invoker has no Scheduler role.
+The infra identity receives actAs on the dedicated invoker; deployment receives
+actAs on the mail runtime only. The Cloud Scheduler service agent needs its
+normal Google-managed service-agent role to mint the OAuth token. Confirm its
+existence and effective permissions after API enablement. See
+[Scheduler IAM scope](https://docs.cloud.google.com/scheduler/docs/access-control)
+and [Cloud Run scheduled execution](https://docs.cloud.google.com/run/docs/execute/jobs-on-schedule).
+
+Before provisioning through the infra account, the privileged foundation
+operator creates the new custom roles and grants, including the infra
+provisioning role. Review the existing scoped bucket IAM bootstrap before the
+first bucket refresh/plan. Do not authorize a plan that changes existing
+resource addresses, images, numeric secret versions, edge, or database.
+
+### Auth-mail schedule adoption and replacement
+
+The runtime gate creates `offertrack-stg-auth-mail` and the regional schedule
+of the same name, invoking the job every minute via OAuth. The 30-second
+request deadline and zero retries limit late dispatches.
+The pinned [Google provider 7.45.0 creation code](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/cloudscheduler/resource_cloud_scheduler_job.go#L669-L711)
+creates the schedule, then separately pauses it. Terraform orders the scoped
+invoker binding after `terraform_data.mail_initial_pause` confirms PAUSED once,
+including recovery from partial creation. Verify no inherited invocation grants
+and confirm PAUSED before first use.
+
+The schedule has `prevent_destroy`. For an approved replacement, complete
+OFF, disable workflow dispatches, revoke the invoker binding and verify
+effective revocation and execution quiescence. Replace the schedule and its
+initial-pause capture before restoring the binding. If initial creation left
+the schedule enabled, keep the invoker ungranted, verify pause and replace
+the capture. Preserve lifecycle metadata and require a successful mail-aware
+deployment before resumption.
+
+Follow the [existing lifecycle upgrade procedure](#upgrading-an-already-working-lifecycle-deployment)
+with maintenance enabled, the existing backend, image digests and numeric
+secret pins. First ON can start healthy legacy services and SQL with mail
+paused. Complete deployment and controlled delivery acceptance before
+reopening. Serialize Terraform, lifecycle and deployment; avoid manual job
+invocation or Scheduler changes.
 
 GitHub authenticates without a key through provider:
 
@@ -355,8 +444,8 @@ and owner names, `refs/heads/main` as a branch, exact
 deployment worker, which depends on the separate protected `staging` authorization
 job. Other workflows, events, branches, tags, and environment subjects cannot
 authenticate through this provider. See [GitHub's OIDC claims](https://docs.github.com/en/actions/reference/security/oidc).
-GitHub cannot impersonate the infra identity. The deployer IAM binding and roles,
-and the separate lifecycle provider/identity, remain unchanged.
+GitHub cannot impersonate the infra identity. The mail-specific IAM grants are
+listed above; the separate lifecycle provider retains its own identity.
 
 To adopt this tightening, let existing deployments finish. Confirm that the
 reviewed workflow on `main` has the environment-free worker behind the protected
@@ -434,16 +523,19 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
 3. resolve all three digests, scan each exact registry reference, and pass the aggregate gate;
 4. create AI at zero traffic, call its IAM-authenticated health endpoint, then
    promote it and check health at its deterministic URL;
-5. recheck the lease, then update the migration job definition to the Core digest;
-6. execute the job once and wait for a successful result;
+5. at the pre-migration lease check, pause the schedule, allow 120 seconds
+   for dispatch propagation, drain mail executions and clear the release marker;
+6. update the migration job to the Core digest and wait for a successful
+   execution, including V14;
 7. create Core at zero traffic, resolve the dedicated health-secret version
    from that revision, and require readiness plus authenticated dependency
    health without exporting the credential globally;
 8. promote Core and check readiness at its deterministic URL;
-9. retain the already-scanned Web digest built with the canonical Core URL;
-10. create Web at zero traffic, verify `/login`, then promote it; and
-11. run bounded post-rollout checks and report commit, revisions, job, and image
-    digests without protected environment output.
+9. create Web from its scanned digest at zero traffic, verify `/login`, then
+   promote it;
+10. run bounded staging smoke; update the paused sender to the scanned Core
+    digest, verify the reconciled worker, and commit its release marker before
+    enabling the schedule under a valid lease.
 
 An AI failure stops before migration. A migration failure stops before Core and
 Web. Core or Web candidates receive no traffic until ready and checked, leaving
@@ -459,9 +551,15 @@ Cloud Run and moves traffic to it. For auth, use only a previously verified
 session-aware Core and compatible Web/sender revisions under the
 [auth recovery and rollback rules](auth-security-rollout.md#staging-recovery).
 Keep maintenance until the [mail delivery gate](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate)
-is satisfied. The proposed scheduled auth-mail sender is separate from the
-migration job and requires its own approved rollout. Do not change the image
-reference or roll the schema backward automatically. Restore Terraform-shaped
+is satisfied. Preparation or AI failure leaves the prior verified sender
+running. A failed drain allows ON to recover the prior verified sender.
+Failure after the pre-migration fence leaves mail paused until the next
+successful rollout. If resumption fails after the marker is committed,
+ordinary ON can resume the verified worker. For recovery, prefer the ordered,
+CI-approved roll-forward workflow. If a previously verified session-aware
+rollback is necessary, keep the schedule paused, preserve V14 and queue/session
+state, verify all compatible images, and run a successful mail-aware release
+before enabling the schedule again. Restore Terraform-shaped
 `100% latest`
 traffic before a later routine deployment, or intentionally reconcile the
 manual rollback state first.
@@ -477,6 +575,11 @@ manual rollback state first.
 - Web `/login`;
 - latest-ready revision names and resolved revision image digests; and
 - the migration job's Core image digest.
+
+After smoke, the release controller checks successful migration, the serving
+Core revision, and the worker's immutable image, identity, one-shot settings,
+environment and numeric secret pins. Inbox delivery and SMTP/TLS acceptance require
+the separately approved [delivery check](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate).
 
 The workflow uses the pinned `google-github-actions/auth` action to mint a
 deployer ID token immediately before AI candidate verification and a fresh one
@@ -585,7 +688,8 @@ service rollout, and real staging checks have actually run.
 
 `scripts/staging/lifecycle.py` and `.github/workflows/staging-lifecycle.yml`
 implement ON, OFF, and expiration reconciliation for the exact project/number,
-region, three services, instance, and migration job listed above. They use
+region, three services, instance, migration job, mail job and schedule listed
+above. They use
 GitHub OIDC/WIF and bounded REST calls via the standard-library HTTP boundary
 in `scripts/staging/cloud.py`. There is no permanent scheduler service, new
 application endpoint, service-account key, or application database lease table.
@@ -595,7 +699,12 @@ The dedicated Terraform-managed bucket
 from `offertrack-staging-tfstate-2908/staging`. It contains only schema version,
 project/region, `off` / `activating` / `on` / `stopping`, UTC `activated_at`,
 `expires_at`, `updated_at`, a bounded phase name, and the owning GitHub run ID,
-attempt, and operation. OFF has no activation lease; an interrupted OFF begun
+attempt, and operation. The optional `mail_release` field records the verified
+serving Core revision and sender job UID/generation. Earlier version-one
+metadata remains valid. Extra AI/Web revision fields are discarded on write.
+Missing or null release evidence keeps the sender paused. Deployment commits
+the marker after migration, immutable-image and smoke gates. OFF retains it
+for restart. OFF has no activation lease; an interrupted OFF begun
 without a lease retains `stopping` with null lease timestamps and is always
 eligible for OFF reconciliation. No runtime configuration, URLs with credentials, secret
 values, database contents, or tokens enter this object. GCS generation-pinned
@@ -667,7 +776,9 @@ prerequisites before enabling it in an environment.
    access. Terraform creates the bucket and IAM, **not `lifecycle.json`**.
 3. Keep `enable_cloud_run_runtime=true`, current immutable images, and existing
    numeric secret pins for the existing runtime. Require all three services and
-   the migration job to exist, with no unexpected replacement or edge/network
+   the migration job to exist, and provision the paused mail schedule/job
+   following [mail adoption](#auth-mail-schedule-adoption-and-replacement),
+   with no unexpected replacement or edge/network
    change in the plan. A brand-new environment must first complete the database
    roles, schema, and runtime prerequisites above; normal ON does not run Flyway
    or repair an uninitialized schema. Do not recreate Terraform state or
@@ -681,7 +792,7 @@ prerequisites before enabling it in an environment.
    `STAGING_DEPLOY_ENABLED` disabled until deployment is separately authorized;
    that switch is independent of lifecycle operations.
 5. Once separately authorized Terraform/IAM/WIF preparation is complete and
-   the runtime and schema have been verified compatible, set repository variable
+   the runtime and its serving schema have been verified compatible, set repository variable
    **`STAGING_LIFECYCLE_ENABLED=true` before dispatching initialization**. The
    flag gates manual OFF/ON as well as scheduled expiration, so initialization
    cannot run while it is false. On `main`, dispatch **Staging ON or OFF** with
@@ -696,8 +807,9 @@ prerequisites before enabling it in an environment.
    creates the missing object with generation zero in
    `gs://offertrack-staging-lifecycle-765846644391/lifecycle.json`, initially as
    `stopping` without an activation lease, then reconciles OFF. It records `off`
-   with null lease timestamps only after services are manual zero with no tags
-   and SQL is owner-stopped. It never overwrites existing malformed state or
+   with null lease timestamps only after the schedule is paused, all mail
+   executions are quiescent, services are manual zero with no tags and SQL is
+   owner-stopped. It never overwrites existing malformed state or
    bypasses a live operation lock. If interrupted, follow the recovery procedure
    below and rerun OFF; do not delete the object or invent a lease.
 6. Require that initial OFF to finish successfully before ON or deployment.
@@ -713,14 +825,17 @@ prerequisites before enabling it in an environment.
    gh workflow run staging-lifecycle.yml --ref main -f operation=on -f hours=8
    ```
 
-   Complete its approval and require ON health checks and the durable UTC
+   Keep maintenance in place for the first mail-aware rollout. Complete its
+   approval and require ON health checks and the durable UTC
    expiration to succeed. Prove repeat ON and explicit renewal, let a scheduled
    worker perform real automatic OFF, restart and verify retained data, then
    perform explicit final OFF. Maintenance remains Terraform-controlled. Leave
    `STAGING_LIFECYCLE_ENABLED=true` for normal ON/OFF and automatic expiration;
    setting it false disables automation and does **not** shut down resources.
-   Complete the live acceptance checks below. Enable deployment separately when
-   authorized, and explicitly activate staging before any deployment.
+   The first activation can report infrastructure healthy with mail paused
+   before V14 exists. Enable deployment separately when authorized, and
+   explicitly activate staging before deployment. Require the mail-aware
+   release and separately approved delivery acceptance before reopening.
 
 #### Upgrading an already-working lifecycle deployment
 
@@ -733,14 +848,16 @@ adoption above instead.
    set `STAGING_LIFECYCLE_ENABLED=false` for the workflow/provider cutover. Do not
    disable automation as a substitute for OFF while an active lease remains.
 2. Merge the reviewed upgrade to `main`. Apply any required bucket IAM bootstrap
-   and full Terraform/IAM/WIF updates through the existing infra process, with
+   and full Terraform/IAM/WIF and mail adoption updates through the existing infra process, with
    staging OFF. Preserve the bucket, `lifecycle.json`, runtime inputs, and state
    backend. Do not delete or reinitialize a valid lifecycle object, or add
    permissive trust rules to bridge old and new subjects.
-3. Once the updated worker claims and effective grants match, restore
+3. Keep maintenance enabled for initial mail adoption. Once the updated worker
+   claims and effective grants match, restore
    `STAGING_LIFECYCLE_ENABLED=true`. Run ordinary OFF (`initialize=false`) to
    reconcile/verify the retained state, verify scheduled checks, then run ON
-   with the desired duration. Keep deployment authorization separate as above.
+   with the desired duration. Complete the separately approved mail-aware
+   deployment and delivery acceptance.
 
 Both paths retain contents/actions read and id-token write on resource-changing
 jobs, while authorization jobs have `permissions: {}`. No new GitHub/GCP secret
@@ -958,17 +1075,26 @@ min/max. The controller does not persist service maxima across separate runs.
 Compare the automatic maxima before OFF and after ON during live acceptance.
 If an explicit service limit is introduced, revise this check before rollout.
 
+Before activating SQL or services, ON checks maintenance, the schedule and the
+mail release against the serving Core revision and reconciled sender UID/generation.
+An absent or incompatible release outside maintenance fails before activation.
+Under maintenance, ON may activate infrastructure with delivery paused for
+first adoption or recovery.
+
 ON verifies AI
 `/health` with IAM, Core readiness, authenticated Core dependency health using
 the **serving** revision's pinned dedicated key, and Web `/login`. Dependency
 health proves the private DB/Core-to-AI path; the GitHub runner never connects
-to the private SQL address. It reports ON and UTC expiration only after these
-checks. The `/login` probe can pass despite maintenance. If edge maintenance
-remains enabled, ON reports operator action through
-the existing Terraform rollout; it does not reopen auth/application traffic.
+to the private SQL address. ON rechecks mail compatibility before resuming the
+schedule under a valid lease, and rechecks maintenance before allowing recovery
+with mail paused. The summary distinguishes the enabled trigger from actual
+delivery. If maintenance remains enabled, follow the existing Terraform rollout
+before reopening auth/application traffic.
 
 OFF checks for active, pending, or cancelling migration executions before any
-runtime write, then disables **Web → Core → AI** with service-level `MANUAL/0`.
+runtime write, pauses the mail schedule, and checks its target and retry policy.
+It allows 120 seconds for in-flight dispatches to appear, overlapping that
+wait with disabling **Web → Core → AI** using service-level `MANUAL/0`.
 Cloud Run explicitly leaves tag-only revisions active when scaling a service
 to zero, so each disabling patch also removes **all** tags (including abandoned
 `candidate` and unexpected names), dropping zero-percent tag-only entries and
@@ -980,8 +1106,10 @@ desired or observed traffic. It permits cleanup even when the previous
 candidate left a terminal failure condition. It then verifies the zero/tag
 state while waiting the longest effective serving/tagged revision request
 deadline (currently at most 60 seconds) plus the platform's 10-second termination
-grace, rechecks migrations, and only then
-sets SQL `activationPolicy=NEVER`. It verifies operation completion, the NEVER
+grace. After pending SQL operations finish, it checks migrations, the paused
+schedule, and all retained mail executions (including older ones) for
+quiescence, with a six-minute drain bound. Only then does it set SQL
+`activationPolicy=NEVER`. It verifies operation completion, the NEVER
 policy, and SQL Admin state `RUNNABLE`, which means either running **or
 owner-stopped** in this API; `SUSPENDED` indicates another problem, not successful
 OFF. Finally it records `off` with no lease. See [SQL state semantics](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/instances#sqlinstancestate).
@@ -991,12 +1119,21 @@ revisions, job/service definitions, IAM, Terraform state, NAT/firewall/network,
 load balancer, forwarding rule, reserved public IP, certificate, and DNS. A
 repeated OFF reconciles any mismatch without deleting resources. Once OFF is
 consistent, scheduled checks make only reads, including no metadata write.
+If any mail check is uncertain, report incomplete shutdown and leave running
+SQL available. A pause acknowledgement alone is insufficient. Verify the
+dispatch grace and drain behavior with the actual control plane before
+relying on it. Manual invocation and parallel changes invalidate that boundary.
 
 ### Automatic expiration and interrupted-operation recovery
 
 The same workflow runs at **:13 and :43 UTC every hour**. It checks durable state
 under the same lock as manual operations/deployment. Unexpired ON makes no
-runtime changes; an expired ON/activation or an incomplete OFF reconciles OFF.
+runtime changes when the trigger matches the release. A confirmed schedule or
+release mismatch pauses delivery and reports failure. Transient Scheduler or
+mail-job read failures are retried up to three attempts, with five seconds
+between attempts. If the read remains inconclusive, the check fails visibly
+with the schedule unchanged. An expired
+ON/activation or an incomplete OFF reconciles OFF.
 An unexpired but interrupted activation fails visibly and asks for ON/OFF
 recovery; its expired lease can subsequently close it. Missing, malformed, or
 inconsistent metadata/state fails visibly. A busy migration prevents shutdown;
@@ -1007,21 +1144,21 @@ or approval dependency, and approval jobs do not own shared concurrency. GitHub
 schedules can still be delayed, skipped, or disabled; active operations, pending
 run replacement, queues, and GCP operation times add delay. This is **best-effort cost
 control, not a strict shutdown deadline**. Monitor Actions and the actual lease
-and resource state, and run manual OFF when a check does not complete. A renewal
+and resource state. Run manual OFF if an expired lease has not shut staging down. A renewal
 is effective only when its workflow has written the durable new expiration.
 Neither pending renewal nor ON execution implicitly extends it.
 
 Use the GitHub job summary to verify the operation's outcome. ON requires
 successful health checks and a lease that is still valid after lock release.
 An unexpired scheduled result requires the same final deadline check. OFF
-requires verification of Cloud Run and SQL. The summary shows the UTC lease
+requires verification of Cloud Run, mail schedule/executions and SQL. The summary shows the UTC lease
 expiry if present and maintenance only when the controller observed it.
 Failed results label any lease timestamp as last confirmed. A runner outage can
 leave the summary unavailable.
 
 Errors report the bounded phase without API bodies, credentials, or protected
 configuration. Calls have a 30-second network timeout; reconciliation
-polls every at most five seconds with explicit operation/health deadlines.
+polls normally every five seconds, or 15 seconds for mail drain, with explicit deadlines.
 After an uncertain metadata write, cleanup attempts to clear the lock using
 the last acknowledged state and generation. If storage committed the write
 without returning an acknowledgement, the newer generation blocks cleanup.
@@ -1033,6 +1170,8 @@ before issuing a new field-masked write. Workflow timeouts are also bounded.
 | --- | --- |
 | SQL startup failure/timeout | Lease remains `activating`; services stay disabled until SQL is ready. Rerun ON under the same lease, explicitly renew if expired, or OFF. |
 | Partial Run shutdown/tag propagation failure | Phase remains `stopping`; SQL stays running. Rerun OFF; it reconciles already-disabled services and waits for pending operations. |
+| Mail schedule drift, missing permission or drain timeout | Keep SQL available; reconcile the exact schedule and scoped grants with the approved infrastructure operator. Rerun OFF, confirm paused and idle, and verify OFF. |
+| Incomplete mail-aware deployment or stale sender | Keep maintenance; normal ON may restore infrastructure under maintenance with mail paused. Reconcile abandoned candidate tags through OFF, activate again, and rerun the ordered release. Do not edit the release marker to authorize old images. |
 | Cloud Run UpdateService denies `iam.serviceAccounts.actAs` during OFF | Verify the affected runtime identity in Audit Logs. Reconcile its service-account binding through Terraform while workflows are idle. After IAM propagation, check for scheduled recovery. If still stopping, run ordinary OFF without initialization and require **OFF verified**. |
 | Workflow/runner interruption | Wait for/cancel the previous GitHub attempt and confirm it is terminal; the next workflow verifies that status before taking its lock. Do not manually clear a live lock. |
 | `publish-result` failure | The observed deadline passed before the worker could report ON or an unexpired lease. Check the latest lifecycle outcome because another attempt may have renewed the lease. Verify OFF from a subsequent scheduled reconciliation, or use approved manual OFF on `main` and verify its outcome if shutdown is needed. |
@@ -1067,9 +1206,15 @@ These are post-apply acceptance steps, **not results established by unit tests**
    NEVER plus completed operations and stopped status in Console. After ON,
    verify readiness, authenticated dependencies, persisted data, and the first
    real AI outbound fetch after cold start through NAT/firewall boundaries.
+   Verify the Scheduler state, execution quiescence before SQL stops, and
+   retention of queued rows, leases, active/consumed reset links and sessions.
+   After an approved mail-aware release, ON should restore scheduled delivery
+   while services scale to zero. Observe trigger and execution history without
+   generating Web traffic, and follow the controlled delivery gate.
 4. Run a refreshed Terraform plan after OFF and after ON with the real runtime
    inputs. Require no activation/scaling drift, unchanged immutable images, no
-   replacement, and no availability restoration in unrelated changes. Apply only
+   replacement, and no availability restoration or resumed mail schedule in
+   unrelated changes. Apply only
    through the authorized infra process while workflows are idle.
 5. Leave a manual ON or deployment waiting for `staging` approval while an expired
    lease's scheduled job runs. Confirm the scheduled worker runs without review,
@@ -1093,6 +1238,7 @@ attached so initial provisioning and TLS renewal remain possible; see
 | Cloud NAT | Existing PUBLIC/AUTO_ONLY NAT on the primary subnet remains. Gateway usage is based on assigned resources; allocated NAT IP hours and processed traffic can still be billable. |
 | Artifact Registry | Retained immutable images/storage and any transfer/scan usage. |
 | Lifecycle bucket | Small object/soft-deleted-generation storage and read/write operation charges. |
+| Scheduler/mail job | Scheduler job charges and retained logs; measure job/task CPU, memory, startup and empty-queue DB use during ON. Verify no dispatch/execution accrues after OFF drainage. |
 | Other | Logging, Secret Manager access, network transfer, build/scan/workflow usage, and other usage-dependent services. |
 
 NAT architecture is unchanged: regional router, auto-allocated IPs,

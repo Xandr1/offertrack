@@ -76,7 +76,7 @@ variable "cloud_sql_disk_autoresize_limit_gb" {
 }
 
 variable "enable_cloud_run_runtime" {
-  description = "Creates the Cloud Run services/job after foundation, secret versions, DB roles, and seed image digests are ready."
+  description = "Creates the Cloud Run services/jobs and paused mail schedule after foundation, secret versions, DB roles, and seed image digests are ready."
   type        = bool
   default     = false
 }

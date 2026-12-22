@@ -134,6 +134,45 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=64m,mode=1777,uid=10001,gid=10001
 
+  mailpit:
+    profiles: ["mail"]
+    image: axllent/mailpit:v1.30.1@sha256:3bd7c2f2696deb35a4780d152b404dceec99cb041b942c0877b3b22384714f85
+    platform: linux/amd64
+    ports:
+      - target: 8025
+        host_ip: 127.0.0.1
+        protocol: tcp
+
+  core-api-auth-mail:
+    profiles: ["mail"]
+    image: offertrack/core-api:${OFFERTRACK_IMAGE_TAG:?OFFERTRACK_IMAGE_TAG is required}
+    platform: linux/amd64
+    pull_policy: never
+    user: "10001:10001"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      OFFERTRACK_RUN_MODE: auth-mail
+      SPRING_PROFILES_ACTIVE: container-smoke
+      SPRING_FLYWAY_ENABLED: "false"
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "2"
+      DATABASE_URL: jdbc:postgresql://postgres:5432/offertrack_container_smoke
+      DB_USER: offertrack_container_smoke
+      DB_PASSWORD: container-smoke-postgres-password-not-for-production
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      MAIL_FROM: container-smoke@offertrack.invalid
+      APP_WEB_URL: http://127.0.0.1:13001
+      RATE_LIMIT_KEY_SECRET: container-smoke-rate-limit-key-not-for-production-0123456789abcdef
+      RATE_LIMIT_FAIL_OPEN: "false"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777,uid=10001,gid=10001
+
   web:
     image: offertrack/web:${OFFERTRACK_IMAGE_TAG:?OFFERTRACK_IMAGE_TAG is required}
     platform: linux/amd64
