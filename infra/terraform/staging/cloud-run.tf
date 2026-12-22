@@ -154,12 +154,6 @@ locals {
     MAIL_SMTP_STARTTLS_ENABLE                  = "true"
     MAIL_SMTP_STARTTLS_REQUIRED                = "true"
     MAIL_SMTP_CHECK_SERVER_IDENTITY            = "true"
-    MAIL_SMTP_CONNECTION_TIMEOUT               = "5000"
-    MAIL_SMTP_READ_TIMEOUT                     = "10000"
-    MAIL_SMTP_WRITE_TIMEOUT                    = "10000"
-    AUTH_MAIL_GLOBAL_ATTEMPTS                  = "60"
-    AUTH_MAIL_LINK_ATTEMPTS                    = "6"
-    AUTH_MAIL_NOTICE_ATTEMPTS                  = "6"
   })
 
   auth_mail_secret_environment = {

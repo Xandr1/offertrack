@@ -94,10 +94,17 @@ class CloudRunContractTest(unittest.TestCase):
         self.assertIn('egress = "PRIVATE_RANGES_ONLY"', job)
         self.assertRegex(job, r"max_retries\s*=\s*0")
         self.assertRegex(job, r'timeout\s*=\s*"110s"')
-        self.assertRegex(scheduler, r"paused\s*=\s*true")
-        self.assertRegex(scheduler, r"retry_count\s*=\s*0")
-        self.assertRegex(scheduler, r"prevent_destroy\s*=\s*true")
-        self.assertRegex(scheduler, r"ignore_changes\s*=\s*\[paused\]")
+        for key, value in (
+            ("schedule", '"* * * * *"'),
+            ("time_zone", '"Etc/UTC"'),
+            ("attempt_deadline", '"30s"'),
+            ("paused", "true"),
+            ("retry_count", "0"),
+            ("max_retry_duration", '"0s"'),
+            ("prevent_destroy", "true"),
+            ("ignore_changes", "[paused]"),
+        ):
+            self.assertRegex(scheduler, rf"(?m)^\s+{key}\s*=\s*{re.escape(value)}$")
         self.assertIn('oauth_token {', scheduler)
         self.assertIn('google_cloud_run_v2_job.auth_mail[0].name}:run', scheduler)
         self.assertIn('google_cloud_scheduler_job.auth_mail[0].state', capture)
@@ -619,13 +626,18 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
             "Deploy and verify the Core candidate revision",
             "Deploy and verify the Web candidate revision",
             "Run bounded staging smoke checks",
+            "Update and activate the verified auth-mail worker",
         )
         indexes = [self.workflow.index(marker) for marker in ordered_markers]
         self.assertEqual(indexes, sorted(indexes))
         self.assertEqual(3, self.workflow.count("--no-traffic"))
         self.assertEqual(3, self.workflow.count("--to-latest --clear-tags"))
-        self.assertIn('gcloud run jobs execute "$MIGRATION_JOB"', self.workflow)
-        self.assertIn("--wait", self.workflow)
+        migration = self.step("Update and execute the migration job")
+        self.assertLess(migration.index("lifecycle.py deploy-check"), migration.index('gcloud run jobs update "$MIGRATION_JOB"'))
+        self.assertIn('gcloud run jobs execute "$MIGRATION_JOB"', migration)
+        self.assertIn("--wait", migration)
+        mail = self.step("Update and activate the verified auth-mail worker")
+        self.assertLess(mail.index('gcloud run jobs update "$AUTH_MAIL_JOB"'), mail.index("lifecycle.py deploy-complete"))
         self.assertEqual(3, self.workflow.count("continue-on-error:"))
         for name in ordered_markers[5:]:
             self.assertIn("set -euo pipefail", self.step(name))

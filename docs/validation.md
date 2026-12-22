@@ -26,7 +26,16 @@ done
 
 ## Production container and auth-mail coverage
 
-[Production container smoke](../scripts/containers/run-smoke.sh) exercises Core `server`, `migrate` and `auth-mail` modes in the [smoke Compose configuration](../compose.container-smoke.yml). The mail-worker check uses only the exact Core runtime image, a disposable migrated PostgreSQL database and isolated Mailpit. It verifies V14, an empty queue, SMTP acceptance with matching committed replacement reset hash, and a connection failure that defers the intent and preserves the prior reset. No message bodies or links are printed. For focused local validation from the root, run `bash scripts/containers/build-images.sh --components core-api --tag local-mail-validation` then `bash scripts/containers/run-smoke.sh --no-build --auth-mail-only --tag local-mail-validation`. Use a unique Compose project and verify its local database port is available. The full CI smoke includes this check. Local E2E additionally exercises the packaged JAR through the [mail-worker loop](../scripts/auth-mail-loop.sh). Neither local check proves live Scheduler, IAM, SMTP TLS or actual inbox delivery.
+[Production container smoke](../scripts/containers/run-smoke.sh) exercises Core `server`, `migrate` and `auth-mail` modes with disposable PostgreSQL and Mailpit. The mail-only test verifies V14, an empty queue, two accepted messages in one worker invocation, committed replacement reset activation and SMTP failure preserving the prior reset. Message bodies and links stay private.
+
+From the root, use a unique Compose project and free local database port, then run:
+
+```bash
+bash scripts/containers/build-images.sh --components core-api --tag local-mail-validation
+bash scripts/containers/run-smoke.sh --no-build --auth-mail-only --tag local-mail-validation
+```
+
+Full CI smoke includes this check. Local E2E uses the packaged JAR through the [mail-worker loop](../scripts/auth-mail-loop.sh). Live Scheduler, IAM, SMTP TLS and inbox delivery require the separately approved [staging gate](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate).
 
 ## What the shared commands do
 

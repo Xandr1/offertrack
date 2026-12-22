@@ -54,20 +54,20 @@ The cutover requires a maintenance window and reauthentication. Follow
    CORS origin, explicit Google callback, host-only Lax cookies, 15-minute access
    JWTs, seven-day inactivity, thirty-day absolute expiry, and ten sessions.
    Check the effective Cloud SQL logging settings without printing credentials.
-3. Enable/run the manual **Deploy staging** workflow for the CI-approved commit
+3. If an outbox already exists, confirm aggregate backlog and the approved
+   delivery window before resuming the release. Enable/run the manual
+   **Deploy staging** workflow for the CI-approved commit
    while staging is ON. Serialize privileged Terraform and manual migration work
    with lifecycle/deployment operations; never start a migration outside their
    shared operation lock while an OFF operation could run.
    Preserve the [deployment workflow order](gcp-staging-infrastructure.md#deployment-workflow-and-rollback):
    prepare all three immutable images (Web with the final Core URL), scan their
    exact digests and pass the aggregate gate before any candidate or migration.
-   Fence the mail release, pause and verify all sender executions have drained.
-   Verify/promote AI; execute the additive Flyway migration job through V14;
-   verify/promote the session-aware Core candidate; verify/promote the already
-   scanned Web candidate; update the paused mail job to the scanned Core
-   digest, run smoke and record the successful mail-aware release with the
-   schedule enabled under the valid lease. A failed phase stops the sequence
-   and leaves an incomplete release fenced.
+   Verify and promote AI, then pause/drain the sender and clear the previous
+   mail release before the Flyway migration through V14. Verify and promote Core
+   and Web and run smoke. Update the paused mail job to the scanned Core digest,
+   verify it and commit the release marker before enabling the schedule under
+   the valid lease.
 4. For Core, verify candidate readiness and authenticated dependency health
    using its pinned health key, plus the workflow's runtime URL/session checks.
    For Web, verify the candidate `/login` probe, which can pass while maintenance
@@ -258,13 +258,17 @@ and is excluded from further claims. Exactly-once delivery is impossible.
 Terraform defines an independent Cloud Run job and
 [Cloud Scheduler](https://docs.cloud.google.com/run/docs/execute/jobs-on-schedule)
 trigger. First creation is paused with the invoker grant ordered after pause.
-The deployment uses the same compatible immutable Core digest. The one-minute
-cadence and zero Scheduler/platform retries leave mail retry handling to the
-outbox. Attempt IDs and leases fence overlapping executions. The invoker is
+The deployment uses the same compatible immutable Core digest. Healthy,
+eligible mail targets SMTP acceptance in approximately one minute after commit.
+The wait for the next tick is up to 60 seconds, plus job startup (using a small
+non-web Spring context) and SMTP time. Cold starts, Scheduler delays, backlog
+and retries can extend that time. The job runs even when Core has no HTTP
+traffic. Zero Scheduler/platform retries leave mail retries to the outbox.
+Attempt IDs and leases fence overlapping executions. The invoker is
 restricted to that job. The dedicated sender identity uses the existing runtime
-DML role (all public-schema tables, with no DDL or ownership), SMTP and shared
-rate-limit HMAC secret references, trusted Web URL and budget settings. Keep
-the migration job separate. Provisioning and actual invocation are live gates.
+DML role (all public-schema tables, with no DDL or ownership), numeric SMTP and
+shared rate-limit HMAC secret pins, and the trusted Web URL. SMTP STARTTLS
+and server identity verification are required. Keep the migration job separate.
 
 During maintenance stop incompatible producers and consumers before changing
 digests. Protected reads and writes require the Web revision that sends the original
@@ -274,66 +278,38 @@ CSRF token belongs to a different account. Preserve the authenticated
 `GET /api/me` identity bootstrap without an expected-account header. Deploy matching Core and Web
 revisions in the existing order and keep maintenance until both are ready.
 Preserve queued work, hashes, consumed links and session revocations.
-OFF and incompatible release changes pause the scheduler, drain executions
-and recheck quiescence. ON restores delivery only for a recorded, matching
-successful mail-aware release after dependency health and lease checks. First
-ON under maintenance allows the deployment and migration to establish
-readiness. No failed migration, candidate, or smoke may be followed by an
-unconditional mail resume.
+OFF and pre-migration checks pause the scheduler and drain executions. ON
+restores delivery only when the serving Core revision and worker UID/generation
+match the recorded release, after dependency health and lease checks. First ON
+under maintenance allows the deployment and migration to establish readiness.
 
 ### Controlled delivery before reopening
 
-Separately approve the following bounded operating check after the successful
-mail-aware deployment, with maintenance enabled and a valid lease long enough
-to finish. Confirm all preceding workflows are terminal and reserve the window
-against concurrent deployment, Terraform, renewal, OFF or manual invocation.
-Allow the autonomous expiration procedure to retain its ordinary protection.
-If the lease cannot cover the window, perform an approved renewal before the
-check begins. Do not send a manual job execution or reopen auth routes to
-establish that the real schedule works.
+Separately approve the following checks after deployment, with maintenance
+enabled, enough remaining lease time and no concurrent deployment or Terraform.
+Use the real schedule without manual job execution or Web traffic.
 
-1. Through the approved private database administration procedure in the
-   [staging runbook](gcp-staging-infrastructure.md#database-roles-and-migrations),
-   inspect only aggregate queue state: pending/claimed count, oldest due age,
-   failed/expired-lease counts and attempt/outcome categories. Confirm V14,
-   the numeric pins and compatible release. Review backlog before allowing
-   delivery to affect any previously queued recipients.
-2. With explicit separately approved recipient and database authority,
-   reserve one synthetic unverified staging account at an operator-controlled
-   address with no Google identity. If there is no existing committed eligible
-   test intent, the authorized DB operator may seed one credential-free
-   `EMAIL_VERIFICATION` intent for that synthetic user under its user lock.
-   Use the same address HMAC inputs as `AuthMailOutbox.binding` and the existing
-   pinned rate-limit key, established timestamps/deadline and initial PENDING
-   state with zero attempts. Keep keys, addresses, identifiers and any generated
-   link in protected memory/inbox; no application credentials or token hashes
-   are seeded. Preserve coalescing, eligibility and budgets. This is a
-   maintenance acceptance fixture, with no change to real accounts/removal of
-   existing queue work. If the required approval, protected access or eligible
-   fixture is unavailable, the gate remains pending.
-3. Observe actual Scheduler attempts and the matching Cloud Run execution
-   history for up to five minutes, without Web traffic. Require a triggered
-   execution on the released digest, sanitized accepted/complete outcome,
-   exactly one expected test message and a committed active verification
-   token for the synthetic account. Verify privately that the link targets the
-   trusted Web host and uses the fragment. Record only aggregate counts, age,
-   outcomes, timing and pass/fail. Empty/successful worker exits by themselves
-   cannot establish SMTP or inbox delivery. Check TLS and sender-domain
-   SPF/DKIM/DMARC with the authorized recipient/provider.
-4. With separately approved lifecycle operations, observe OFF pausing and
-   draining the actual trigger before SQL stops, then ON restoring the matching
-   release and preserved queue/session state. Measure a bounded empty-queue
-   interval while ON (startup/task CPU, memory, DB use, oldest-due latency)
-   and verify OFF stops launches. Complete the final maintenance/traffic
-   approval only after these results pass. Perform actual browser link and
-   account isolation acceptance after reopening, with rollback to maintenance
-   on failure.
+1. Use the approved [private DB administration procedure](gcp-staging-infrastructure.md#database-roles-and-migrations)
+   to confirm V14, release pins and aggregate backlog (pending, claimed,
+   failures, oldest due age).
+2. With separately approved DB and recipient authority, use one eligible
+   synthetic unverified account at an operator-controlled address. If needed,
+   seed one credential-free verification intent under its user lock using the
+   existing `AuthMailOutbox.binding` contract, numeric key pin and initial PENDING
+   state with normal deadline. Keep real accounts, existing work and budgets
+   intact. Keep keys, identifiers and links private.
+3. Observe Scheduler and the released worker for up to five minutes. Require
+   an accepted/complete outcome, the expected message and committed token.
+   Check its trusted Web fragment link privately and verify TLS and
+   SPF/DKIM/DMARC with the authorized provider. Record aggregate timing and
+   outcomes only.
+4. Verify approved OFF drains mail before SQL shutdown and ON resumes the
+   verified release with retained data. Inspect idle worker resource use and
+   confirm OFF stops launches. Reopen only after acceptance, then perform
+   browser link and account isolation checks.
 
-On failure or uncertainty retain maintenance, use approved OFF to suspend
-delivery if needed, and resolve the demonstrated problem before repeating the
-bounded check. Do not modify budgets or generate extra test mail to mask failure.
-If any gate fails, retain maintenance and roll forward or use a tested compatible
-session-aware release following [staging recovery](#staging-recovery).
+On failure or missing approval, retain maintenance and use approved OFF if
+needed. Follow [staging recovery](#staging-recovery) before repeating acceptance.
 No destructive cleanup or backup restore is part of rollout.
 
 Use only authorized test recipients for real-browser, Google, SMTP/TLS,

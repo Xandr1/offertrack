@@ -215,9 +215,6 @@ jobs:
             --scan core-api "${{ steps.deployment_images.outputs.core_image }}" "$OFFERTRACK_CONTAINER_TEMP_ROOT/trivy-staging-core.json" "${{ steps.trivy_core.outcome }}" \
             --scan ai-service "${{ steps.deployment_images.outputs.ai_image }}" "$OFFERTRACK_CONTAINER_TEMP_ROOT/trivy-staging-ai.json" "${{ steps.trivy_ai.outcome }}"
 
-      - name: Fence the mail release and drain scheduled executions
-        run: python scripts/staging/lifecycle.py deploy-pause
-
       - name: Deploy the AI candidate revision
         shell: bash
         run: |
@@ -418,17 +415,6 @@ jobs:
             --to-latest --clear-tags --quiet
           printf '%s\n' "WEB_URL=$canonical_url" "WEB_REVISION=$expected_revision" >> "$GITHUB_ENV"
 
-      - name: Align the paused auth-mail job with the scanned Core image
-        shell: bash
-        run: |
-          set -euo pipefail
-          gcloud run jobs update "$AUTH_MAIL_JOB" \
-            --project "$PROJECT_ID" \
-            --region "$REGION" \
-            --image "$CORE_IMAGE" \
-            --async \
-            --quiet
-
       - name: Mint a fresh AI ID token for staging smoke
         id: ai_smoke_token
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
@@ -462,8 +448,17 @@ jobs:
             --core-revision "$CORE_REVISION" \
             --web-revision "$WEB_REVISION"
 
-      - name: Verify the mail-aware release and resume the schedule
-        run: python scripts/staging/lifecycle.py deploy-complete
+      - name: Update and activate the verified auth-mail worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud run jobs update "$AUTH_MAIL_JOB" \
+            --project "$PROJECT_ID" \
+            --region "$REGION" \
+            --image "$CORE_IMAGE" \
+            --async \
+            --quiet
+          python scripts/staging/lifecycle.py deploy-complete
 
       - name: Report immutable deployment identifiers
         if: success()

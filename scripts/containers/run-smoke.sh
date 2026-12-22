@@ -481,11 +481,10 @@ echo "Flyway immutable history rows=$MIGRATION_ROW_COUNT first_sha256=$FIRST_HIS
 echo "Representative schema first_sha256=$FIRST_SCHEMA_SHA256 second_sha256=$SECOND_SCHEMA_SHA256."
 
 verify_auth_mail() {
-  local binding inbox_address result active_hash new_hash
+  local inbox_address result active_hash new_hash started
   local worker_log="$RUNTIME_DIR/core-api-auth-mail.raw.log"
   local mail_user="00000000-0000-0000-0000-000000000003"
   local recipient="mail-worker@e2e.invalid"
-  binding="$("$PYTHON_BIN" -c 'import hmac, hashlib; print(hmac.new(b"container-smoke-rate-limit-key-not-for-production-0123456789abcdef", b"auth-mail-address:PASSWORD_RESET:mail-worker@e2e.invalid", hashlib.sha256).hexdigest())')"
   [[ "$(postgres_psql -Atc "select count(*) from flyway_schema_history where version='14' and success;" | tr -d '\r')" == 1 ]] \
     || fail "V14 has not been successfully migrated"
   compose --profile mail up --detach mailpit
@@ -509,16 +508,21 @@ values (:'user_id', :'email', '$2a$10$0d3vyAe1FWFUcTVfYV/qlOKSFddLFo4fxOR/sP9J7W
 insert into user_auth_tokens (id,user_id,purpose,token_hash,expires_at)
 values ('00000000-0000-0000-0000-000000000004', :'user_id', 'password_reset', repeat('a',64), now()+interval '1 hour');
 SQL
-  seed_reset() {
-    postgres_psql -v ON_ERROR_STOP=1 -v user_id="$mail_user" -v binding="$binding" -v intent="$1" >/dev/null <<'SQL'
+  seed_intent() {
+    local purpose="$1" binding
+    binding="$("$PYTHON_BIN" -c 'import hmac, hashlib, sys; print(hmac.new(b"container-smoke-rate-limit-key-not-for-production-0123456789abcdef", f"auth-mail-address:{sys.argv[1]}:{sys.argv[2]}".encode(), hashlib.sha256).hexdigest())' "$purpose" "$recipient")"
+    postgres_psql -v ON_ERROR_STOP=1 -v user_id="$mail_user" -v binding="$binding" -v purpose="$purpose" -v intent="$2" >/dev/null <<'SQL'
 insert into auth_mail_outbox (id,user_id,purpose,address_binding,created_at,expires_at,due_at,state)
-values (:'intent', :'user_id', 'PASSWORD_RESET', :'binding', now(), now()+interval '1 hour', now(), 'PENDING');
+values (:'intent', :'user_id', :'purpose', :'binding', now(), now()+interval '1 hour', now(), 'PENDING');
 SQL
   }
-  seed_reset "00000000-0000-0000-0000-000000000005"
+  seed_intent PASSWORD_RESET "00000000-0000-0000-0000-000000000005"
+  seed_intent PASSWORD_CHANGED "00000000-0000-0000-0000-000000000006"
+  started=$SECONDS
   run_worker 1025
+  echo "Core auth-mail batch invocation completed in $((SECONDS - started))s."
   result="$(postgres_psql -Atc "select count(*) from auth_mail_outbox where state='COMPLETE' and attempts=1;" | tr -d '\r')"
-  [[ "$result" == 1 ]] || fail "Eligible mail was not durably completed"
+  [[ "$result" == 2 ]] || fail "Both eligible mail intents were not durably completed"
   active_hash="$(postgres_psql -Atc "select token_hash from user_auth_tokens where user_id='$mail_user' and purpose='password_reset' and consumed_at is null;" | tr -d '\r')"
   [[ "$active_hash" =~ ^[0-9a-f]{64}$ && "$active_hash" != "$(printf 'a%.0s' {1..64})" ]] || fail "Replacement reset was not activated"
   # Verify the received fragment against the activated hash entirely in memory.
@@ -536,15 +540,18 @@ base = "http://" + sys.argv[1] + "/api/v1"
 try:
     with urlopen(base + "/messages", timeout=5) as response:
         messages = json.load(response)["messages"]
-    assert len(messages) == 1
-    with urlopen(base + "/message/" + quote(messages[0]["ID"], safe=""), timeout=5) as response:
+    assert sorted(message["Subject"] for message in messages) == [
+        "Reset your OfferTrack password", "Your OfferTrack password changed"
+    ]
+    reset = next(message for message in messages if message["Subject"] == "Reset your OfferTrack password")
+    with urlopen(base + "/message/" + quote(reset["ID"], safe=""), timeout=5) as response:
         message = json.load(response)
     token = re.search(r"http://127\.0\.0\.1:13001/reset-password#token=([A-Za-z0-9_-]+)", message["Text"]).group(1)
     assert hashlib.sha256(token.encode()).hexdigest() == os.environ["EXPECTED_HASH"]
 except Exception:
     sys.exit("Mailpit delivery or active reset hash did not match")
 PY
-  seed_reset "00000000-0000-0000-0000-000000000006"
+  seed_intent PASSWORD_RESET "00000000-0000-0000-0000-000000000007"
   # The same isolated relay on a closed port simulates an SMTP connection failure.
   run_worker 1
   result="$(postgres_psql -Atc "select count(*) from auth_mail_outbox where state='PENDING' and attempts=1 and outcome='transient_or_unknown' and due_at>now();" | tr -d '\r')"
@@ -557,10 +564,10 @@ import sys
 from urllib.request import urlopen
 
 with urlopen("http://" + sys.argv[1] + "/api/v1/messages", timeout=5) as response:
-    if len(json.load(response)["messages"]) != 1:
+    if len(json.load(response)["messages"]) != 2:
         sys.exit("Unexpected message count after SMTP failure")
 PY
-  echo "Core auth-mail image passed empty queue, accepted delivery/activation and SMTP failure preservation."
+  echo "Core auth-mail image passed empty queue, batch delivery/activation and SMTP failure preservation."
 }
 
 verify_auth_mail

@@ -389,36 +389,28 @@ resource addresses, images, numeric secret versions, edge, or database.
 ### Auth-mail schedule adoption and replacement
 
 The runtime gate creates `offertrack-stg-auth-mail` and the regional schedule
-of the same name. The HTTP target is exactly the v2 Cloud Run jobs:run API for
-that job, with a POST and OAuth cloud-platform scope. The 30-second request
-deadline and zero retries limit late dispatches; the outbox handles mail retries.
+of the same name, invoking the job every minute via OAuth. The 30-second
+request deadline and zero retries limit late dispatches.
 The pinned [Google provider 7.45.0 creation code](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/cloudscheduler/resource_cloud_scheduler_job.go#L669-L711)
 creates the schedule, then separately pauses it. Terraform orders the scoped
-invoker binding after the successful pause, with a Terraform state-only
-`terraform_data.mail_initial_pause` postcondition capturing PAUSED once.
-This also fails closed if a partial create left an enabled schedule. A first
-create with the legacy
-seed digest or a pre-V14 database cannot invoke the job. Verify the invoker
-has no inherited invocation grants before provisioning, and verify PAUSED
-afterward. The schedule has `prevent_destroy` to block implicit replacement.
-If replacement is needed, reserve a separate approved maintenance window,
-disable new workflow dispatches after verified OFF, revoke the job's invoker
-binding and confirm effective revocation and execution quiescence. Only then
-approve the explicit replacement with a fresh initial-pause capture and restore
-the binding after successful pause. If first provisioning captured an enabled
-state, keep the invoker ungranted, pause and verify the schedule under the
-authorized infra process, and explicitly replace only that capture before
-granting invocation. Preserve the lifecycle metadata; run a new mail-aware deployment
-before resumption. No parallel Terraform, jobs:run, or Scheduler changes.
+invoker binding after `terraform_data.mail_initial_pause` confirms PAUSED once,
+including recovery from partial creation. Verify no inherited invocation grants
+and confirm PAUSED before first use.
 
-Retain the same owned domain inputs, external backend, immutable image pins
-and numeric secret references. Keep both deployment and lifecycle disabled
-during separately authorized preparation. First ON under maintenance can
-start the legacy healthy services and SQL while the sender stays paused.
-Successful migration on the scanned Core image, verified matching serving
-revisions and sender, staging smoke, and an unexpired lease are required before
-the release workflow enables the schedule. A matching seed image establishes
-no mail readiness. Keep maintenance until controlled delivery acceptance.
+The schedule has `prevent_destroy`. For an approved replacement, complete
+OFF, disable workflow dispatches, revoke the invoker binding and verify
+effective revocation and execution quiescence. Replace the schedule and its
+initial-pause capture before restoring the binding. If initial creation left
+the schedule enabled, keep the invoker ungranted, verify pause and replace
+the capture. Preserve lifecycle metadata and require a successful mail-aware
+deployment before resumption.
+
+Follow the [existing lifecycle upgrade procedure](#upgrading-an-already-working-lifecycle-deployment)
+with maintenance enabled, the existing backend, image digests and numeric
+secret pins. First ON can start healthy legacy services and SQL with mail
+paused. Complete deployment and controlled delivery acceptance before
+reopening. Serialize Terraform, lifecycle and deployment; avoid manual job
+invocation or Scheduler changes.
 
 GitHub authenticates without a key through provider:
 
@@ -434,8 +426,8 @@ and owner names, `refs/heads/main` as a branch, exact
 deployment worker, which depends on the separate protected `staging` authorization
 job. Other workflows, events, branches, tags, and environment subjects cannot
 authenticate through this provider. See [GitHub's OIDC claims](https://docs.github.com/en/actions/reference/security/oidc).
-GitHub cannot impersonate the infra identity. The deployer IAM binding and roles,
-and the separate lifecycle provider/identity, remain unchanged.
+GitHub cannot impersonate the infra identity. The mail-specific IAM grants are
+listed above; the separate lifecycle provider retains its own identity.
 
 To adopt this tightening, let existing deployments finish. Confirm that the
 reviewed workflow on `main` has the environment-free worker behind the protected
@@ -511,22 +503,21 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
    using [image preparation](../scripts/staging/prepare-deployment-images.sh) and
    the canonical Core URL before any candidate or migration;
 3. resolve all three digests, scan each exact registry reference, and pass the aggregate gate;
-4. invalidate the durable mail release and pause/drain the Scheduler job;
-5. create AI at zero traffic, call its IAM-authenticated health endpoint, then
+4. create AI at zero traffic, call its IAM-authenticated health endpoint, then
    promote it and check health at its deterministic URL;
-6. recheck the lease and mail quiescence, then update the migration job definition to the Core digest;
-7. execute the job once and wait for a successful result, including V14;
-8. create Core at zero traffic, resolve the dedicated health-secret version
+5. at the pre-migration lease check, pause the schedule, allow 120 seconds
+   for dispatch propagation, drain mail executions and clear the release marker;
+6. update the migration job to the Core digest and wait for a successful
+   execution, including V14;
+7. create Core at zero traffic, resolve the dedicated health-secret version
    from that revision, and require readiness plus authenticated dependency
    health without exporting the credential globally;
-9. promote Core and check readiness at its deterministic URL;
-10. retain the already-scanned Web digest built with the canonical Core URL;
-11. create Web at zero traffic, verify `/login`, then promote it;
-12. update the paused mail job to the exact scanned Core digest;
-13. run bounded staging smoke, verify the settled sender, serving revisions
-    and successful migration, then resume and confirm the schedule with a valid
-    lease. Record the release evidence in the lifecycle object and report
-    non-sensitive deployment identifiers.
+8. promote Core and check readiness at its deterministic URL;
+9. create Web from its scanned digest at zero traffic, verify `/login`, then
+   promote it;
+10. run bounded staging smoke; update the paused sender to the scanned Core
+    digest, verify the reconciled worker, and commit its release marker before
+    enabling the schedule under a valid lease.
 
 An AI failure stops before migration. A migration failure stops before Core and
 Web. Core or Web candidates receive no traffic until ready and checked, leaving
@@ -542,9 +533,11 @@ Cloud Run and moves traffic to it. For auth, use only a previously verified
 session-aware Core and compatible Web/sender revisions under the
 [auth recovery and rollback rules](auth-security-rollout.md#staging-recovery).
 Keep maintenance until the [mail delivery gate](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate)
-is satisfied. The scheduled sender remains paused on candidate, migration or
-smoke failure. A later ON under maintenance can restore infrastructure health
-but cannot resume a fenced release. For recovery, prefer the ordered,
+is satisfied. Preparation or AI failure leaves the prior verified sender
+running. A failed drain allows ON to recover the prior verified sender.
+Failure after the pre-migration fence leaves mail paused until the next
+successful rollout. If resumption fails after the marker is committed,
+ordinary ON can resume the verified worker. For recovery, prefer the ordered,
 CI-approved roll-forward workflow. If a previously verified session-aware
 rollback is necessary, keep the schedule paused, preserve V14 and queue/session
 state, verify all compatible images, and run a successful mail-aware release
@@ -565,10 +558,9 @@ manual rollback state first.
 - latest-ready revision names and resolved revision image digests; and
 - the migration job's Core image digest.
 
-After smoke, the release controller verifies the mail job's generation/identity,
-exact Core digest, dedicated identity, one-shot settings, numeric secret pins,
-matching serving Core/Web/AI revisions, and the scheduler target/state. This
-is control-plane readiness. Inbox delivery and SMTP/TLS acceptance require
+After smoke, the release controller checks successful migration, the serving
+Core revision, and the worker's immutable image, identity, one-shot settings,
+environment and numeric secret pins. Inbox delivery and SMTP/TLS acceptance require
 the separately approved [delivery check](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate).
 
 The workflow uses the pinned `google-github-actions/auth` action to mint a
@@ -689,13 +681,12 @@ The dedicated Terraform-managed bucket
 from `offertrack-staging-tfstate-2908/staging`. It contains only schema version,
 project/region, `off` / `activating` / `on` / `stopping`, UTC `activated_at`,
 `expires_at`, `updated_at`, a bounded phase name, and the owning GitHub run ID,
-attempt, and operation. The optional `mail_release` field records the three
-verified serving revision names and sender job UID/generation after a successful
-mail-aware deployment. Existing version-one metadata without this field is
-valid and represents an unverified sender. A null value fences an incomplete
-or failed release. Only the release workflow establishes the marker after its
-migration, immutable-image and smoke gates; ON may check or invalidate it.
-OFF retains it for restart and never manufactures a release. OFF has no activation lease; an interrupted OFF begun
+attempt, and operation. The optional `mail_release` field records the verified
+serving Core revision and sender job UID/generation. Earlier version-one
+metadata remains valid. Extra AI/Web revision fields are discarded on write.
+Missing or null release evidence keeps the sender paused. Deployment commits
+the marker after migration, immutable-image and smoke gates. OFF retains it
+for restart. OFF has no activation lease; an interrupted OFF begun
 without a lease retains `stopping` with null lease timestamps and is always
 eligible for OFF reconciliation. No runtime configuration, URLs with credentials, secret
 values, database contents, or tokens enter this object. GCS generation-pinned
@@ -843,10 +834,12 @@ adoption above instead.
    staging OFF. Preserve the bucket, `lifecycle.json`, runtime inputs, and state
    backend. Do not delete or reinitialize a valid lifecycle object, or add
    permissive trust rules to bridge old and new subjects.
-3. Once the updated worker claims and effective grants match, restore
+3. Keep maintenance enabled for initial mail adoption. Once the updated worker
+   claims and effective grants match, restore
    `STAGING_LIFECYCLE_ENABLED=true`. Run ordinary OFF (`initialize=false`) to
    reconcile/verify the retained state, verify scheduled checks, then run ON
-   with the desired duration. Keep deployment authorization separate as above.
+   with the desired duration. Complete the separately approved mail-aware
+   deployment and delivery acceptance.
 
 Both paths retain contents/actions read and id-token write on resource-changing
 jobs, while authorization jobs have `permissions: {}`. No new GitHub/GCP secret
@@ -1069,8 +1062,8 @@ ON verifies AI
 the **serving** revision's pinned dedicated key, and Web `/login`. Dependency
 health proves the private DB/Core-to-AI path; the GitHub runner never connects
 to the private SQL address. ON also checks the schedule and last successful
-mail release. A valid marker must match serving revisions and the settled
-sender UID/generation, runtime config, Core digest and secret pins. It resumes
+mail release. The marker must match the serving Core revision and reconciled
+sender UID/generation. It resumes
 the schedule with a valid lease, including while maintenance remains enabled.
 If mail readiness is unproved, ON keeps delivery paused and permits
 infrastructure activation under maintenance to support the first deployment
@@ -1081,12 +1074,9 @@ remains enabled, ON reports operator action through
 the existing Terraform rollout; it does not reopen auth/application traffic.
 
 OFF checks for active, pending, or cancelling migration executions before any
-runtime write, pauses the mail schedule, and checks its exact target and bounded
-retry policy. Allow an already-dispatched HTTP request to settle: poll the job
-and paginated executions until all are terminal and the execution set remains
-unchanged for 120 seconds after pause or the last observed execution change
-(480-second drain bound). Pending/running/cancelling or unobservable executions
-block shutdown. Then disable **Web → Core → AI** with service-level `MANUAL/0`.
+runtime write, pauses the mail schedule, and checks its target and retry policy.
+It allows 120 seconds for in-flight dispatches to appear, overlapping that
+wait with disabling **Web → Core → AI** using service-level `MANUAL/0`.
 Cloud Run explicitly leaves tag-only revisions active when scaling a service
 to zero, so each disabling patch also removes **all** tags (including abandoned
 `candidate` and unexpected names), dropping zero-percent tag-only entries and
@@ -1098,9 +1088,10 @@ desired or observed traffic. It permits cleanup even when the previous
 candidate left a terminal failure condition. It then verifies the zero/tag
 state while waiting the longest effective serving/tagged revision request
 deadline (currently at most 60 seconds) plus the platform's 10-second termination
-grace, rechecks migrations and the paused schedule/unchanged terminal mail
-execution set, and only then
-sets SQL `activationPolicy=NEVER`. It verifies operation completion, the NEVER
+grace. After pending SQL operations finish, it checks migrations, the paused
+schedule, and all retained mail executions (including older ones) for
+quiescence, with a six-minute drain bound. Only then does it set SQL
+`activationPolicy=NEVER`. It verifies operation completion, the NEVER
 policy, and SQL Admin state `RUNNABLE`, which means either running **or
 owner-stopped** in this API; `SUSPENDED` indicates another problem, not successful
 OFF. Finally it records `off` with no lease. See [SQL state semantics](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/instances#sqlinstancestate).
@@ -1112,7 +1103,7 @@ repeated OFF reconciles any mismatch without deleting resources. Once OFF is
 consistent, scheduled checks make only reads, including no metadata write.
 If any mail check is uncertain, report incomplete shutdown and leave running
 SQL available. A pause acknowledgement alone is insufficient. Verify the
-quiet-window behavior and late dispatches with the actual control plane before
+dispatch grace and drain behavior with the actual control plane before
 relying on it. Manual invocation and parallel changes invalidate that boundary.
 
 ### Automatic expiration and interrupted-operation recovery
@@ -1146,7 +1137,7 @@ leave the summary unavailable.
 
 Errors report the bounded phase without API bodies, credentials, or protected
 configuration. Calls have a 30-second network timeout; reconciliation
-polls every at most five seconds with explicit operation/health deadlines.
+polls normally every five seconds, or 15 seconds for mail drain, with explicit deadlines.
 After an uncertain metadata write, cleanup attempts to clear the lock using
 the last acknowledged state and generation. If storage committed the write
 without returning an acknowledgement, the newer generation blocks cleanup.
