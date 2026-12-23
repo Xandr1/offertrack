@@ -180,9 +180,10 @@ checks, and advisory-ignore configuration are unchanged.
 
 ## Maven dependency management
 
-Core uses Java 25 and Spring Boot 4.0.8 with its managed Spring Framework 7.0.9,
-Spring Security 7.0.7. Jackson uses the security patches 3.1.7 and 2.21.7;
-Tomcat uses 11.0.29 / Servlet 6.1, as described below.
+Core uses Java 25 and [Spring Boot 4.0.11](https://github.com/spring-projects/spring-boot/releases/tag/v4.0.11).
+This includes the fix for [CVE-2026-59414](https://spring.io/security/cve-2026-59414/)
+in `spring-boot-security`. The Boot BOM manages Spring Framework 7.0.12,
+Spring Security 7.0.10, Tomcat 11.0.30, Jackson 3.1.9 and Jackson 2.21.9.
 The MVC, OAuth client, Flyway, MVC test, security test, and jOOQ test dependencies
 use Boot 4's modular starters. Application JSON uses Jackson 3; Jackson annotations
 retain their upstream `com.fasterxml.jackson.annotation` package. Flyway and JJWT
@@ -196,13 +197,13 @@ annotation processor. Formatting uses Spotless 3.10.3 and google-java-format
 require google-java-format 1.30.0 or later on Java 25. Existing formatting checks
 and unused-import removal remain enabled.
 
-The previous Boot 3 security overrides have been reassessed:
+The table records the original migration from Boot 3 to Boot 4.0.8.
 
 | Previous override | Boot 4.0.8 baseline | Reason for removal |
 | --- | --- | --- |
-| Jackson BOM 2.21.5 | Jackson 3.1.5; isolated Jackson 2.21.5 | Replaced by the justified security patches for both generations below. |
+| Jackson BOM 2.21.5 | Jackson 3.1.5; isolated Jackson 2.21.5 | Both generations needed temporary security overrides. |
 | Spring Security 6.5.11 | 7.0.7 | Use the supported Boot 4 security stack. |
-| Tomcat 10.1.59 | 11.0.24 | Replaced by the justified 11.0.26 security override below. |
+| Tomcat 10.1.59 | 11.0.24 | Tomcat 11 needed a temporary security override. |
 | Logback 1.5.35 | 1.5.38 | Managed version exceeds the previous security baseline. |
 | Log4j 2.25.5 | 2.25.5 | Managed version matches the previous security baseline. |
 | Netty 4.1.137.Final | 4.2.17.Final | Boot manages the current generation; Core has no Netty runtime dependency. |
@@ -210,10 +211,11 @@ The previous Boot 3 security overrides have been reassessed:
 | PostgreSQL JDBC 42.7.13 | 42.7.13 | Managed version matches the previous security baseline. |
 | Commons Compress 1.28.0 | Testcontainers 2.0.5 resolves 1.28.0 | The previous Testcontainers 1.x vulnerable transitive version is gone. |
 
-The retained security version overrides are:
+Before merging, verify the resolved Maven dependencies, container smoke tests
+and image scans. Boot 4.0.11 supersedes these temporary security pins.
 
 - `jackson-bom.version=3.1.7` and `jackson-2-bom.version=2.21.7`. OSV and
-  Trivy flag Boot's managed patches for parser and databind denial-of-service
+  Trivy flagged the Boot 4.0.8 versions for parser and databind denial-of-service
   advisories, including `CVE-2026-89407`, `CVE-2026-89425`, `CVE-2026-68497`,
   `CVE-2026-91776`, and `CVE-2026-91777`. The upstream
   [Jackson 3.1.7](https://github.com/FasterXML/jackson/wiki/Jackson-Release-3.1.7)
@@ -221,15 +223,13 @@ The retained security version overrides are:
   releases contain the fixes. Jackson 2 remains confined to third-party use.
 - `tomcat.version=11.0.29`.
 
-The resolved OSV scan flags Boot's 11.0.24 for Critical advisories
+The OSV scan flagged Boot 4.0.8's Tomcat 11.0.24 for Critical advisories
 `GHSA-9xv2-5v5q-p794` / `CVE-2026-65905`, `GHSA-gcx9-497g-6cp6` /
 `CVE-2026-65182`, and `GHSA-h3x4-894j-xpx5` / `CVE-2026-68525`.
 [Apache's Tomcat 11 security notes](https://tomcat.apache.org/security-11.html)
 document fixes in 11.0.25; 11.0.26 also addresses the subsequent HTTP/2 regression
 `CVE-2026-86350`. Tomcat 11.0.29 fixes Critical `CVE-2026-118028`
-(`GHSA-hjgg-fgrg-v37h`). Remove each override when a supported Boot 4.0 patch
-manages at least its fixed baseline and the Maven, smoke, and scan checks pass
-without it.
+(`GHSA-hjgg-fgrg-v37h`).
 
 The Core runtime image requires Alpine's `libexpat` at `2.8.5-r0` or later.
 The original update from `2.8.4-r0` addressed the fixable HIGH `CVE-2026-93990`

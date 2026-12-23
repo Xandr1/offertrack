@@ -6,7 +6,7 @@
 	<parent>
 		<groupId>org.springframework.boot</groupId>
 		<artifactId>spring-boot-starter-parent</artifactId>
-		<version>4.0.8</version>
+		<version>4.0.11</version>
 		<relativePath /> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>com.offertrack</groupId>
@@ -30,14 +30,6 @@
 	<properties>
 		<java.version>25</java.version>
 		<jjwt.version>0.13.0</jjwt.version>
-		<!-- Fixed Jackson patches for CVE-2026-89407, CVE-2026-89425,
-		     CVE-2026-68497, CVE-2026-91776, and CVE-2026-91777.
-		     Jackson 2 remains isolated to Flyway and JJWT. -->
-		<jackson-bom.version>3.1.7</jackson-bom.version>
-		<jackson-2-bom.version>2.21.7</jackson-2-bom.version>
-		<!-- Boot 4.0.8 manages 11.0.24, affected by CVE-2026-65905, CVE-2026-65182,
-		     and CVE-2026-68525. Keep the Servlet 6.1 stack on the fixed 11.0.x patch. -->
-		<tomcat.version>11.0.29</tomcat.version>
 		<database.url>jdbc:postgresql://localhost:5432/offertrack</database.url>
 		<database.username>offertrack</database.username>
 		<database.password>offertrack</database.password>
