@@ -217,6 +217,12 @@ jobs:
           distribution: temurin
           java-version: 25
           cache: maven
+          # Share clean/package plugins with staging separately from the Backend test cache.
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            scripts/containers/build-images.sh
 
       - name: Setup Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
