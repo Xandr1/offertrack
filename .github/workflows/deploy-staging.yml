@@ -92,6 +92,12 @@ jobs:
           distribution: temurin
           java-version: 25
           cache: maven
+          # Keep these inputs in sync with the container-smoke job in ci.yml.
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            scripts/containers/build-images.sh
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v3.6.1
