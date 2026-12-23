@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PACKAGE_MANAGER = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))[
@@ -438,7 +439,11 @@ class ImageContractTest(unittest.TestCase):
     def test_core_uses_boot_4_managed_security_dependencies(self) -> None:
         pom = read("apps/core-api/pom.xml")
 
-        self.assertIn("<version>4.0.8</version>", pom)
+        parent = ElementTree.fromstring(pom).find("{*}parent")
+        self.assertIsNotNone(parent)
+        self.assertEqual("org.springframework.boot", parent.findtext("{*}groupId"))
+        self.assertEqual("spring-boot-starter-parent", parent.findtext("{*}artifactId"))
+        self.assertEqual("4.0.11", parent.findtext("{*}version"))
         for starter in (
             "webmvc",
             "security-oauth2-client",
@@ -450,10 +455,14 @@ class ImageContractTest(unittest.TestCase):
             self.assertIn(
                 f"<artifactId>spring-boot-starter-{starter}</artifactId>", pom
             )
-        self.assertIn("<tomcat.version>11.0.29</tomcat.version>", pom)
-        self.assertIn("<jackson-bom.version>3.1.7</jackson-bom.version>", pom)
-        self.assertIn("<jackson-2-bom.version>2.21.7</jackson-2-bom.version>", pom)
-        for override in ("spring-framework", "spring-security", "netty"):
+        for override in (
+            "spring-framework",
+            "spring-security",
+            "netty",
+            "tomcat",
+            "jackson-bom",
+            "jackson-2-bom",
+        ):
             self.assertNotIn(f"<{override}.version>", pom)
         self.assertNotIn("spring-boot-starter-classic", pom)
         self.assertNotIn("spring-boot-properties-migrator", pom)
