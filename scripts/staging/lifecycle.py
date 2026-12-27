@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import json
 import os
 import re
 import sys
@@ -35,6 +37,9 @@ MAIL_URL = RUN + SCHEDULE_NAME
 SCHEDULE_URL = "https://cloudscheduler.googleapis.com/v1/" + SCHEDULE_NAME
 MAIL_INVOKER = f"offertrack-stg-mail-invoker@{PROJECT}.iam.gserviceaccount.com"
 MAIL_DISPATCH_GRACE_SECONDS = 120
+SQL_PENDING_SECONDS = 1200
+SQL_ACTIVATION_SECONDS = 1200
+RUN_OPERATION = rf"projects/(?:{PROJECT}|{NUMBER})/locations/{REGION}/operations/([a-zA-Z0-9_-]{{1,128}})"
 SQL_API = f"https://sqladmin.googleapis.com/v1/projects/{PROJECT}"
 SERVICES = ("ai", "core", "web")
 REVISION_MAX_INSTANCES = 2
@@ -82,12 +87,27 @@ def validate_state(state, now=None):
         "version", "project", "region", "state", "expires_at", "activated_at",
         "updated_at", "phase", "lock",
     }
-    require(isinstance(state, dict) and set(state) in (fields, fields | {"mail_release"}),
+    optional = {"mail_release", "run_writes", "drain_seconds", "drain_until"}
+    require(isinstance(state, dict) and fields <= set(state) <= fields | optional,
             "Lifecycle state is missing or malformed; use the documented recovery procedure")
     require(type(state["version"]) is int and state["version"] == 1 and state["project"] == PROJECT and state["region"] == REGION,
             "Lifecycle state targets an unexpected environment")
     require(state["state"] in STATES and state["phase"] in PHASES, "Invalid lifecycle state or phase")
     instant(state["updated_at"])
+    writes = state.get("run_writes", {})
+    require(isinstance(writes, dict) and set(writes) <= set(SERVICES), "Invalid outstanding services")
+    for write in writes.values():
+        require(isinstance(write, dict) and set(write) == {"operation", "generation", "invariant", "enabled", "scaling", "failed"}
+                and (write["operation"] is None or re.fullmatch(RUN_OPERATION, write["operation"]))
+                and re.fullmatch(r"[1-9]\d*", write["generation"])
+                and re.fullmatch(r"[0-9a-f]{64}", write["invariant"])
+                and type(write["enabled"]) is bool and type(write["failed"]) is bool and isinstance(write["scaling"], dict)
+                and set(write["scaling"]) <= {"scalingMode", "minInstanceCount", "maxInstanceCount", "manualInstanceCount"},
+                "Invalid pending Cloud Run write")
+    require(type(state.get("drain_seconds", 0)) is int and 0 <= state.get("drain_seconds", 0) <= 3610,
+            "Invalid shutdown drain duration")
+    if state.get("drain_until") is not None:
+        instant(state["drain_until"])
     if now is not None:
         require(instant(state["updated_at"]) <= now + timedelta(seconds=30), "Lifecycle update timestamp is in the future")
     if state["state"] == "off" or (state["state"] == "stopping" and state["expires_at"] is None):
@@ -168,13 +188,20 @@ class Lifecycle:
         self.maintenance = None
         self.mail_status = None
         self.lock_release_failed = False
+        self.deadline = monotonic() + 37 * 60
+
+    def budget(self, seconds=0):
+        require(self.monotonic() + seconds < self.deadline,
+                "Workflow time budget exhausted; cleanup reserved, rerun to reconcile")
 
     def api(self, method, url, body=None):
+        self.budget()
         return self.http.request(method, url, token=self.token, body=body)
 
     def poll(self, check, seconds, description, *, interval=5):
-        deadline = self.monotonic() + seconds
+        deadline = min(self.monotonic() + seconds, self.deadline)
         while True:
+            self.budget()
             value = check()
             if value:
                 return value
@@ -238,6 +265,8 @@ class Lifecycle:
         value = self.api("GET", self.service_url(service))
         require(value.get("name") == f"{PARENT}/services/offertrack-stg-{service}" and not value.get("deleteTime"),
                 "Unexpected or deleted Cloud Run resource")
+        require(value.get("template", {}).get("serviceAccount") == f"offertrack-stg-{service}@{PROJECT}.iam.gserviceaccount.com",
+                "Unexpected Cloud Run service identity")
         return value
 
     def revision(self, service, name):
@@ -247,13 +276,18 @@ class Lifecycle:
         if re.fullmatch(service_name + r"-[a-z0-9-]+", name):
             name = prefix + name
         require(bool(re.fullmatch(re.escape(prefix + service_name) + r"-[a-z0-9-]+", name)), "Unexpected Cloud Run revision identity")
-        return self.api("GET", RUN + name)
+        value = self.api("GET", RUN + name)
+        require(value.get("name") == name and not value.get("deleteTime"), "Unexpected Cloud Run revision")
+        return value
 
     def settled(self, service, allow_failed=False):
         value = self.service(service)
-        if value.get("reconciling") or str(value.get("generation")) != str(value.get("observedGeneration")):
+        if (value.get("reconciling") or not re.fullmatch(r"[1-9]\d*", str(value.get("generation")))
+                or str(value["generation"]) != str(value.get("observedGeneration"))):
             return None
-        require(allow_failed or value.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED", "Cloud Run reconciliation failed; inspect GCP and rerun to reconcile")
+        status = value.get("terminalCondition", {}).get("state")
+        require(status == "CONDITION_SUCCEEDED" or (allow_failed and status == "CONDITION_FAILED"),
+                "Cloud Run reconciliation failed; inspect GCP and rerun to reconcile")
         return value
 
     def sql(self):
@@ -289,8 +323,8 @@ class Lifecycle:
     def no_migrations(self):
         url = RUN + PARENT + f"/jobs/{JOB}"
         job = self.api("GET", url)
-        require(job.get("name") == f"{PARENT}/jobs/{JOB}", "Unexpected migration job")
-        require(self.executions_idle(url), "Active or pending migration execution prevents lifecycle changes; wait for it to finish")
+        require(job.get("name") == f"{PARENT}/jobs/{JOB}" and not job.get("deleteTime"), "Unexpected migration job")
+        require(self.job_idle(url, job), "Active, pending or uncertain migration prevents lifecycle changes; wait for it to finish")
 
     def retry_mail_read(self, url):
         # A failed status read is inconclusive. Validate the returned resource separately.
@@ -341,14 +375,21 @@ class Lifecycle:
         self.set_mail_schedule(schedule, False)
         # Acknowledge the pause even if the configured target or retry policy drifted.
         self.check_schedule(schedule)
+        paused = self.schedule()
+        require(paused["state"] == "PAUSED", "Mail pause was not observed")
+        self.check_schedule(paused)
 
     def pause_mail_after_failure(self):
         # SQL stays available on these failure paths. Draining is required before
         # migration and shutdown, not to suspend a potentially stale release.
+        deadline = self.deadline
         try:
+            self.deadline = max(deadline, self.monotonic() + 65)
             self.set_mail_schedule(self.schedule(), False)
         except (Exception, KeyboardInterrupt):
             print("staging-lifecycle: mail pause could not be confirmed; reconcile before shutdown", file=sys.stderr)
+        finally:
+            self.deadline = deadline
 
     def mail_job(self, *, retry_read=False):
         job = self.retry_mail_read(MAIL_URL) if retry_read else self.api("GET", MAIL_URL)
@@ -359,24 +400,25 @@ class Lifecycle:
         schedule = self.schedule()
         require(schedule["state"] == "PAUSED", "Mail schedule is enabled; SQL must remain available")
         self.check_schedule(schedule)
-        job = self.mail_job()
+        return self.job_idle(MAIL_URL, self.mail_job())
+
+    def job_idle(self, url, job):
         latest = job.get("latestCreatedExecution", {})
         count = job.get("executionCount", 0)
         require(type(count) is int and count >= 0 and isinstance(latest, dict),
-                "Mail execution accounting is malformed")
+                "Job execution accounting is malformed")
         # A dispatch can appear in the job before the execution list.
-        if job.get("reconciling") or (count and not latest) or (
+        if not self.job_ready(job) or (count and not latest) or (
                 latest and (not latest.get("name") or not latest.get("completionTime")
                             or latest.get("completionStatus") not in {"EXECUTION_SUCCEEDED", "EXECUTION_FAILED", "EXECUTION_CANCELLED"})):
             return False
         # A newer execution may finish before an older one. Check all retained
         # executions, but fetch only status fields and stop at the first unfinished one.
-        if not self.executions_idle(MAIL_URL):
+        if not self.executions_idle(url):
             return False
         # Detect a new dispatch during the paginated read without retaining history.
-        after = self.mail_job()
-        return (not after.get("reconciling") and after.get("executionCount", 0) == count
-                and after.get("latestCreatedExecution", {}) == latest)
+        after = self.api("GET", url)
+        return after == job
 
     def wait_jobs_idle(self):
         def idle():
@@ -387,7 +429,7 @@ class Lifecycle:
 
     @staticmethod
     def job_ready(job):
-        return (not job.get("reconciling") and str(job.get("generation")) == str(job.get("observedGeneration"))
+        return (not job.get("reconciling") and bool(job.get("generation")) and str(job["generation"]) == str(job.get("observedGeneration"))
                 and job.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED")
 
     @staticmethod
@@ -421,6 +463,7 @@ class Lifecycle:
         self.no_migrations()
         self.phase = "mail-pause"
         self.pause_mail()
+        self.budget(MAIL_DISPATCH_GRACE_SECONDS)
         self.pause(MAIL_DISPATCH_GRACE_SECONDS)
         self.wait_jobs_idle()
         self.require_active_lease(minutes=20)
@@ -515,7 +558,7 @@ class Lifecycle:
         def complete():
             return all(operation.get("status") == "DONE" for operation in self.pages(
                 SQL_API + "/operations?" + urlencode({"instance": SQL, "maxResults": 100}), "items"))
-        self.poll(complete, 600, "pending Cloud SQL operations")
+        self.poll(complete, SQL_PENDING_SECONDS, "pending Cloud SQL operations")
 
     def set_sql(self, policy):
         self.wait_sql_operations()
@@ -523,6 +566,8 @@ class Lifecycle:
             # OFF has already paused the trigger and allowed the dispatch grace.
             # Confirm quiescence after pending SQL operations, before stopping SQL.
             self.wait_jobs_idle()
+            self.verify_disabled()
+            self.no_migrations()
         value = self.sql()
         if value["settings"]["activationPolicy"] != policy:
             operation = self.api("PATCH", SQL_API + f"/instances/{SQL}", {"settings": {
@@ -536,7 +581,7 @@ class Lifecycle:
                     return False
                 require(not result.get("error"), "Cloud SQL activation operation failed; inspect GCP and rerun")
                 return True
-            self.poll(done, 600, "Cloud SQL activation operation")
+            self.poll(done, SQL_ACTIVATION_SECONDS, "Cloud SQL activation operation")
         self.wait_sql_operations()
         def ready():
             current = self.sql()
@@ -558,7 +603,8 @@ class Lifecycle:
     @staticmethod
     def disabled(value):
         scaling = value.get("scaling", {})
-        return (scaling.get("scalingMode") == "MANUAL" and scaling.get("manualInstanceCount", 0) == 0
+        count = scaling.get("manualInstanceCount", 0)
+        return (scaling.get("scalingMode") == "MANUAL" and type(count) is int and count == 0
                 and not any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in value.get(key, [])))
 
     @staticmethod
@@ -585,14 +631,101 @@ class Lifecycle:
         return (type(maximum) is int and maximum >= REVISION_MAX_INSTANCES
                 and auto_limits == {**manual_limits, "maxInstanceCount": maximum})
 
+    @classmethod
+    def invariant(cls, value):
+        # Persist only a digest, never the template/environment. Tags may disappear,
+        # but neither desired targets nor the actual serving split may change.
+        observed = {}
+        for key in ("traffic", "trafficStatuses"):
+            for item in value.get(key, []):
+                percent = item.get("percent", 0)
+                require(type(percent) is int and 0 <= percent <= 100, "Invalid Cloud Run traffic percentage")
+        for item in value.get("trafficStatuses", []):
+            if item.get("percent", 0) > 0:
+                revision = item["revision"].rsplit("/", 1)[-1]
+                observed[revision] = observed.get(revision, 0) + item["percent"]
+        distribution = cls.distribution(value)
+        require(sum(observed.values()) == sum(t["percent"] for t in distribution) == 100,
+                "Cloud Run traffic distribution is invalid")
+        return hashlib.sha256(json.dumps([value["template"], value.get("latestCreatedRevision"), distribution, observed],
+                                         sort_keys=True).encode()).hexdigest()
+
+    def record_write(self, service, write):
+        if self.locked:
+            writes = dict(self.state.get("run_writes", {}))
+            if write:
+                writes[service] = write
+            else:
+                writes.pop(service, None)
+            self.save(run_writes=writes)
+
+    def finish_write(self, service, write, acknowledgement=None):
+        name = write["operation"]
+        operation_id = re.fullmatch(RUN_OPERATION, name)[1]
+        context = f"service={service} operation={operation_id}"
+        print(f"staging-lifecycle: phase={self.phase} {context}", flush=True)
+
+        def complete(result):
+            require(result.get("name") == name and type(result.get("done", False)) is bool,
+                    f"Malformed Cloud Run operation {context}")
+            if "error" in result:
+                code = result["error"].get("code")
+                if result.get("done") is True:
+                    # A terminal error allows a subsequent, independently verified
+                    # repair. Visible fields alone cannot acknowledge this write.
+                    self.record_write(service, dict(write, operation=None))
+                raise Failure(f"Cloud Run update failed {context} code={code if type(code) is int else 'unknown'}")
+            return result.get("done", False)
+
+        if not acknowledgement or not complete(acknowledgement):
+            self.poll(lambda: complete(self.api("GET", RUN + name)), 300, f"Cloud Run operation {context}")
+
+        def applied():
+            after = self.settled(service, allow_failed=not write["enabled"] and write["failed"])
+            if not after or int(after["generation"]) < int(write["generation"]):
+                return False
+            require(self.invariant(after) == write["invariant"],
+                    f"Cloud Run template/image or traffic distribution changed unexpectedly {context}")
+            scaling = after.get("scaling", {})
+            require(self.scaling_limits_match(write["scaling"], scaling, write["enabled"]),
+                    f"Cloud Run scaling limits changed unexpectedly {context}")
+            if write["enabled"]:
+                return (scaling.get("scalingMode", "AUTOMATIC") == "AUTOMATIC"
+                        and scaling.get("manualInstanceCount") is None
+                        and not any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in after.get(key, [])))
+            return self.disabled(after)
+
+        self.poll(applied, 300, f"Cloud Run scaling/tag propagation {context}")
+        self.record_write(service, None)
+
     def scale(self, service, enabled):
-        before = self.poll(lambda: self.settled(service, allow_failed=True), 300, "Cloud Run reconciliation")
+        pending = (self.state or {}).get("run_writes", {}).get(service)
+        if pending and pending["operation"]:
+            self.finish_write(service, pending)
+            pending = None
+        if enabled:
+            before = self.poll(lambda: self.settled(service, allow_failed=True), 300, "Cloud Run reconciliation")
+        else:
+            before = self.settled(service, allow_failed=True)
+            require(before, f"service={service} is still reconciling; skipped conflicting shutdown write")
+        invariant = self.invariant(before)
+        if not enabled and self.locked:
+            duration = self.drain_duration(service, before)
+            # Remember the longest timeout before removing any tags. A retry
+            # cannot reconstruct a dropped candidate from current traffic.
+            if duration > self.state.get("drain_seconds", 0) or not self.disabled(before):
+                self.save(drain_seconds=max(duration, self.state.get("drain_seconds", 0)), drain_until=None)
+        if pending:
+            require(invariant == pending["invariant"], "Unacknowledged update changed template/image or routing")
         scaling = before.get("scaling", {})
+        if pending:
+            require(self.scaling_limits_match(pending["scaling"], scaling, pending["enabled"]),
+                    "Unacknowledged update changed scaling limits")
         desired = "AUTOMATIC" if enabled else "MANUAL"
         tags = any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in before.get(key, []))
         require(not enabled or not tags, "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
         manual_count = None if enabled else 0
-        if (scaling.get("scalingMode", "AUTOMATIC") != desired
+        if (pending or scaling.get("scalingMode", "AUTOMATIC") != desired
                 or (enabled and scaling.get("manualInstanceCount") is not None)
                 or (not enabled and (tags or scaling.get("manualInstanceCount", 0) != 0))):
             body = {"name": before["name"], "etag": before["etag"], "scaling": {
@@ -604,28 +737,46 @@ class Lifecycle:
             if not enabled and tags:
                 body["traffic"] = self.distribution(before)
                 mask += ",traffic"
-            self.api("PATCH", self.service_url(service) + "?" + urlencode({"updateMask": mask}), body)
-        def applied():
-            after = self.settled(service, allow_failed=not enabled)
-            if not after:
-                return False
-            require(after.get("template") == before.get("template") and self.distribution(after) == self.distribution(before),
-                    "Cloud Run template/image or traffic distribution changed unexpectedly; operator reconciliation required")
-            require(self.scaling_limits_match(scaling, after.get("scaling", {}), enabled),
-                    "Cloud Run scaling limits changed unexpectedly")
-            return (after.get("scaling", {}).get("scalingMode", "AUTOMATIC") == "AUTOMATIC"
-                    and after.get("scaling", {}).get("manualInstanceCount") is None) if enabled else self.disabled(after)
-        self.poll(applied, 300, "Cloud Run scaling/tag propagation")
+            require(body["etag"], "Missing Cloud Run etag")
+            # A repair after a lost acknowledgement may be an idempotent update.
+            # Require a fresh successful operation even in that case.
+            unchanged = self.disabled(before) if not enabled else (
+                scaling.get("scalingMode", "AUTOMATIC") == "AUTOMATIC" and scaling.get("manualInstanceCount") is None)
+            write = dict(operation=None, generation=str(int(before["generation"]) + int(not unchanged)), invariant=invariant,
+                         scaling=scaling, enabled=enabled,
+                         failed=before.get("terminalCondition", {}).get("state") == "CONDITION_FAILED")
+            self.record_write(service, write)
+            try:
+                result = self.api("PATCH", self.service_url(service) + "?" + urlencode({"updateMask": mask}), body)
+                name = result.get("name")
+                require(isinstance(name, str) and re.fullmatch(RUN_OPERATION, name),
+                        f"Invalid Cloud Run operation acknowledgement service={service}")
+                write = dict(write, operation=name)
+                self.record_write(service, write)
+                self.finish_write(service, write, result)
+            except (Failure, KeyboardInterrupt):
+                # Never resend in this attempt. Even on Ctrl-C try to observe
+                # the outcome; the next owner resumes from durable intent.
+                try:
+                    self.service(service)
+                except Failure:
+                    pass
+                raise
+        elif enabled:
+            require(before.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED",
+                    "Cloud Run reconciliation failed; inspect GCP and rerun to reconcile")
 
-    def preflight(self):
+    def environment(self):
         project = self.api("GET", f"https://cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}")
         require(project.get("projectId") == PROJECT and project.get("projectNumber") == NUMBER
                 and project.get("lifecycleState") == "ACTIVE", "Unexpected GCP project")
         self.sql()
+
+    def preflight(self):
+        self.environment()
         services = {name: self.poll(lambda name=name: self.settled(name, allow_failed=True), 300, "Cloud Run reconciliation") for name in SERVICES}
         for name, value in services.items():
             template = value.get("template", {})
-            require(template.get("serviceAccount") == f"offertrack-stg-{name}@{PROJECT}.iam.gserviceaccount.com", "Unexpected Cloud Run service identity")
             containers = template.get("containers", [])
             component = {"ai": "ai-service", "core": "core-api", "web": "web"}[name]
             require(len(containers) == 1 and re.fullmatch(
@@ -663,10 +814,16 @@ class Lifecycle:
                 and bool(re.fullmatch(r"[1-9][0-9]*", pin.get("version", ""))), "Core dependency-health secret pin is invalid")
         return pin["version"]
 
-    def verify_off(self):
+    def verify_disabled(self):
+        require(not self.state.get("run_writes"), "Cloud Run writes still need reconciliation")
         for name in SERVICES:
-            value = self.poll(lambda name=name: self.settled(name, allow_failed=True), 300, "disabled Cloud Run reconciliation")
-            require(self.disabled(value), "OFF state is inconsistent: Cloud Run is enabled or still tagged; run Staging OFF")
+            value = self.settled(name, allow_failed=True)
+            require(value and self.disabled(value), "OFF state is inconsistent: Cloud Run is enabled or still tagged; run Staging OFF")
+
+    def verify_off(self):
+        self.environment()
+        self.verify_disabled()
+        self.no_migrations()
         self.wait_sql_operations()
         sql = self.sql()
         require(sql["state"] == "RUNNABLE" and sql["settings"]["activationPolicy"] == "NEVER", "OFF state is inconsistent: Cloud SQL is not owner-stopped; run Staging OFF")
@@ -682,11 +839,13 @@ class Lifecycle:
     def active(self, minutes=0):
         self.require_active_lease(minutes)
         self.verify_active_runtime()
+        self.require_active_lease(minutes)
 
     def verify_active_runtime(self):
+        require(not self.state.get("run_writes"), "Cloud Run writes still need reconciliation")
+        self.wait_sql_operations()
         sql = self.sql()
         require(sql["state"] == "RUNNABLE" and sql["settings"]["activationPolicy"] == "ALWAYS", "Cloud SQL is not running; run Staging ON to reconcile")
-        self.wait_sql_operations()
         services = {}
         for name in SERVICES:
             value = self.poll(lambda name=name: self.settled(name), 300, "serving Cloud Run reconciliation")
@@ -769,10 +928,11 @@ class Lifecycle:
             current = self.now()
             if self.state["state"] == "off" or self.state["expires_at"] is None or renew:
                 self.phase_start("lease")
-                self.save(state="activating", activated_at=stamp(current), expires_at=stamp(current + timedelta(hours=hours)))
+                self.save(state="activating", activated_at=stamp(current), expires_at=stamp(current + timedelta(hours=hours)),
+                          drain_until=None)
             else:
                 require(instant(self.state["expires_at"]) > current, "Activation lease expired; run OFF or explicitly renew with Staging ON")
-                self.save(state="activating")
+                self.save(state="activating", drain_until=None)
             self.phase_start("sql-start")
             self.set_sql("ALWAYS")
             for name in SERVICES:
@@ -798,52 +958,62 @@ class Lifecycle:
             self.pause_mail_after_failure()
             raise
 
-    def off(self):
-        services = self.preflight()
+    def shutdown_resources(self):
+        self.environment()
+        for name in SERVICES:
+            self.service(name)  # Exact identity only. A busy service cannot veto its peers.
+        self.mail_job()
         self.no_migrations()
-        # Existing revisions can have an older request timeout than the latest
-        # template. Include every serving/tagged revision in the drain bound.
-        drain_seconds = 0
-        for name, value in services.items():
-            revisions = {item.get("revision") for item in value.get("trafficStatuses", [])
-                         if item.get("percent", 0) > 0 or item.get("tag")}
-            require(bool(revisions), "Cloud Run reported no traffic revisions; shutdown requires operator reconciliation")
-            for revision in revisions:
-                timeout = self.revision(name, revision).get("timeout", "")
-                require(bool(re.fullmatch(r"[1-9][0-9]*s", timeout)) and int(timeout[:-1]) <= 3600,
-                        "Cloud Run revision request timeout is invalid")
-                drain_seconds = max(drain_seconds, int(timeout[:-1]) + 10)
-        # Preserve any existing activation lease through failures. OFF/bootstrap
-        # never invents one; an interrupted shutdown always resumes regardless
-        # of expiration, and a later first ON can establish its normal lease.
+
+    def drain_duration(self, name, value):
+        revisions = {item.get("revision") for item in value.get("trafficStatuses", [])
+                     if item.get("percent", 0) > 0 or item.get("tag")}
+        require(bool(revisions), "Cloud Run reported no traffic revisions; shutdown requires operator reconciliation")
+        # Also cover a newly desired tag not yet reflected in trafficStatuses.
+        for item in value.get("traffic", []):
+            if item.get("tag"):
+                revisions.add(item.get("revision") or value.get("latestReadyRevision"))
+        seconds = 0
+        for revision in revisions:
+            timeout = self.revision(name, revision).get("timeout", "")
+            require(bool(re.fullmatch(r"[1-9][0-9]*s", timeout)) and int(timeout[:-1]) <= 3600,
+                    "Cloud Run revision request timeout is invalid")
+            seconds = max(seconds, int(timeout[:-1]) + 10)
+        return seconds
+
+    def off(self):
+        self.shutdown_resources()
         self.phase = "mail-pause"
         self.save(state="stopping", phase=self.phase)
         self.pause_mail()
         mail_dispatch_deadline = self.monotonic() + MAIL_DISPATCH_GRACE_SECONDS
+        failures = {}
         for name in reversed(SERVICES):
             self.phase_start("disable-" + name)
-            self.scale(name, False)
+            self.no_migrations()
+            try:
+                self.scale(name, False)
+            except Failure as error:
+                failures[self.phase] = str(error)
+        if failures:
+            self.phase_start(next(iter(failures)))
+            raise Failure(" | ".join(f"{phase}: {detail}" for phase, detail in failures.items()))
         self.phase_start("drain")
-        # Wait the longest effective request deadline plus the platform's 10s
-        # termination grace, verifying zero/tags each poll.
-        deadline = self.monotonic() + drain_seconds
+        if not self.state.get("drain_until"):
+            self.save(drain_until=stamp(self.now() + timedelta(seconds=self.state["drain_seconds"] + 1)))
+        # Persist the deadline so even a 3600s revision can drain across attempts.
+        remaining = (instant(self.state["drain_until"]) - self.now()).total_seconds()
+        deadline = max(mail_dispatch_deadline, self.monotonic() + remaining)
+
         def drained():
-            for name in SERVICES:
-                value = self.settled(name, allow_failed=True)
-                require(value is not None and self.disabled(value), "Service changed while draining; SQL remains running")
+            self.verify_disabled()
             return self.monotonic() >= deadline
-        self.poll(drained, drain_seconds + 5, "in-flight request drain")
-        # Overlap the dispatch allowance with the existing HTTP drain and only
-        # wait for the remaining time. No execution-history scans during the grace.
-        remaining = mail_dispatch_deadline - self.monotonic()
-        if remaining > 0:
-            self.pause(remaining)
-            drained()
+        self.poll(drained, max(remaining, MAIL_DISPATCH_GRACE_SECONDS) + 5, "in-flight request drain")
         self.phase_start("sql-stop")
         self.set_sql("NEVER")
         self.phase_start("verify-off")
         self.verify_off()
-        self.save(state="off", activated_at=None, expires_at=None, phase="ready")
+        self.save(state="off", activated_at=None, expires_at=None, phase="ready", drain_seconds=0, drain_until=None)
 
     def expire_locked(self):
         state = self.state["state"]
@@ -854,14 +1024,21 @@ class Lifecycle:
         if state != "stopping":
             expiry = instant(self.state["expires_at"])
             if expiry > self.now():
-                self.preflight()
-                if expiry > self.now():
-                    require(state == "on", "Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
-                    services = self.verify_active_runtime()
+                deadline = self.deadline
+                self.deadline = min(deadline, self.monotonic() + (expiry - self.now()).total_seconds())
+                try:
+                    self.preflight()
                     if expiry > self.now():
+                        require(state == "on", "Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
+                        services = self.verify_active_runtime()
                         self.verify_mail_active(services["core"])
                     if expiry > self.now():
                         return "unexpired"
+                except Failure:
+                    if expiry > self.now():
+                        raise
+                finally:
+                    self.deadline = deadline
         self.off()
         return "off"
 
@@ -875,19 +1052,23 @@ class Lifecycle:
                 self.store.read()
             except MissingState:
                 # Creating only metadata does not assert the resources are OFF.
-                self.preflight()
-                self.no_migrations()
+                self.shutdown_resources()
                 self.store.write({"version": 1, "project": PROJECT, "region": REGION, "state": "stopping",
                                   "activated_at": None, "expires_at": None,
                                   "updated_at": stamp(self.now()), "phase": "validate", "lock": None}, "0")
-        if operation == "expire":
+        if operation in {"off", "expire"}:
             self.state, self.generation = self.store.read()
             self.verified_expiry = self.state["expires_at"]
             if self.state["state"] == "off" and self.state["lock"] is None:
                 self.phase = "verify-off"
-                self.verify_off()
-                print("staging-lifecycle: state=off; no changes")
-                return "off"
+                try:
+                    self.verify_off()
+                except Failure:
+                    if operation == "expire":
+                        raise
+                else:
+                    print("staging-lifecycle: state=off; no changes")
+                    return "off"
         self.acquire(operation)
         operation_failed = True
         try:
@@ -964,6 +1145,8 @@ def main():
                 "Lifecycle automation requires the trusted repository and main branch")
         require(all(re.fullmatch(r"[1-9][0-9]*", value) for value in owner.values()), "A GitHub workflow run/attempt is required")
         lifecycle = Lifecycle(Http(), access_token(), os.environ.get("STAGING_BASE_DOMAIN", ""), owner)
+        if "STAGING_DEADLINE" in os.environ:
+            lifecycle.deadline = time.monotonic() + int(os.environ["STAGING_DEADLINE"]) - time.time()
         if args.operation == "deploy-acquire":
             lifecycle.acquire("deploy")
             try:

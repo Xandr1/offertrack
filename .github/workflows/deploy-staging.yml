@@ -47,6 +47,9 @@ jobs:
       id-token: write
 
     steps:
+      - name: Reserve three minutes for cleanup within the 60-minute job
+        run: echo "STAGING_DEADLINE=$(($(date +%s) + 57 * 60))" >> "$GITHUB_ENV"
+
       - name: Checkout the CI-approved commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

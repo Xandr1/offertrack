@@ -121,6 +121,20 @@ resource "google_project_iam_custom_role" "lifecycle_run" {
   permissions = ["run.services.get", "run.services.update", "run.revisions.get"]
 }
 
+# Operation names are children of the location, outside service IAM policies.
+resource "google_project_iam_custom_role" "lifecycle_operation" {
+  project     = var.project_id
+  role_id     = "offertrackStgLifecycleOperation"
+  title       = "OfferTrack staging Cloud Run operation status"
+  permissions = ["run.operations.get"]
+}
+
+resource "google_project_iam_member" "lifecycle_operation" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.lifecycle_operation.name
+  member  = "serviceAccount:${google_service_account.staging["lifecycle"].email}"
+}
+
 resource "google_cloud_run_v2_service_iam_member" "lifecycle_run" {
   for_each = var.enable_cloud_run_runtime ? {
     ai   = google_cloud_run_v2_service.ai[0].name

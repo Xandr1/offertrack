@@ -126,8 +126,11 @@ class FakeHttp(cloud.Http):
                              "timeout": "110s", "vpcAccess": {"egress": "PRIVATE_RANGES_ONLY"},
                              "containers": [{"image": core["image"], "env": env}]}}}
         self.migration_job = {"name": f"{lc.PARENT}/jobs/{lc.JOB}",
+                              "generation": "1", "observedGeneration": "1",
+                              "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
                               "template": {"template": {"containers": [{"image": core["image"]}]}},
                               "latestCreatedExecution": {"completionStatus": "EXECUTION_SUCCEEDED",
+                                                         "name": f"{lc.PARENT}/jobs/{lc.JOB}/executions/latest",
                                                          "completionTime": lc.stamp(NOW)}}
         self.failure = None
         self.operation_error = False
@@ -140,6 +143,8 @@ class FakeHttp(cloud.Http):
         self.return_cleared_count = False
         self.run_patch_pending = False
         self.run_patch_failed = False
+        self.operations = {}
+        self.sql_polls = 0
 
     def request(self, method, url, *, token=None, body=None, headers=None, json_response=True):
         self.calls.append((method, url, copy.deepcopy(body)))
@@ -169,6 +174,9 @@ class FakeHttp(cloud.Http):
             return {"projectId": lc.PROJECT, "projectNumber": lc.NUMBER, "lifecycleState": "ACTIVE"}
         if parts.netloc == "sqladmin.googleapis.com":
             if "/operations/" in parts.path:
+                if self.sql_polls:
+                    self.sql_polls -= 1
+                    return {"status": "RUNNING"}
                 return {"status": "DONE", **({"error": {"errors": [{"message": SENTINEL}]}} if self.operation_error else {})}
             if parts.path.endswith("/operations"):
                 pending = self.pending_operations > 0
@@ -182,6 +190,9 @@ class FakeHttp(cloud.Http):
                 return {"name": "sql-operation-1"}
             return copy.deepcopy(self.sql)
         if parts.netloc == "run.googleapis.com":
+            if "/operations/" in parts.path:
+                assert method == "GET"
+                return copy.deepcopy(self.operations[parts.path.removeprefix("/v2/")])
             if parts.path.endswith("/executions"):
                 if lc.MAIL_JOB not in parts.path:
                     return {"executions": copy.deepcopy(self.executions)}
@@ -194,7 +205,8 @@ class FakeHttp(cloud.Http):
             name = parts.path.split("/services/offertrack-stg-")[1].split("/")[0]
             value = self.services[name]
             if "/revisions/" in parts.path:
-                return {"containers": copy.deepcopy(value["template"]["containers"]),
+                return {"name": parts.path.removeprefix("/v2/"),
+                        "containers": copy.deepcopy(value["template"]["containers"]),
                         "timeout": value["template"]["timeout"],
                         "vpcAccess": copy.deepcopy(value["template"]["vpcAccess"])}
             if method == "PATCH":
@@ -211,9 +223,11 @@ class FakeHttp(cloud.Http):
                                 or (scaling["scalingMode"] == "MANUAL" and type(scaling["manualInstanceCount"]) is int
                                     and scaling["manualInstanceCount"] == 0))):
                     raise cloud.ApiFailure(400)
+                operation = f"{lc.PARENT}/operations/run-operation-{len(self.operations) + 1}"
+                self.operations[operation] = {"name": operation, "done": True}
                 if self.run_patch_failed:
-                    value["terminalCondition"]["state"] = "CONDITION_FAILED"
-                    return {"name": f"{lc.PARENT}/operations/run-operation-1"}
+                    self.operations[operation]["error"] = {"code": 9, "message": SENTINEL}
+                value["generation"] = value["observedGeneration"] = str(int(value["generation"]) + 1)
                 value["scaling"].update(body["scaling"])
                 if scaling["scalingMode"] == "AUTOMATIC" and not self.return_cleared_count:
                     value["scaling"].pop("manualInstanceCount", None)
@@ -222,8 +236,9 @@ class FakeHttp(cloud.Http):
                 if "traffic" in body:
                     value["traffic"] = copy.deepcopy(body["traffic"])
                     if not self.stale_tags:
-                        value["trafficStatuses"] = [item for item in value["trafficStatuses"] if not item.get("tag")]
-                return {"name": f"{lc.PARENT}/operations/run-operation-1"}
+                        value["trafficStatuses"] = [dict(revision=item["revision"], percent=item["percent"])
+                                                    for item in value["trafficStatuses"] if item.get("percent", 0)]
+                return {"name": operation}
             if self.busy > 0:
                 self.busy -= 1
                 return dict(copy.deepcopy(value), reconciling=True)
@@ -275,6 +290,192 @@ class LifecycleTest(unittest.TestCase):
     def controller(self, http, owner=OWNER):
         return lc.Lifecycle(http, SENTINEL, DOMAIN, owner, now=self.clock.now,
                             monotonic=self.clock.monotonic, pause=self.clock.pause)
+
+    def test_expired_activation_stuck_core_still_pauses_mail_and_stops_web_and_ai(self):
+        http = FakeHttp(True)
+        http.state.update(state="activating", phase="enable-core")
+        http.schedule["state"] = "ENABLED"
+        core = http.services["core"]
+        core.update(reconciling=True, terminalCondition={"state": "CONDITION_FAILED"})
+        self.clock.pause(8 * 3600)
+        with self.assertRaises(lc.Failure):
+            self.controller(http).execute("expire")
+        self.assertEqual("stopping", http.state["state"])
+        self.assertEqual("disable-core", http.state["phase"])
+        self.assertEqual("PAUSED", http.schedule["state"])
+        self.assertEqual(["web", "ai"], [body["name"].rsplit("-", 1)[1] for _, _, body in http.resource_writes()])
+        self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+        self.assertLess(self.clock.seconds - 8 * 3600, 300)
+        core["reconciling"] = False
+        http.state.update(expires_at=None, activated_at=None)
+        self.assertEqual("off", self.controller(http).execute("expire"))
+
+    def test_cold_sql_activation_and_pending_work(self):
+        for field in ("sql_polls", "pending_operations"):
+            for delay in (705, 1205):
+                with self.subTest(field=field, delay=delay):
+                    self.clock = Clock()
+                    http = FakeHttp()
+                    setattr(http, field, delay // 5)
+                    if delay <= 1200:
+                        self.assertEqual("on", self.controller(http).execute("on"))
+                        self.assertEqual(delay, self.clock.seconds)
+                    else:
+                        with self.assertRaisesRegex(lc.Failure, "Timed out"):
+                            self.controller(http).execute("on")
+                        self.assertEqual(1200, self.clock.seconds)
+                        self.assertFalse(any("/services/" in url for _, url, _ in http.resource_writes()))
+
+    def test_failed_current_operation_cannot_hide_behind_visible_fields(self):
+        http = FakeHttp(True)
+        http.run_patch_failed = True
+        with self.assertRaisesRegex(lc.Failure, "run-operation-2.*code=9") as failure:
+            self.controller(http).execute("off")
+        self.assertNotIn(SENTINEL, str(failure.exception))
+        self.assertTrue(all(lc.Lifecycle.disabled(value) for value in http.services.values()))
+        self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+        self.assertEqual("stopping", http.state["state"])
+        http.run_patch_failed = False
+        self.assertEqual("off", self.controller(http).execute("expire"))
+        self.assertEqual(6, len(http.operations), "each failed write needs fresh confirmation")
+
+    def test_interrupted_patch_is_polled_before_retry_even_when_scaling_is_visible(self):
+        for interruption in ("timeout", "interrupt", "delayed"):
+            with self.subTest(interruption=interruption):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                request = http.request
+                polls = 0
+
+                def poll(method, url, **kwargs):
+                    nonlocal polls
+                    result = request(method, url, **kwargs)
+                    if url.endswith("/operations/run-operation-1"):
+                        polls += 1
+                        if interruption == "interrupt":
+                            raise KeyboardInterrupt
+                        if interruption == "timeout" or polls < 4:
+                            return {"name": result["name"]}
+                    return result
+
+                http.request = poll
+                if interruption != "delayed":
+                    with self.assertRaises(KeyboardInterrupt if interruption == "interrupt" else lc.Failure):
+                        self.controller(http).execute("off")
+                    self.assertTrue(lc.Lifecycle.disabled(http.services["web"]))
+                    self.assertIn("web", http.state["run_writes"])
+                    self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+                    http.request = request
+                    http.calls.clear()
+                    self.assertEqual("off", self.controller(http).execute("expire"))
+                    self.assertTrue(any(url.endswith("/operations/run-operation-1") for _, url, _ in http.calls))
+                else:
+                    self.assertEqual("off", self.controller(http).execute("off"))
+                    self.assertEqual(4, polls)
+                self.assertEqual(3, len(http.operations))
+                self.assertFalse(http.state["run_writes"])
+
+    def test_missing_foreign_or_terminal_acknowledgement_and_no_blind_retry(self):
+        for response in ({}, {"name": lc.PARENT.replace(lc.PROJECT, "foreign") + "/operations/secret"},
+                         {"name": lc.PARENT.replace(lc.REGION, "other") + "/operations/secret"},
+                         {"name": lc.PARENT + "/operations/run-operation-1", "done": True,
+                          "error": {"code": 7, "message": SENTINEL}}, None):
+            with self.subTest(response=response):
+                http = FakeHttp(True)
+                request = http.request
+
+                def lost(method, url, **kwargs):
+                    result = request(method, url, **kwargs)
+                    if method == "PATCH" and "offertrack-stg-web?" in url:
+                        if response is None:
+                            raise cloud.ApiFailure(503)
+                        return response
+                    return result
+
+                http.request = lost
+                with self.assertRaises(lc.Failure) as failure:
+                    self.controller(http).execute("off")
+                self.assertNotIn(SENTINEL, str(failure.exception))
+                self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+                self.assertFalse(any("/operations/secret" in url for _, url, _ in http.calls))
+                http.request = request
+                http.services["web"]["reconciling"] = True
+                with self.assertRaises(lc.Failure):
+                    self.controller(http).execute("expire")
+                self.assertEqual(3, len(http.operations))
+                http.services["web"]["reconciling"] = False
+                self.assertEqual("off", self.controller(http).execute("expire"))
+
+    def test_current_failure_or_observed_route_change_keeps_sql_available(self):
+        for fault in ("revision", "observedGeneration", "terminal"):
+            with self.subTest(fault=fault):
+                http = FakeHttp(True)
+                original = http.request
+
+                def changed(method, url, **kwargs):
+                    result = original(method, url, **kwargs)
+                    if method == "PATCH" and "offertrack-stg-core?" in url:
+                        core = http.services["core"]
+                        if fault == "revision":
+                            core["trafficStatuses"][0]["revision"] = "offertrack-stg-core-wrong"
+                        elif fault == "terminal":
+                            core["terminalCondition"]["state"] = "CONDITION_FAILED"
+                        else:
+                            core["observedGeneration"] = "1"
+                    return result
+
+                http.request = changed
+                with self.assertRaises(lc.Failure):
+                    self.controller(http).execute("off")
+                self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+
+    def test_cumulative_budget_and_due_expiry_during_failed_validation(self):
+        http = FakeHttp()
+        http.pending_operations = http.sql_polls = 230
+        controller = self.controller(http)
+        with self.assertRaises(lc.Failure):
+            controller.execute("on")
+        self.assertLessEqual(self.clock.seconds, 37 * 60)
+        self.assertIsNone(http.state["lock"])
+        self.clock = Clock()
+        http = FakeHttp(True)
+        http.state["expires_at"] = lc.stamp(NOW + timedelta(seconds=4))
+        http.services["core"]["reconciling"] = True
+        with self.assertRaisesRegex(lc.Failure, "disable-core"):
+            self.controller(http).execute("expire")
+        self.assertEqual("stopping", http.state["state"])
+        self.assertEqual(4, self.clock.seconds)
+
+    def test_migration_job_uncertainty_excludes_all_shutdown_writes(self):
+        for drift in ({"reconciling": True}, {"observedGeneration": "2"}, {"executionCount": 1, "latestCreatedExecution": {}},
+                      {"latestCreatedExecution": {"completionStatus": "EXECUTION_PENDING"}}):
+            http = FakeHttp(True)
+            http.schedule["state"] = "ENABLED"
+            http.migration_job.update(drift)
+            with self.subTest(drift=drift), self.assertRaisesRegex(lc.Failure, "migration"):
+                self.controller(http).execute("off")
+            self.assertEqual("ENABLED", http.schedule["state"])
+            self.assertEqual([], http.resource_writes())
+
+    def test_dropped_candidate_timeout_survives_partial_shutdown(self):
+        http = FakeHttp(True)
+        http.services["web"]["traffic"].append({"tag": "candidate", "revision": "offertrack-stg-web-slow"})
+        request = http.request
+
+        def revision(method, url, **kwargs):
+            result = request(method, url, **kwargs)
+            if url.endswith("/revisions/offertrack-stg-web-slow"):
+                result["timeout"] = "350s"
+            return result
+
+        http.request = revision
+        http.services["core"]["reconciling"] = True
+        with self.assertRaises(lc.Failure):
+            self.controller(http).execute("off")
+        self.assertTrue(lc.Lifecycle.disabled(http.services["web"]))
+        http.services["core"]["reconciling"] = False
+        self.assertEqual("off", self.controller(http).execute("expire"))
+        self.assertGreaterEqual(self.clock.seconds, 360)
 
     def test_on_from_off_and_repeated_on_preserves_expiration_and_images(self):
         http = FakeHttp()
@@ -677,6 +878,7 @@ class LifecycleTest(unittest.TestCase):
                 self.assertEqual({"name": before["name"], "etag": before["etag"],
                                   "scaling": {"scalingMode": "AUTOMATIC", "manualInstanceCount": None}}, body)
                 expected = copy.deepcopy(before)
+                expected.update(generation="2", observedGeneration="2")
                 expected["scaling"]["scalingMode"] = "AUTOMATIC"
                 if explicit_null:
                     expected["scaling"]["manualInstanceCount"] = None
@@ -695,6 +897,7 @@ class LifecycleTest(unittest.TestCase):
                            {"name": before["name"], "etag": before["etag"],
                             "scaling": {"scalingMode": "MANUAL", "manualInstanceCount": 0}})], http.resource_writes())
         expected = copy.deepcopy(before)
+        expected.update(generation="2", observedGeneration="2")
         expected["scaling"].update(scalingMode="MANUAL", manualInstanceCount=0)
         self.assertEqual(expected, http.services["core"])
         controller.scale("core", False)
@@ -958,8 +1161,9 @@ class LifecycleTest(unittest.TestCase):
                                 {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "new", "percent": 40},
                                 {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "candidate", "tag": "candidate"},
                                 {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "other", "tag": "unexpected"}]
-            value["trafficStatuses"].extend([{"tag": "candidate", "revision": f"offertrack-stg-{name}-candidate"},
-                                             {"tag": "unexpected", "revision": f"offertrack-stg-{name}-unexpected"}])
+            for item in value["traffic"]:
+                item["revision"] = f"offertrack-stg-{name}-" + item["revision"]
+            value["trafficStatuses"] = copy.deepcopy(value["traffic"])
         distribution = lc.Lifecycle.distribution(http.services["core"])
         self.controller(http).execute("off")
         self.assertEqual(distribution, http.services["core"]["traffic"])
@@ -1080,8 +1284,10 @@ class LifecycleTest(unittest.TestCase):
             else:
                 http.services["core"]["invokerIamDisabled"] = False
             with self.subTest(scenario=scenario), self.assertRaises(lc.Failure):
-                self.controller(http).execute("off")
+                self.controller(http).execute("off" if scenario in ("project", "sql", "service") else "on")
             self.assertEqual([], http.resource_writes())
+            if scenario in ("image", "limit", "security"):
+                self.assertEqual("off", self.controller(http).execute("off"))
 
 
     def run_controller(self, operation, controller, *, arguments=(), broken_summary=False):
@@ -1294,6 +1500,7 @@ class LifecycleTest(unittest.TestCase):
                 elif scenario == "partial shutdown":
                     http.failure = ("PATCH", "offertrack-stg-core")
                 else:
+                    http.state["expires_at"] = lc.stamp(NOW + timedelta(minutes=5))
                     http.services["web"]["terminalCondition"]["state"] = "CONDITION_FAILED"
                 controller = self.controller(http)
                 with patch.object(controller, "release", wraps=controller.release) as release:

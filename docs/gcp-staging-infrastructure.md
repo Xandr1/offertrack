@@ -699,7 +699,11 @@ The dedicated Terraform-managed bucket
 from `offertrack-staging-tfstate-2908/staging`. It contains only schema version,
 project/region, `off` / `activating` / `on` / `stopping`, UTC `activated_at`,
 `expires_at`, `updated_at`, a bounded phase name, and the owning GitHub run ID,
-attempt, and operation. The optional `mail_release` field records the verified
+attempt, and operation. Optional `run_writes` records in-flight scaling intent,
+operation names, minimum observed generations, scaling settings and a digest of
+the template and routing invariants. `drain_seconds` and `drain_until` preserve
+the longest timeout across retries even after tag removal. The optional
+`mail_release` field records the verified
 serving Core revision and sender job UID/generation. Earlier version-one
 metadata remains valid. Extra AI/Web revision fields are discarded on write.
 Missing or null release evidence keeps the sender paused. Deployment commits
@@ -1000,6 +1004,7 @@ Lifecycle IAM is deliberately limited:
 | --- | --- |
 | Exact SQL instance, conditional project binding | `cloudsql.instances.get`, `cloudsql.instances.update`; read/poll operations and patch activation only |
 | Three service IAM policies | `run.services.get`, `run.services.update`, `run.revisions.get`; scaling/tag cleanup and effective Core revision verification |
+| Staging project, lifecycle only | `run.operations.get` to poll the exact returned Cloud Run operation |
 | AI, Core and Web service accounts | `roles/iam.serviceAccountUser` on each identity for the `iam.serviceAccounts.actAs` check during Cloud Run scaling updates |
 | Migration job IAM policy | `run.jobs.get`, `run.executions.list`; status only, no execute/cancel/update |
 | Lifecycle object only | `storage.objects.get/create/delete`; overwrite requires delete, generation preconditions fence updates |
@@ -1025,6 +1030,16 @@ an error. Permission references: [Cloud SQL methods](https://docs.cloud.google.c
 [Cloud SQL conditions](https://docs.cloud.google.com/sql/docs/postgres/iam-conditions),
 [Run permissions](https://docs.cloud.google.com/run/docs/reference/iam/permissions),
 and [GCS object replacement](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/insert).
+
+Before the first updated ON/OFF or expiry, the privileged role administrator
+creates `google_project_iam_custom_role.lifecycle_operation`, then binds
+`google_project_iam_member.lifecycle_operation` to the lifecycle account.
+Wait for propagation and verify a GET of a known staging operation under
+that identity. [GetOperation](https://docs.cloud.google.com/run/docs/audit-logging#google.longrunning.Operations)
+checks `run.operations.get`. Its [resource path](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.operations/get)
+is under the location, outside service IAM policies. The project binding permits
+reading other known Run operations in staging. It grants no list, delete or
+service update permissions. A 403 leaves reconciliation incomplete.
 
 ### Manual ON, renewal, and OFF
 
@@ -1091,8 +1106,13 @@ with mail paused. The summary distinguishes the enabled trigger from actual
 delivery. If maintenance remains enabled, follow the existing Terraform rollout
 before reopening auth/application traffic.
 
-OFF checks for active, pending, or cancelling migration executions before any
-runtime write, pauses the mail schedule, and checks its target and retry policy.
+OFF and due expiry verify project, instance, service and job identities, check
+for active, pending, cancelling or uncertain migrations before runtime writes,
+record `stopping` and pause and reread the exact mail schedule. They check its
+target and retry policy. They skip reconciling services and continue independent
+shutdown work, reporting the blocked phases and retaining SQL. Activation-only
+checks such as browser ingress, image and environment drift still block ON
+and deployment. They do not prevent shutdown of identified resources.
 It allows 120 seconds for in-flight dispatches to appear, overlapping that
 wait with disabling **Web → Core → AI** using service-level `MANUAL/0`.
 Cloud Run explicitly leaves tag-only revisions active when scaling a service
@@ -1164,7 +1184,17 @@ the last acknowledged state and generation. If storage committed the write
 without returning an acknowledgement, the newer generation blocks cleanup.
 The next attempt verifies the previous owner is terminal before recovering its
 lock. It waits for outstanding SQL/Run reconciliation and compares actual state
-before issuing a new field-masked write. Workflow timeouts are also bounded.
+before issuing a new field-masked write. Every service PATCH requires a matching
+regional operation, successful completion and independent verification of
+generation, scaling, routing and template. A lost acknowledgement or terminal
+error requires a settled reread and a fresh etag-guarded operation on retry.
+An outstanding operation ID is polled first. Use the logged phase, service,
+operation ID and error code to inspect the control plane privately.
+
+Pending SQL work and the individual activation operation each have a 1,200-second
+ceiling in either direction. SQL readiness retains its own 300-second ceiling.
+All controller waits share the remaining job budget, reserving three minutes
+for cleanup in the 40-minute lifecycle and 60-minute deployment jobs.
 
 | Situation | Recovery |
 | --- | --- |

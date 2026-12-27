@@ -82,6 +82,9 @@ jobs:
       actions: read
       id-token: write
     steps:
+      - name: Reserve three minutes for cleanup within the 40-minute job
+        run: echo "STAGING_DEADLINE=$(($(date +%s) + 37 * 60))" >> "$GITHUB_ENV"
+
       - name: Checkout trusted lifecycle implementation
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -157,6 +160,9 @@ jobs:
       actions: read
       id-token: write
     steps:
+      - name: Reserve three minutes for cleanup within the 40-minute job
+        run: echo "STAGING_DEADLINE=$(($(date +%s) + 37 * 60))" >> "$GITHUB_ENV"
+
       - name: Checkout trusted lifecycle implementation
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
