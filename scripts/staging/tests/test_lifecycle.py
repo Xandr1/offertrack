@@ -206,6 +206,7 @@ class FakeHttp(cloud.Http):
             value = self.services[name]
             if "/revisions/" in parts.path:
                 return {"name": parts.path.removeprefix("/v2/"),
+                        "conditions": [{"type": "Ready", "state": "CONDITION_SUCCEEDED"}],
                         "containers": copy.deepcopy(value["template"]["containers"]),
                         "timeout": value["template"]["timeout"],
                         "vpcAccess": copy.deepcopy(value["template"]["vpcAccess"])}
@@ -251,8 +252,12 @@ class FakeHttp(cloud.Http):
         if parts.netloc == "secretmanager.googleapis.com":
             return {"payload": {"data": base64.b64encode(SENTINEL.encode()).decode()}}
         if parts.netloc == "compute.googleapis.com":
-            return {"name": "offertrack-stg-browser", "pathMatchers": [
-                {"name": name, "routeRules": [{"priority": 1000, "routeAction": {"faultInjectionPolicy": {
+            return {"name": "offertrack-stg-browser",
+                    "hostRules": [{"pathMatcher": "core", "hosts": [f"api.staging.{DOMAIN}"]},
+                                  {"pathMatcher": "web", "hosts": [f"staging.{DOMAIN}"]}],
+                    "pathMatchers": [
+                {"name": name, "routeRules": [{"priority": 1000, "matchRules": [{"prefixMatch": "/"}],
+                                               "routeAction": {"faultInjectionPolicy": {
                     "abort": {"httpStatus": 503, "percentage": 100}}}}] if self.maintenance else []}
                 for name in ("core", "web")]}
         if parts.path == "/actuator/health/dependencies":
@@ -1733,7 +1738,7 @@ class LifecycleContractTest(unittest.TestCase):
         self.assertEqual({"storage.objects.get", "storage.objects.create", "storage.objects.delete"},
                          set(re.findall(r'"(storage\.[^"]+)"', state_role)))
         objects = resource_block(terraform, "google_storage_bucket_iam_member", "lifecycle_state")
-        self.assertIn('for_each = toset(["lifecycle", "deployer"])', objects)
+        self.assertIn('for_each = toset(["lifecycle", "deployer", "infra"])', objects)
         self.assertIn("/objects/lifecycle.json'", objects)
         runbook = read("docs/gcp-staging-infrastructure.md")
         for prerequisite in ("-target=google_project_iam_member.infra_lifecycle_bucket_create",

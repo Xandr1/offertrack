@@ -30,6 +30,7 @@ MAIL_JOB = "offertrack-stg-auth-mail"
 BUCKET = "offertrack-staging-lifecycle-765846644391"
 OBJECT = "lifecycle.json"
 REPO = "Xandr1/offertrack"
+INFRA = f"offertrack-stg-infra@{PROJECT}.iam.gserviceaccount.com"
 PARENT = f"projects/{PROJECT}/locations/{REGION}"
 RUN = "https://run.googleapis.com/v2/"
 SCHEDULE_NAME = PARENT + "/jobs/" + MAIL_JOB
@@ -97,11 +98,12 @@ def validate_state(state, now=None):
     writes = state.get("run_writes", {})
     require(isinstance(writes, dict) and set(writes) <= set(SERVICES), "Invalid outstanding services")
     for write in writes.values():
-        require(isinstance(write, dict) and set(write) == {"operation", "generation", "invariant", "enabled", "scaling", "failed"}
-                and (write["operation"] is None or re.fullmatch(RUN_OPERATION, write["operation"]))
-                and re.fullmatch(r"[1-9]\d*", write["generation"])
-                and re.fullmatch(r"[0-9a-f]{64}", write["invariant"])
-                and type(write["enabled"]) is bool and type(write["failed"]) is bool and isinstance(write["scaling"], dict)
+        require(isinstance(write, dict) and set(write) == {"operation", "generation", "invariant", "enabled", "scaling", "failure"}
+                and (write["operation"] is None or (isinstance(write["operation"], str) and re.fullmatch(RUN_OPERATION, write["operation"])))
+                and isinstance(write["generation"], str) and re.fullmatch(r"[1-9]\d*", write["generation"])
+                and all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+                        for item in (write["invariant"], write["failure"]))
+                and type(write["enabled"]) is bool and isinstance(write["scaling"], dict)
                 and set(write["scaling"]) <= {"scalingMode", "minInstanceCount", "maxInstanceCount", "manualInstanceCount"},
                 "Invalid pending Cloud Run write")
     require(type(state.get("drain_seconds", 0)) is int and 0 <= state.get("drain_seconds", 0) <= 3610,
@@ -118,7 +120,11 @@ def validate_state(state, now=None):
         if now is not None:
             require(start <= now + timedelta(seconds=30), "Lifecycle activation timestamp is in the future")
     lock = state["lock"]
-    if lock is not None:
+    if isinstance(lock, dict) and lock.get("operation") == "terraform":
+        require(set(lock) == {"operation", "identity", "id"} and lock["identity"] == INFRA
+                and isinstance(lock["id"], str) and re.fullmatch(r"[a-f0-9]{32}", lock["id"]),
+                "Malformed Terraform lock owner")
+    elif lock is not None:
         require(isinstance(lock, dict) and set(lock) == {"run_id", "attempt", "operation"}, "Malformed lifecycle lock")
         require(all(isinstance(lock[key], str) and re.fullmatch(r"[1-9][0-9]*", lock[key])
                     for key in ("run_id", "attempt")), "Malformed lifecycle lock owner")
@@ -189,6 +195,7 @@ class Lifecycle:
         self.mail_status = None
         self.lock_release_failed = False
         self.deadline = monotonic() + 37 * 60
+        self.disabled_services = {}
 
     def budget(self, seconds=0):
         require(self.monotonic() + seconds < self.deadline,
@@ -225,6 +232,8 @@ class Lifecycle:
         self.verified_expiry = self.state["expires_at"]
         lock = self.state["lock"]
         if lock:
+            require(lock["operation"] != "terraform", "Terraform owns staging; use the documented operator recovery procedure")
+            require(operation != "terraform", "GitHub owns staging; let the owning workflow finish or reconcile through GitHub")
             # Even a rerun must prove its previous attempt stopped. Never steal a
             # live deployment's lock because the activation lease has expired.
             require(any(lock[key] != self.owner[key] for key in self.owner), "This workflow attempt already owns an operation; concurrent invocation refused")
@@ -316,9 +325,17 @@ class Lifecycle:
         for execution in self.pages(url + "/executions?" + query, "executions"):
             require(isinstance(execution.get("name"), str) and execution["name"].startswith(prefix),
                     "Unexpected job execution")
-            if not execution.get("completionTime") or execution.get("reconciling") or execution.get("runningCount", 0):
+            if (not self.completed(execution) or execution.get("reconciling", False) is not False
+                    or type(execution.get("runningCount", 0)) is not int or execution.get("runningCount", 0)):
                 return False
         return True
+
+    @staticmethod
+    def completed(execution):
+        try:
+            return datetime.fromisoformat(execution["completionTime"]).tzinfo is not None
+        except (KeyError, TypeError, ValueError):
+            return False
 
     def no_migrations(self):
         url = RUN + PARENT + f"/jobs/{JOB}"
@@ -409,7 +426,7 @@ class Lifecycle:
                 "Job execution accounting is malformed")
         # A dispatch can appear in the job before the execution list.
         if not self.job_ready(job) or (count and not latest) or (
-                latest and (not latest.get("name") or not latest.get("completionTime")
+                latest and (not latest.get("name") or not self.completed(latest)
                             or latest.get("completionStatus") not in {"EXECUTION_SUCCEEDED", "EXECUTION_FAILED", "EXECUTION_CANCELLED"})):
             return False
         # A newer execution may finish before an older one. Check all retained
@@ -554,11 +571,12 @@ class Lifecycle:
             self.pause_mail_after_failure()
             raise
 
+    def sql_idle(self):
+        return all(operation.get("status") == "DONE" for operation in self.pages(
+            SQL_API + "/operations?" + urlencode({"instance": SQL, "maxResults": 100}), "items"))
+
     def wait_sql_operations(self):
-        def complete():
-            return all(operation.get("status") == "DONE" for operation in self.pages(
-                SQL_API + "/operations?" + urlencode({"instance": SQL, "maxResults": 100}), "items"))
-        self.poll(complete, SQL_PENDING_SECONDS, "pending Cloud SQL operations")
+        self.poll(self.sql_idle, SQL_PENDING_SECONDS, "pending Cloud SQL operations")
 
     def set_sql(self, policy):
         self.wait_sql_operations()
@@ -570,6 +588,8 @@ class Lifecycle:
             self.no_migrations()
         value = self.sql()
         if value["settings"]["activationPolicy"] != policy:
+            if policy == "ALWAYS":
+                require(instant(self.state["expires_at"]) > self.now(), "Lease expired before SQL activation")
             operation = self.api("PATCH", SQL_API + f"/instances/{SQL}", {"settings": {
                 "activationPolicy": policy, "settingsVersion": value["settings"]["settingsVersion"],
             }})
@@ -675,15 +695,20 @@ class Lifecycle:
                     # repair. Visible fields alone cannot acknowledge this write.
                     self.record_write(service, dict(write, operation=None))
                 raise Failure(f"Cloud Run update failed {context} code={code if type(code) is int else 'unknown'}")
+            if "response" in result:
+                require(result.get("done") is True and result["response"].get("name") == self.service_url(service).removeprefix(RUN),
+                        f"Unexpected Cloud Run operation result {context}")
             return result.get("done", False)
 
         if not acknowledgement or not complete(acknowledgement):
             self.poll(lambda: complete(self.api("GET", RUN + name)), 300, f"Cloud Run operation {context}")
 
         def applied():
-            after = self.settled(service, allow_failed=not write["enabled"] and write["failed"])
+            after = self.settled(service, allow_failed=not write["enabled"])
             if not after or int(after["generation"]) < int(write["generation"]):
                 return False
+            require(after["terminalCondition"]["state"] == "CONDITION_SUCCEEDED"
+                    or self.condition_digest(after) == write["failure"], f"New Cloud Run reconciliation failure {context}")
             require(self.invariant(after) == write["invariant"],
                     f"Cloud Run template/image or traffic distribution changed unexpectedly {context}")
             scaling = after.get("scaling", {})
@@ -693,10 +718,16 @@ class Lifecycle:
                 return (scaling.get("scalingMode", "AUTOMATIC") == "AUTOMATIC"
                         and scaling.get("manualInstanceCount") is None
                         and not any(item.get("tag") for key in ("traffic", "trafficStatuses") for item in after.get(key, [])))
-            return self.disabled(after)
+            return self.disabled(after) and after
 
-        self.poll(applied, 300, f"Cloud Run scaling/tag propagation {context}")
+        result = self.poll(applied, 300, f"Cloud Run scaling/tag propagation {context}")
+        if not write["enabled"]:
+            self.disabled_services[service] = result["generation"]
         self.record_write(service, None)
+
+    @staticmethod
+    def condition_digest(value):
+        return hashlib.sha256(json.dumps(value["terminalCondition"], sort_keys=True).encode()).hexdigest()
 
     def scale(self, service, enabled):
         pending = (self.state or {}).get("run_writes", {}).get(service)
@@ -743,8 +774,7 @@ class Lifecycle:
             unchanged = self.disabled(before) if not enabled else (
                 scaling.get("scalingMode", "AUTOMATIC") == "AUTOMATIC" and scaling.get("manualInstanceCount") is None)
             write = dict(operation=None, generation=str(int(before["generation"]) + int(not unchanged)), invariant=invariant,
-                         scaling=scaling, enabled=enabled,
-                         failed=before.get("terminalCondition", {}).get("state") == "CONDITION_FAILED")
+                         scaling=scaling, enabled=enabled, failure=self.condition_digest(before))
             self.record_write(service, write)
             try:
                 result = self.api("PATCH", self.service_url(service) + "?" + urlencode({"updateMask": mask}), body)
@@ -765,6 +795,8 @@ class Lifecycle:
         elif enabled:
             require(before.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED",
                     "Cloud Run reconciliation failed; inspect GCP and rerun to reconcile")
+        else:
+            self.disabled_services[service] = before["generation"]
 
     def environment(self):
         project = self.api("GET", f"https://cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}")
@@ -819,6 +851,8 @@ class Lifecycle:
         for name in SERVICES:
             value = self.settled(name, allow_failed=True)
             require(value and self.disabled(value), "OFF state is inconsistent: Cloud Run is enabled or still tagged; run Staging OFF")
+            require(value["generation"] == self.disabled_services.get(name, value["generation"]),
+                    "Service changed while draining; reconcile shutdown")
 
     def verify_off(self):
         self.environment()
@@ -892,14 +926,30 @@ class Lifecycle:
     def maintenance_enabled(self):
         edge = self.api("GET", f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/global/urlMaps/offertrack-stg-browser")
         matchers = edge.get("pathMatchers", [])
-        require(edge.get("name") == "offertrack-stg-browser" and {matcher.get("name") for matcher in matchers} == {"core", "web"},
+        hosts = {"core": [f"api.staging.{self.domain}"], "web": [f"staging.{self.domain}"]}
+        require(edge.get("name") == "offertrack-stg-browser" and len(matchers) == 2
+                and len(edge.get("hostRules", [])) == 2
+                and {rule["pathMatcher"]: rule["hosts"] for rule in edge["hostRules"]} == hosts
+                and {matcher.get("name") for matcher in matchers} == {"core", "web"},
                 "Browser edge differs from Terraform maintenance contract")
         maintenance_flags = []
         for matcher in matchers:
             rules = [rule for rule in matcher.get("routeRules", []) if rule.get("priority") == 1000]
             if rules:
+                probes = {"/login"} if matcher["name"] == "web" else {
+                    "/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness", "/actuator/health/dependencies"}
+                for rule in matcher["routeRules"]:
+                    if rule["priority"] < 1000:
+                        require(rule.get("matchRules") and all(
+                            match.get("fullPathMatch") in probes and any(
+                                header.get("headerName") == ":method" and header.get("exactMatch") == "GET"
+                                and not header.get("invertMatch") for header in match.get("headerMatches", []))
+                            for match in rule["matchRules"]), "Unexpected maintenance bypass")
                 abort = rules[0].get("routeAction", {}).get("faultInjectionPolicy", {}).get("abort", {})
-                require(len(rules) == 1 and abort.get("httpStatus") == 503 and abort.get("percentage") == 100,
+                matches = rules[0].get("matchRules", [])
+                require(len(rules) == len(matches) == 1 and matches[0].get("prefixMatch") == "/"
+                        and not any(v for k, v in matches[0].items() if k != "prefixMatch")
+                        and abort.get("httpStatus") == 503 and abort.get("percentage") == 100,
                         "Browser edge maintenance rule is inconsistent")
             maintenance_flags.append(bool(rules))
         require(len(set(maintenance_flags)) == 1, "Browser services disagree on maintenance; reconcile through Terraform")
@@ -936,6 +986,7 @@ class Lifecycle:
             self.phase_start("sql-start")
             self.set_sql("ALWAYS")
             for name in SERVICES:
+                require(instant(self.state["expires_at"]) > self.now(), "Lease expired before service activation")
                 self.phase_start("enable-" + name)
                 self.scale(name, True)
             self.phase_start("health")

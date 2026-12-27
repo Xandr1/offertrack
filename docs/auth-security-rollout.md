@@ -46,15 +46,23 @@ The cutover requires a maintenance window and reauthentication. Follow
 
 ## Maintenance-window sequence
 
-1. Notify staging users and apply `auth_maintenance_enabled=true` before
+1. Notify staging users and use the [staging guard](gcp-staging-infrastructure.md#guarded-staging-applies)
+   for a separate `auth_maintenance_enabled=true` apply before
    switching browser traffic. Confirm application/auth routes return 503,
    including with a forged candidate selector; exact deployment probes remain
    available. Restrict old/default Web/Core entry points as configured.
-2. Apply the final Terraform runtime settings: same-site public URLs, exact Web
+2. Follow the [ordered change window](gcp-staging-infrastructure.md#ordered-change-window).
+   Require ON with working SQL, maintenance and a healthy explicitly pinned
+   baseline. If still following LATEST, first run the updated approved deployment
+   under maintenance with the existing inputs. Keep SQL ON for all Core template
+   changes, including SMTP and shared secret pins. The guard acquires the same
+   lifecycle lock, pauses and drains mail and invalidates the release before apply.
+   Apply the final Terraform runtime settings including same-site public URLs, exact Web
    CORS origin, explicit Google callback, host-only Lax cookies, 15-minute access
    JWTs, seven-day inactivity, thirty-day absolute expiry, and ten sessions.
    Check the effective Cloud SQL logging settings without printing credentials.
-3. If an outbox already exists, confirm aggregate backlog and the approved
+3. Wait for the guard to finish verification and release the lock. Keep the
+   prior serving route pinned. If an outbox already exists, confirm aggregate backlog and the approved
    delivery window before resuming the release. Enable/run the manual
    **Deploy staging** workflow for the CI-approved commit
    while staging is ON. Serialize privileged Terraform and manual migration work
@@ -80,7 +88,7 @@ The cutover requires a maintenance window and reauthentication. Follow
    controlled end-to-end delivery. Web's public API URL is compiled into its image,
    so a runtime environment change alone is insufficient. Run staging smoke while
    maintenance remains active.
-6. Review and apply the Terraform plan setting
+6. Review and apply a separate guarded maintenance plan setting
    `auth_maintenance_enabled=false`. Confirm normal routes reopen, then
    immediately perform the browser acceptance checks below. Re-enable
    maintenance if a release gate fails.
@@ -278,7 +286,7 @@ CSRF token belongs to a different account. Preserve the authenticated
 `GET /api/me` identity bootstrap without an expected-account header. Deploy matching Core and Web
 revisions in the existing order and keep maintenance until both are ready.
 Preserve queued work, hashes, consumed links and session revocations.
-OFF and pre-migration checks pause the scheduler and drain executions. ON
+OFF, guarded runtime applies and pre-migration checks pause the scheduler and drain executions. ON
 restores delivery only when the serving Core revision and worker UID/generation
 match the recorded release, after dependency health and lease checks. First ON
 under maintenance allows the deployment and migration to establish readiness.
@@ -384,6 +392,12 @@ On failed rollout or acceptance, keep or restore maintenance. Preserve additive
 tables, consumed refresh tokens, session revocations, and cleared passwords.
 Correct the failure, create new immutable images, rerun the ordered workflow,
 and verify again before reopening.
+
+After an incompatible or partial Terraform change, preserve paused mail and
+the missing release marker. Resolve a retained infra lock or stuck route using
+the [operator recovery procedure](gcp-staging-infrastructure.md#local-lock-and-stuck-routing-recovery).
+Only the mail-aware deployment may promote a new candidate and establish
+fresh release evidence.
 
 Preserve the V14 outbox, due times, leases, budgets and prior accepted token
 state. Keep the schedule paused during incompatible rollback. A successful

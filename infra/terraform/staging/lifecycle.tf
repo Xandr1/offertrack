@@ -74,7 +74,7 @@ resource "google_project_iam_custom_role" "lifecycle_state" {
 }
 
 resource "google_storage_bucket_iam_member" "lifecycle_state" {
-  for_each = toset(["lifecycle", "deployer"])
+  for_each = toset(["lifecycle", "deployer", "infra"])
 
   bucket = google_storage_bucket.lifecycle.name
   role   = google_project_iam_custom_role.lifecycle_state.name

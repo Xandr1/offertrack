@@ -278,7 +278,7 @@ jobs:
 
           gcloud run services update-traffic "$AI_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
-            --to-latest --clear-tags --quiet
+            --to-revisions="$expected_revision=100" --clear-tags --quiet
           curl --fail --silent --show-error \
             --connect-timeout 5 --max-time 20 --retry 4 --retry-all-errors --retry-delay 2 \
             --header @- \
@@ -383,7 +383,7 @@ jobs:
           echo "Promoting Core candidate"
           gcloud run services update-traffic "$CORE_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
-            --to-latest --clear-tags --quiet
+            --to-revisions="$expected_revision=100" --clear-tags --quiet
           curl --fail --silent --show-error \
             --connect-timeout 5 --max-time 20 --retry 4 --retry-all-errors --retry-delay 2 \
             --output "$response" \
@@ -421,7 +421,7 @@ jobs:
 
           gcloud run services update-traffic "$WEB_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
-            --to-latest --clear-tags --quiet
+            --to-revisions="$expected_revision=100" --clear-tags --quiet
           printf '%s\n' "WEB_URL=$canonical_url" "WEB_REVISION=$expected_revision" >> "$GITHUB_ENV"
 
       - name: Mint a fresh AI ID token for staging smoke
