@@ -1632,9 +1632,11 @@ class TransportTest(unittest.TestCase):
     def test_error_output_excludes_raw_api_body_and_cli_diagnostics(self):
         http = cloud.Http()
         http.opener = Mock()
-        http.opener.open.side_effect = HTTPError("https://example.test", 403, SENTINEL, {}, io.BytesIO(SENTINEL.encode()))
+        response = HTTPError("https://example.test", 403, SENTINEL, {}, io.BytesIO(SENTINEL.encode()))
+        http.opener.open.side_effect = response
         with self.assertRaises(cloud.Failure) as error:
             http.request("GET", "https://example.test", token=SENTINEL)
+        self.assertTrue(response.closed, "an unclosed HTTPError can log its reason during garbage collection")
         self.assertNotIn(SENTINEL, str(error.exception))
         with patch("cloud.subprocess.run", side_effect=cloud.subprocess.CalledProcessError(1, [SENTINEL], stderr=SENTINEL)), self.assertRaises(cloud.Failure) as error:
             cloud.access_token()
