@@ -200,6 +200,19 @@ class GuardTest(unittest.TestCase):
         self.assertFalse(self.http.resource_writes())
         self.assertTrue(any(url.endswith("core-unpromoted") for _, url, _ in self.http.calls))
 
+    @patch.dict(os.environ, {"AI_ID_TOKEN": SENTINEL})
+    def test_short_lease_after_drain_preserves_release_for_on_renewal(self):
+        release = self.http.state["mail_release"]
+        self.http.state["expires_at"] = lc.stamp(self.clock.now() + lc.timedelta(minutes=21))
+        with self.assertRaisesRegex(lc.Failure, "20 minutes"):
+            self.run_guard()
+        self.assertNotIn("apply", self.commands)
+        self.assertIsNone(self.http.state["lock"])
+        self.assertEqual("PAUSED", self.http.schedule["state"])
+        self.assertEqual(release, self.http.state["mail_release"])
+        self.assertEqual("on", self.controller(OWNER).execute("on", renew=True))
+        self.assertEqual("ENABLED", self.http.schedule["state"])
+
     def test_iam_only_and_restricted_bootstrap_work_while_off(self):
         self.http = FakeHttp()
         self.plan = plan(IAM)
@@ -242,6 +255,43 @@ class GuardTest(unittest.TestCase):
                     with self.assertRaises(lc.Failure):
                         self.run_guard()
                     self.assertNotIn("apply", self.commands)
+
+    def test_iam_review_shows_grants_and_permissions_while_off(self):
+        self.http = FakeHttp()
+        member = "serviceAccount:" + lc.INFRA
+        grant = change(f'google_project_iam_member.infra["{SENTINEL}"]',
+                       dict(project=lc.PROJECT, member=member, role="roles/run.viewer"), role="roles/run.admin")
+        role = change("google_project_iam_custom_role.status",
+                      dict(project=lc.PROJECT, role_id="offertrackStgStatus", permissions=["run.jobs.get"]),
+                      permissions=["run.services.get"], description=SENTINEL)
+        grant["change"]["after_unknown"] = {"id": True, "etag": True}
+        role["change"]["after_unknown"] = {"name": True, "deleted": True}
+        self.plan = plan()
+        self.plan["resource_changes"] = [grant, role]
+        self.run_guard()
+        self.assertIn("apply", self.commands)
+        for expected in ("google_project_iam_member.infra", f'"project": "{lc.PROJECT}"', member,
+                         "roles/run.viewer", "roles/run.admin", "offertrackStgStatus", "run.jobs.get", "run.services.get"):
+            self.assertIn(expected, self.output.getvalue())
+
+    def test_unknown_iam_privileges_block_approval(self):
+        self.plan = plan()
+        grant = change("google_cloud_run_v2_service_iam_member.core", {}, project=lc.PROJECT, location=lc.REGION,
+                       name="offertrack-stg-core", role="roles/run.viewer", member="serviceAccount:" + lc.INFRA)
+        role = change("google_project_iam_custom_role.status", {}, project=lc.PROJECT,
+                      role_id="offertrackStgStatus", permissions=["run.services.get"])
+        for entry, fields in ((grant, ("project", "location", "name", "member", "role", "condition")),
+                              (role, ("role_id", "permissions"))):
+            self.plan["resource_changes"] = [entry]
+            for field in fields:
+                entry["change"]["after_unknown"] = {field: [{"expression": True}] if field == "condition" else True}
+                with self.subTest(field=field), self.assertRaisesRegex(lc.Failure, "Unknown"):
+                    self.run_guard()
+        self.plan["resource_changes"] = [grant]
+        grant["change"].update(after_unknown={}, after_sensitive={"member": True})
+        with self.assertRaisesRegex(lc.Failure, "sensitive"):
+            self.run_guard()
+        self.assertFalse(self.http.lock_writes())
 
     def test_deployment_only_replan_exits_without_approval_or_lock(self):
         self.plan = maintenance_plan(True)
@@ -464,16 +514,23 @@ class GuardTest(unittest.TestCase):
             self.assertIsNone(self.http.state["lock"])
             self.assertNotIn("apply", self.commands)
 
-    def interrupted_on(self):
+    def interrupted_on(self, lost_ack=False):
         self.http, self.clock = FakeHttp(), Clock()
         request = self.http.request
 
         def fail_core(method, url, **kwargs):
             self.http.run_patch_failed = method == "PATCH" and "/services/offertrack-stg-core?" in url
-            return request(method, url, **kwargs)
+            result = request(method, url, **kwargs)
+            if lost_ack and self.http.run_patch_failed:
+                core = self.http.services["core"]
+                core.update(reconciling=True, uid=self.http.mail_job["uid"])
+                self.http.operations[result["name"]]["metadata"] = {k: core[k] for k in ("name", "uid", "generation")}
+                return {}
+            return result
 
+        error = "Invalid Cloud Run operation acknowledgement" if lost_ack else "Cloud Run update failed"
         with patch.object(self.http, "request", side_effect=fail_core), self.assertRaisesRegex(
-                lc.Failure, "Cloud Run update failed service=core"):
+                lc.Failure, error + " service=core"):
             self.controller(OWNER).execute("on", hours=1)
         self.assertEqual("ALWAYS", self.http.sql["settings"]["activationPolicy"])
         self.assertEqual("AUTOMATIC", self.http.services["ai"]["scaling"]["scalingMode"])
@@ -485,7 +542,7 @@ class GuardTest(unittest.TestCase):
         core = self.http.services["core"]
         core.update(traffic=[dict(PIN, revision="offertrack-stg-core-prior")],
                     trafficStatuses=[{"revision": "offertrack-stg-core-prior", "percent": 100}],
-                    generation="3", observedGeneration="3")
+                    generation="3", observedGeneration="3", reconciling=False)
         return core
 
     def recovery_command(self, generation, *args):
@@ -515,6 +572,30 @@ class GuardTest(unittest.TestCase):
                 self.assertEqual("on", self.controller(OWNER).execute("on"))
                 self.assertEqual("offertrack-stg-core-prior", guard.serving(core))
                 self.assertEqual("PAUSED", self.http.schedule["state"])
+
+    def test_lost_patch_ack_requires_exact_terminal_evidence_then_allows_shutdown(self):
+        self.interrupted_on(lost_ack=True)
+        name = next(reversed(self.http.operations))
+        result = self.http.operations[name]
+        with self.assertRaisesRegex(lc.Failure, "core is still reconciling"):
+            self.controller(OWNER).execute("off")
+        target = result["metadata"]
+        for fault in ({"done": False}, {"metadata": {}}, {"metadata": dict(target, uid="other")},
+                      {"response": target, "metadata": dict(target, generation="1")}):
+            with self.subTest(fault=fault), patch.dict(result, fault), patch("builtins.input", return_value=name), \
+                    self.assertRaises(lc.Failure):
+                result.pop("error")
+                self.rollback()
+            self.assertIsNone(self.http.state["lock"])
+            self.assertIsNone(self.http.state["run_writes"]["core"]["operation"])
+        with patch("builtins.input", return_value=name):
+            self.rollback()
+        self.assertEqual(name, self.http.state["run_writes"]["core"]["operation"])
+        with patch("builtins.input", return_value=LOCAL["id"]):
+            self.recovery_command(str(self.http.generation))
+        self.assertFalse(self.http.state["run_writes"])
+        self.assertEqual("off", self.controller(OWNER).execute("off"))
+        self.assertEqual("NEVER", self.http.sql["settings"]["activationPolicy"])
 
     def test_reservation_requires_original_state_and_known_terminal_operation(self):
         for fault in ("missing", "pending", "wrong operation", "template", "no prior"):
@@ -551,6 +632,8 @@ class GuardTest(unittest.TestCase):
         for drift in ({"traffic": [PIN], "trafficStatuses": [PIN]}, {"generation": "2", "observedGeneration": "2"},
                       {"template": dict(core["template"], timeout="120s")}, {"scaling": {"maxInstanceCount": 1}},
                       {"scaling": dict(core["scaling"], scalingMode="MANUAL", manualInstanceCount=0)},
+                      {"ingress": "INGRESS_TRAFFIC_ALL"}, {"defaultUriDisabled": False}, {"invokerIamDisabled": False},
+                      {"terminalCondition": {"state": "CONDITION_FAILED"}},
                       {"trafficStatuses": [dict(core["trafficStatuses"][0], tag="candidate")]}):
             with self.subTest(field=next(iter(drift))), patch.dict(core, drift), self.assertRaises(lc.Failure):
                 guard.recover(self.controller(), LOCAL["id"], generation)
@@ -653,7 +736,8 @@ class GuardTest(unittest.TestCase):
         core = self.http.services["core"]
         with patch.dict(core["template"], timeout="10s"), self.assertRaises(lc.Failure):
             guard.recover(self.controller(), LOCAL["id"], generation)
-        guard.recover(self.controller(), LOCAL["id"], generation)
+        with patch.dict(core, terminalCondition={"state": "CONDITION_FAILED"}):
+            guard.recover(self.controller(), LOCAL["id"], generation)
         self.assertIsNone(self.http.state["lock"])
         self.assertEqual(original, self.http.state["run_writes"])
         self.assertIsNone(self.http.state["mail_release"])

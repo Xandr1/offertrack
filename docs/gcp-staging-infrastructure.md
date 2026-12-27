@@ -637,11 +637,13 @@ Never upload or log plan files, JSON, tfvars, access tokens or raw CLI diagnosti
 
 For each normal apply, use the Python command above with the current local
 inputs. It impersonates infra for the backend and provider. Review the
-configuration and sanitized summary before typing `apply`. Planning and
-approval leave expiry free to run. Any intervening lifecycle write invalidates
-approval. The guard checks and applies the same saved plan under the shared
-lock, verifies the result, then unlocks. Rerun after stale approval. Check for
-private temporary files after a hard kill.
+configuration and sanitized summary before typing `apply`. For IAM, check the
+principal, scope, role and permission changes. Resolve unknown inputs first.
+The guard rejects conditional grants outside the protected bootstrap set.
+Planning and approval leave expiry free to run. Any intervening lifecycle
+write invalidates approval. The guard checks and applies the same saved plan
+under the shared lock, verifies the result, then unlocks. Rerun after stale
+approval. Check for private temporary files after a hard kill.
 
 Deployment metadata alone requires no apply. Leave `unchanged_service_revisions`
 out of tfvars. The guard preserves a deployed name only for an unchanged
@@ -659,10 +661,11 @@ templates get a fresh revision while the prior serving route stays pinned.
    SQL, health and lease. If traffic follows LATEST, first run the approved
    [deployment](#deployment-workflow-and-rollback) with existing inputs to pin
    verified routes. Allow 70 minutes of lease and an approved mail window.
-3. **Apply runtime changes.** Keep maintenance enabled and at least 20 minutes
-   of lease. The guard checks SQL, database readiness, idle migrations and
-   pinned traffic, pauses and drains mail and invalidates the release before
-   applying. Require a verified result with serving traffic unchanged.
+3. **Apply runtime changes.** Keep maintenance enabled. Allow at least 20
+   minutes of lease **after** the mail drain. If the lease check stops the
+   apply, renew ON to restore a still-matching sender and replan. The guard
+   rechecks SQL, readiness, idle migrations and pinned traffic before
+   invalidating the release. Require a verified result with traffic unchanged.
 4. **Deploy after unlock.** Only deployment promotes a checked candidate and
    verifies the sender pair. If expiry intervenes, restore ON under maintenance
    and repeat the affected gates. Never recreate release evidence by hand.
@@ -703,20 +706,21 @@ gcloud run revisions describe "$PRIOR" "${scope[@]}" --format=json |
     and any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null
 ```
 
-**Reserve exactly one route.** Choose one command in the infra shell.
+**Reserve exactly one route.** Use the same guard version through release.
+Choose one command in the infra shell.
 
 - For an existing Terraform lock, keep it held throughout the repair.
   `python scripts/staging/terraform_apply.py --recover "$OWNER_ID" "$GENERATION" --reserve-recovery "$PRIOR"`
 - With no lock, run
   `python scripts/staging/terraform_apply.py --reserve-recovery "$PRIOR"`
 
-Retype the owner ID when prompted. For a still-reconciling Terraform update,
-supply the full regional operation name from the failed update. The guard
-requires a terminal operation matching Core and its current UID and generation.
-For a lifecycle PATCH it uses the saved operation. Missing or uncertain evidence
-requires investigation. Wait for the reservation to succeed and record the
-returned owner and **new generation**. Mail must be paused, drained and the
-release invalidated. Keep other writers out.
+Retype the owner ID when prompted. For a still-reconciling Terraform update
+or a lost lifecycle PATCH acknowledgement, supply the full regional operation
+name from that update. It must be terminal and match Core's current UID and
+generation. The guard always uses a saved operation ID when present. Investigate
+missing or conflicting evidence. After reservation succeeds, record the returned
+owner and **new generation**. Mail must be paused, drained and the release
+invalidated. Keep other writers out.
 
 **Restore traffic.** If SQL is stopped, use the approved infra identity under
 the reservation to start it with
@@ -728,9 +732,10 @@ approved rollback identity run
 gcloud run services update-traffic offertrack-stg-core "${scope[@]}" --to-revisions="$PRIOR=100" --clear-tags
 ```
 
-Require terminal success, matching observed generation, the exact desired
-and serving revision, no tags and readiness when enabled. If still stuck,
-keep the lock and escalate to the platform operator.
+Require Core service `CONDITION_SUCCEEDED`, matching observed generation, the
+exact desired and serving revision, revision readiness, no tags and unchanged
+ingress and access settings. If still stuck, keep the lock and escalate to
+the platform operator.
 
 **Release.** Verify quiescence and the current owner and generation again.
 Retype the owner ID to confirm
