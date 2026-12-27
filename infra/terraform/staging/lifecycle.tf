@@ -130,8 +130,9 @@ resource "google_project_iam_custom_role" "lifecycle_operation" {
 }
 
 resource "google_project_iam_member" "lifecycle_operation" {
+  # Keep the exact grant known at plan time, including on first creation.
   project = var.project_id
-  role    = google_project_iam_custom_role.lifecycle_operation.name
+  role    = "projects/${var.project_id}/roles/${google_project_iam_custom_role.lifecycle_operation.role_id}"
   member  = "serviceAccount:${google_service_account.staging["lifecycle"].email}"
 }
 

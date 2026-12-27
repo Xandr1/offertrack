@@ -49,7 +49,7 @@ STATES = {"off", "on", "activating", "stopping"}
 PHASES = {"validate", "lease", "sql-start", "enable-ai", "enable-core", "enable-web",
           "health", "disable-web", "disable-core", "disable-ai", "drain", "sql-stop",
           "verify-off", "ready", "deploy", "mail-pause", "mail-ready",
-          "deploy-mail-paused", "deploy-mail-ready"}
+          "deploy-mail-paused", "deploy-mail-ready", "recover-core"}
 LOCK_RELEASE_WARNING = "Could not release lifecycle lock. Check the owning attempt before retrying."
 
 
@@ -227,8 +227,10 @@ class Lifecycle:
         self.save(phase=phase)
         print(f"staging-lifecycle: phase={phase}", flush=True)
 
-    def acquire(self, operation):
+    def acquire(self, operation, *, expected_generation=None):
         self.state, self.generation = self.store.read()
+        require(expected_generation is None or self.generation == expected_generation,
+                "Staging changed during review; discard the plan and replan")
         self.verified_expiry = self.state["expires_at"]
         lock = self.state["lock"]
         if lock:
@@ -247,9 +249,9 @@ class Lifecycle:
         self.save(lock=dict(self.owner, operation=operation))
         self.locked = True
 
-    def release(self):
+    def release(self, **changes):
         if self.locked:
-            self.save(lock=None)
+            self.save(lock=None, **changes)
             self.locked = False
 
     def cleanup_lock(self, *, operation_failed):
@@ -679,8 +681,9 @@ class Lifecycle:
                 writes.pop(service, None)
             self.save(run_writes=writes)
 
-    def finish_write(self, service, write, acknowledgement=None):
+    def run_operation(self, service, write, acknowledgement=None):
         name = write["operation"]
+        require(name, "Missing Cloud Run operation acknowledgement; cannot verify recovery")
         operation_id = re.fullmatch(RUN_OPERATION, name)[1]
         context = f"service={service} operation={operation_id}"
         print(f"staging-lifecycle: phase={self.phase} {context}", flush=True)
@@ -690,18 +693,25 @@ class Lifecycle:
                     f"Malformed Cloud Run operation {context}")
             if "error" in result:
                 code = result["error"].get("code")
-                if result.get("done") is True:
-                    # A terminal error allows a subsequent, independently verified
-                    # repair. Visible fields alone cannot acknowledge this write.
-                    self.record_write(service, dict(write, operation=None))
-                raise Failure(f"Cloud Run update failed {context} code={code if type(code) is int else 'unknown'}")
+                require(result.get("done") is True and "response" not in result and type(code) is int and code > 0,
+                        f"Malformed Cloud Run operation error {context}")
             if "response" in result:
                 require(result.get("done") is True and result["response"].get("name") == self.service_url(service).removeprefix(RUN),
                         f"Unexpected Cloud Run operation result {context}")
-            return result.get("done", False)
+            return result if result.get("done") else None
 
-        if not acknowledgement or not complete(acknowledgement):
-            self.poll(lambda: complete(self.api("GET", RUN + name)), 300, f"Cloud Run operation {context}")
+        return (acknowledgement and complete(acknowledgement)) or self.poll(
+            lambda: complete(self.api("GET", RUN + name)), 300, f"Cloud Run operation {context}")
+
+    def finish_write(self, service, write, acknowledgement=None):
+        result = self.run_operation(service, write, acknowledgement)
+        context = f"service={service} operation={write['operation'].rsplit('/', 1)[-1]}"
+        if "error" in result:
+            # Keep the operation ID for recovery. Only a later owner may repair
+            # a confirmed failure, after checking the original write invariants.
+            if acknowledgement is not None:
+                raise Failure(f"Cloud Run update failed {context} code={result['error']['code']}")
+            return False
 
         def applied():
             after = self.settled(service, allow_failed=not write["enabled"])
@@ -724,6 +734,7 @@ class Lifecycle:
         if not write["enabled"]:
             self.disabled_services[service] = result["generation"]
         self.record_write(service, None)
+        return True
 
     @staticmethod
     def condition_digest(value):
@@ -731,8 +742,7 @@ class Lifecycle:
 
     def scale(self, service, enabled):
         pending = (self.state or {}).get("run_writes", {}).get(service)
-        if pending and pending["operation"]:
-            self.finish_write(service, pending)
+        if pending and pending["operation"] and self.finish_write(service, pending):
             pending = None
         if enabled:
             before = self.poll(lambda: self.settled(service, allow_failed=True), 300, "Cloud Run reconciliation")

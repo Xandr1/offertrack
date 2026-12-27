@@ -55,8 +55,10 @@ The cutover requires a maintenance window and reauthentication. Follow
    Require ON with working SQL, maintenance and a healthy explicitly pinned
    baseline. If still following LATEST, first run the updated approved deployment
    under maintenance with the existing inputs. Keep SQL ON for all Core template
-   changes, including SMTP and shared secret pins. The guard acquires the same
-   lifecycle lock, pauses and drains mail and invalidates the release before apply.
+   changes, including SMTP and shared secret pins. After approval the guard
+   acquires the lifecycle lock, pauses and drains mail and invalidates the
+   release before apply. If expiry ran during review, restore ON under
+   maintenance and review a fresh plan.
    Apply the final Terraform runtime settings including same-site public URLs, exact Web
    CORS origin, explicit Google callback, host-only Lax cookies, 15-minute access
    JWTs, seven-day inactivity, thirty-day absolute expiry, and ten sessions.

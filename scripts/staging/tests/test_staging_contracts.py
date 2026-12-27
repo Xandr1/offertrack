@@ -90,7 +90,7 @@ class CloudRunContractTest(unittest.TestCase):
         for gated in (job, scheduler, capture, invoker):
             self.assertRegex(gated, r"count\s*=\s*var.enable_cloud_run_runtime \? 1 : 0")
         self.assertIn("image = local.runtime_images.core_api", job)
-        self.assertRegex(job, r"ignore_changes\s*=\s*\[template\[0\]\.template\[0\]\.containers\[0\]\.image\]")
+        self.assertIn("ignore_changes = [client, client_version, template[0].template[0].containers[0].image]", job)
         self.assertIn('egress = "PRIVATE_RANGES_ONLY"', job)
         self.assertRegex(job, r"max_retries\s*=\s*0")
         self.assertRegex(job, r'timeout\s*=\s*"110s"')

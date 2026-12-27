@@ -179,8 +179,9 @@ Terraform owns the mail schedule, invocation target, cadence and retry policy.
 The lifecycle and deployment workers own its paused/enabled state. Terraform
 creates it paused and ignores subsequent changes to `paused`.
 
-Terraform ignores the five deployment-owned container image fields and service
-traffic. It also ignores exactly Cloud SQL `settings[0].activation_policy` and
+Terraform ignores the five deployment-owned container images, service traffic
+and gcloud's `client` and `client_version` on those services and jobs.
+It also ignores exactly Cloud SQL `settings[0].activation_policy` and
 Cloud Run service-level `scaling[0].scaling_mode` / `manual_instance_count`, owned
 by lifecycle automation. Revision min/max instances (currently 0/2), service
 min/max settings, runtime configuration, IAM, networking, probes, and resources
@@ -615,9 +616,10 @@ Never upload or log plan files, JSON, tfvars, access tokens or raw CLI diagnosti
 
 1. With workflows idle, the **foundation operator** uses approved short-lived ADC
    with backend, role administration, project and bucket IAM access. The only
-   unlocked path targets the operation role, its lifecycle grant and the infra
-   lifecycle-object binding. It rejects any other change, including transitive
-   runtime changes. This breaks the bootstrap dependency on object access.
+   unlocked path checks and displays the operation role (only `run.operations.get`),
+   its grant to the staging lifecycle account and the existing state role's
+   grant to infra for exactly `lifecycle.json`. Check the project, principals,
+   bucket and condition. Unknown grant inputs or extra changes block bootstrap.
    Run this in the foundation operator's shell, before using infra impersonation.
 
    ```bash
@@ -645,14 +647,24 @@ Never upload or log plan files, JSON, tfvars, access tokens or raw CLI diagnosti
 
 The Python command invokes Terraform directly with the alias's directory and
 both impersonation variables. It obtains its own infra token via gcloud. No
-GitHub token or deployer credentials are required. It takes the lock **before
-planning**, creates a private temporary plan, inspects `terraform show -json`
-in memory and displays only the class, resource types/names and field names.
-Review the configuration and inputs locally before typing `apply`. It rechecks
-ownership, live prerequisites and the saved bytes before applying that file,
-then verifies the result under the lock. Decline an unexpected plan. A stale
-plan requires a fresh invocation. Check for leftover private temporary files
-after a hard kill. The guard accepts no existing plans or extra Terraform flags.
+GitHub token or deployer credentials are required. The guard records the unlocked
+object generation, creates a private temporary plan and inspects `terraform show
+-json` in memory. Review the configuration, local inputs and sanitized summary
+before typing `apply`. Planning and approval leave expiry free to run. Any
+intervening lifecycle write invalidates approval, even if its owner has already
+finished. After approval the guard acquires the lock against that generation,
+checks the live prerequisites and saved bytes, applies that exact file and
+verifies the result before unlocking. Discard stale plans and rerun the guard.
+Check for leftover private files after a hard kill.
+
+After deployment a raw plan can show the deployed revision name changing to
+null. When that is a service's only input difference, the guard replans once
+with its existing name and requires a Terraform `no-op` for that service.
+Leave `unchanged_service_revisions` out of local inputs. The
+[pinned provider](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/cloudrunv2/resource_cloud_run_v2_service.go#L4169-L4174)
+sends a configured revision on update. For a changed template the guard leaves
+the name unset so [Cloud Run generates a fresh revision](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.services#RevisionTemplate).
+Environment variables, secret pins and security settings remain visible.
 
 ### Ordered change window
 
@@ -709,15 +721,9 @@ delivery and invalidated release evidence after runtime changes. Do not repair
 by rewriting the marker or stealing the backend lock.
 
 For a stuck Core route, first confirm the last operation is **terminal** in
-the control plane. Matching generations alone do not prove this. If there is
-no retained local lock, close maintenance separately and run
-`python scripts/staging/terraform_apply.py --reserve-recovery`. This reserves
-the same lock, pauses and drains mail, and invalidates the release. The
-authorized rollback operator must hold that reservation throughout recovery.
-Do not start a parallel workflow. If SQL is stopped, use the approved infra
-identity under this reservation to start only `offertrack-stg-postgres`
-(`gcloud sql instances patch offertrack-stg-postgres --project=offertrack-staging --activation-policy=ALWAYS`).
-Verify operation success, idle ALWAYS/RUNNABLE SQL and no migrations.
+the control plane. Matching generations alone do not prove this. Resolve an
+abandoned apply using the owner checks below before starting a new reservation.
+Close maintenance separately if needed.
 
 Select the exact **previously verified** session-aware, schema-compatible
 Core revision and immutable digest from a successful deployment and smoke
@@ -736,6 +742,22 @@ gcloud run revisions describe "$PRIOR" "${scope[@]}" --format=json |
     .metadata.name == $rev and .metadata.labels["serving.knative.dev/service"] == "offertrack-stg-core"
     and .spec.containers[0].image == $digest
     and any(.status.conditions[]; .type == "Ready" and .status == "True")' >/dev/null
+python scripts/staging/terraform_apply.py --reserve-recovery "$PRIOR"
+```
+
+Require a successful reservation and record its owner and generation. This
+holds the shared lock, pauses and drains mail and invalidates the release.
+For an outstanding Core PATCH it verifies the saved operation and original
+template, scaling limits and routing, then allows only the selected route.
+Missing acknowledgement, uncertain operation status or drift requires
+investigation before any traffic change. Keep the reservation throughout.
+If SQL is stopped, use the approved infra identity under the reservation to
+start only `offertrack-stg-postgres`
+(`gcloud sql instances patch offertrack-stg-postgres --project=offertrack-staging --activation-policy=ALWAYS`).
+Verify operation success, idle ALWAYS/RUNNABLE SQL and no migrations. With the
+approved rollback identity run the following command.
+
+```bash
 gcloud run services update-traffic offertrack-stg-core "${scope[@]}" --to-revisions="$PRIOR=100" --clear-tags
 ```
 
@@ -745,10 +767,13 @@ keep the reservation and escalate to the platform operator. For release of a
 reservation or a proven abandoned local owner, read the current GCS generation
 and owner privately. With those exact values run
 `python scripts/staging/terraform_apply.py --recover "$OWNER_ID" "$GENERATION"`
-and attest by retyping the owner ID. The command checks quiescence and performs
-a generation-conditional unlock. Any mismatch requires renewed investigation.
-Reconcile an interrupted shutdown with ordinary OFF, then ON under maintenance
-and the ordered deployment. No recovery command promotes a new revision.
+and attest by retyping the owner ID. The command checks quiescence. For a
+reserved Core write it rechecks the terminal operation, advanced and observed
+generation, exact route, revision readiness and unchanged template and limits
+before retiring just that write. Other writes stay pending. Unlock uses the
+current generation. Any mismatch requires renewed investigation. Run ordinary
+OFF (due expiry can also finish shutdown), then ON under maintenance and the
+ordered deployment. No recovery command promotes a new revision.
 
 ## Terraform inputs, outputs, and validation
 

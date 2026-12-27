@@ -1,3 +1,9 @@
+variable "unchanged_service_revisions" {
+  description = "Set only by the staging guard for services whose sole difference is the deployed revision name."
+  type        = map(string)
+  default     = {}
+}
+
 locals {
   cloud_run_names = {
     ai       = "offertrack-stg-ai"
@@ -183,6 +189,7 @@ resource "google_cloud_run_v2_service" "ai" {
   }
 
   template {
+    revision                         = lookup(var.unchanged_service_revisions, "ai", null)
     service_account                  = google_service_account.staging["ai"].email
     timeout                          = "60s"
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
@@ -280,7 +287,7 @@ resource "google_cloud_run_v2_service" "ai" {
   }
 
   lifecycle {
-    ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
+    ignore_changes = [client, client_version, scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
   }
 
   depends_on = [
@@ -310,6 +317,7 @@ resource "google_cloud_run_v2_service" "core" {
   }
 
   template {
+    revision                         = lookup(var.unchanged_service_revisions, "core", null)
     service_account                  = google_service_account.staging["core"].email
     timeout                          = "60s"
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
@@ -407,7 +415,7 @@ resource "google_cloud_run_v2_service" "core" {
   }
 
   lifecycle {
-    ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
+    ignore_changes = [client, client_version, scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
   }
 
   depends_on = [
@@ -475,7 +483,7 @@ resource "google_cloud_run_v2_job" "migrate" {
   }
 
   lifecycle {
-    ignore_changes = [template[0].template[0].containers[0].image]
+    ignore_changes = [client, client_version, template[0].template[0].containers[0].image]
   }
 
   depends_on = [
@@ -501,6 +509,7 @@ resource "google_cloud_run_v2_service" "web" {
   }
 
   template {
+    revision                         = lookup(var.unchanged_service_revisions, "web", null)
     service_account                  = google_service_account.staging["web"].email
     timeout                          = "30s"
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
@@ -577,7 +586,7 @@ resource "google_cloud_run_v2_service" "web" {
   }
 
   lifecycle {
-    ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
+    ignore_changes = [client, client_version, scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]
   }
 
   depends_on = [google_project_service.required["run.googleapis.com"]]

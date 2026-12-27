@@ -1663,7 +1663,7 @@ class LifecycleContractTest(unittest.TestCase):
         self.assertIsNotNone(match, f"Missing workflow job: {name}")
         return match.group()
 
-    def test_terraform_ignores_only_temporary_activation_beside_existing_image_and_traffic(self):
+    def test_terraform_ignores_only_lifecycle_fields_and_deployment_metadata(self):
         sql = read("infra/terraform/staging/cloud-sql.tf")
         self.assertIn('activation_policy           = "NEVER"', sql)
         self.assertIn("ignore_changes = [settings[0].disk_size, settings[0].activation_policy]", sql)
@@ -1677,9 +1677,13 @@ class LifecycleContractTest(unittest.TestCase):
             service_scaling = re.search(r"(?ms)^  scaling \{(.*?)^  \}", block)
             self.assertIsNotNone(service_scaling)
             self.assertNotRegex(service_scaling.group(1), r"\b(?:min|max)_instance_count\s*=")
-            self.assertIn("ignore_changes = [scaling[0].scaling_mode, scaling[0].manual_instance_count, template[0].containers[0].image, traffic]", block)
+            self.assertIn("ignore_changes = [client, client_version, scaling[0].scaling_mode, "
+                          "scaling[0].manual_instance_count, template[0].containers[0].image, traffic]", block)
+            self.assertIn(f'lookup(var.unchanged_service_revisions, "{name}", null)', block)
             self.assertNotIn("ignore_changes = all", block)
             self.assertIn("deletion_protection", block)
+        migrate = resource_block(run, "google_cloud_run_v2_job", "migrate")
+        self.assertIn("ignore_changes = [client, client_version, template[0].template[0].containers[0].image]", migrate)
 
     def test_minimal_iam_and_dedicated_private_state_bucket(self):
         terraform = read("infra/terraform/staging/lifecycle.tf")
