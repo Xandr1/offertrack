@@ -52,32 +52,16 @@ The cutover requires a maintenance window and reauthentication. Follow
    including with a forged candidate selector; exact deployment probes remain
    available. Restrict old/default Web/Core entry points as configured.
 2. Follow the [ordered change window](gcp-staging-infrastructure.md#ordered-change-window).
-   Require ON with working SQL, maintenance and a healthy explicitly pinned
-   baseline. If still following LATEST, first run the updated approved deployment
-   under maintenance with the existing inputs. Keep SQL ON for all Core template
-   changes, including SMTP and shared secret pins. After approval the guard
-   acquires the lifecycle lock, pauses and drains mail and invalidates the
-   release before apply. If expiry ran during review, restore ON under
-   maintenance and review a fresh plan.
-   Apply the final Terraform runtime settings including same-site public URLs, exact Web
-   CORS origin, explicit Google callback, host-only Lax cookies, 15-minute access
-   JWTs, seven-day inactivity, thirty-day absolute expiry, and ten sessions.
-   Check the effective Cloud SQL logging settings without printing credentials.
-3. Wait for the guard to finish verification and release the lock. Keep the
-   prior serving route pinned. If an outbox already exists, confirm aggregate backlog and the approved
-   delivery window before resuming the release. Enable/run the manual
-   **Deploy staging** workflow for the CI-approved commit
-   while staging is ON. Serialize privileged Terraform and manual migration work
-   with lifecycle/deployment operations; never start a migration outside their
-   shared operation lock while an OFF operation could run.
-   Preserve the [deployment workflow order](gcp-staging-infrastructure.md#deployment-workflow-and-rollback):
-   prepare all three immutable images (Web with the final Core URL), scan their
-   exact digests and pass the aggregate gate before any candidate or migration.
-   Verify and promote AI, then pause/drain the sender and clear the previous
-   mail release before the Flyway migration through V14. Verify and promote Core
-   and Web and run smoke. Update the paused mail job to the scanned Core digest,
-   verify it and commit the release marker before enabling the schedule under
-   the valid lease.
+   Keep SQL ON and healthy serving revisions pinned for Core changes, including
+   SMTP and shared secrets. Apply same-site public URLs, exact Web CORS origin,
+   the Google callback, host-only Lax cookies, 15-minute access JWTs, seven-day
+   inactivity, 30-day absolute expiry and ten sessions. Check effective SQL
+   logging without printing credentials.
+3. After the guard unlocks, check aggregate outbox backlog and the approved
+   delivery window. Run [Deploy staging](gcp-staging-infrastructure.md#deployment-workflow-and-rollback)
+   for the CI-approved commit under maintenance. Require the three image scans,
+   mail drain, Flyway through V14, candidate checks, smoke and verified sender
+   release in workflow order. Never run a parallel migration or apply.
 4. For Core, verify candidate readiness and authenticated dependency health
    using its pinned health key, plus the workflow's runtime URL/session checks.
    For Web, verify the candidate `/login` probe, which can pass while maintenance

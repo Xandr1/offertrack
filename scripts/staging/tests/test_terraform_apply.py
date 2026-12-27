@@ -157,6 +157,8 @@ class GuardTest(unittest.TestCase):
                     change["after"]["template"][0]["revision"] = revisions[name]
                     if change["before"] == change["after"]:
                         change.update(actions=["no-op"], after_unknown={})
+            if revisions and all(e["change"]["actions"] == ["no-op"] for e in self.plan["resource_changes"]):
+                self.plan["applyable"] = False
             self.path.write_bytes(SENTINEL.encode())
         else:
             self.assertEqual(str(self.path), args[-1])
@@ -215,7 +217,7 @@ class GuardTest(unittest.TestCase):
             guard.run_plan(None, DOMAIN, "runtime.local.tfvars", bootstrap=True)
         self.assertEqual(2, self.commands.count("apply"))
 
-    def test_bootstrap_refuses_unexpected_or_unknown_privileges(self):
+    def test_both_modes_refuse_unexpected_or_unknown_privileges(self):
         for address, field, value in (
                 (IAM, "project", "unrelated"), (IAM, "role_id", "other"), (IAM, "name", ROLE + "Other"),
                 (IAM, "permissions", ["run.operations.get", "run.services.update"]),
@@ -237,7 +239,31 @@ class GuardTest(unittest.TestCase):
                         change["after"][field] = value
                     with self.assertRaises(lc.Failure):
                         guard.run_plan(None, DOMAIN, "runtime.local.tfvars", bootstrap=True)
+                    with self.assertRaises(lc.Failure):
+                        self.run_guard()
                     self.assertNotIn("apply", self.commands)
+
+    def test_deployment_only_replan_exits_without_approval_or_lock(self):
+        self.plan = maintenance_plan(True)
+        self.plan["resource_changes"].pop(0)  # no edge toggle
+        with patch("builtins.input") as approve:
+            self.run_guard()
+        approve.assert_not_called()
+        self.assertIn("No changes", self.output.getvalue())
+        self.assertEqual(["plan", "show", "plan", "show"], self.commands)
+        self.assertFalse(self.http.lock_writes())
+
+    def test_only_complete_unambiguous_noop_plans_can_exit_successfully(self):
+        for invalid in ({"complete": False}, {"errored": True}, {"deferred_changes": [{}]},
+                        {"action_invocations": [{}]}, {"output_changes": {"x": {"actions": ["update"]}}},
+                        {"applyable": True}, {"resource_changes": plan(IAM)["resource_changes"]}):
+            with self.subTest(field=next(iter(invalid))), self.assertRaises(lc.Failure):
+                self.plan = plan()
+                self.plan["applyable"] = False
+                self.plan.update(invalid)
+                self.run_guard()
+        self.assertFalse(self.http.lock_writes())
+        self.assertNotIn("No changes", self.output.getvalue())
 
     def test_close_then_reopen_requires_a_verified_pair(self):
         self.http.maintenance = False
@@ -388,6 +414,20 @@ class GuardTest(unittest.TestCase):
                 self.http.state["mail_release"] = self.http.release_marker()
                 self.http.schedule["state"] = "ENABLED"
 
+    def test_runtime_checks_take_fresh_snapshots_across_pause_and_apply(self):
+        controller = self.controller()
+        read = controller.service
+        observations = []
+
+        def service(name):
+            if name == "core":
+                observations.append((self.http.schedule["state"], self.http.services[name]["generation"]))
+            return read(name)
+
+        controller.service = service
+        guard.guarded(controller, "runtime.local.tfvars")
+        self.assertEqual([("ENABLED", "1"), ("PAUSED", "1"), ("PAUSED", "2")], observations)
+
     def test_lock_excludes_both_directions_even_after_expiry(self):
         controller = self.controller()
         controller.acquire("terraform")
@@ -448,6 +488,15 @@ class GuardTest(unittest.TestCase):
                     generation="3", observedGeneration="3")
         return core
 
+    def recovery_command(self, generation, *args):
+        # A separate CLI invocation must reuse the recorded owner.
+        with patch.object(guard, "Lifecycle", side_effect=lambda *a: self.controller(a[3])), \
+                patch.object(guard.shutil, "which", return_value="gcloud"), \
+                patch("terraform_apply.subprocess.run", return_value=subprocess.CompletedProcess(
+                    ["gcloud"], 0, SENTINEL, "")), \
+                patch.object(sys, "argv", ["guard", "--recover", LOCAL["id"], generation, *args]):
+            self.assertEqual(0, guard.main(), self.output.getvalue())
+
     @patch.dict(os.environ, {"AI_ID_TOKEN": SENTINEL})
     @patch("builtins.input", return_value=LOCAL["id"])
     def test_recovered_partial_on_can_stop_and_start_again(self, _confirm):
@@ -455,14 +504,7 @@ class GuardTest(unittest.TestCase):
             with self.subTest(action=action):
                 self.interrupted_on()
                 core = self.rollback()
-                # Exercise a separate CLI invocation with the recorded owner,
-                # not the controller instance which reserved the lock.
-                with patch.object(guard, "Lifecycle", side_effect=lambda *args: self.controller(args[3])), \
-                        patch.object(guard.shutil, "which", return_value="gcloud"), \
-                        patch("terraform_apply.subprocess.run", return_value=subprocess.CompletedProcess(
-                            ["gcloud"], 0, SENTINEL, "")), \
-                        patch.object(sys, "argv", ["guard", "--recover", LOCAL["id"], str(self.http.generation)]):
-                    self.assertEqual(0, guard.main(), self.output.getvalue())
+                self.recovery_command(str(self.http.generation))
                 self.assertIsNone(self.http.state["lock"])
                 self.assertFalse(self.http.state["run_writes"])
                 if action == "expire":
@@ -512,24 +554,112 @@ class GuardTest(unittest.TestCase):
                       {"trafficStatuses": [dict(core["trafficStatuses"][0], tag="candidate")]}):
             with self.subTest(field=next(iter(drift))), patch.dict(core, drift), self.assertRaises(lc.Failure):
                 guard.recover(self.controller(), LOCAL["id"], generation)
-        self.assertEqual(dict(LOCAL, operation="terraform"), self.http.state["lock"])
+        self.assertEqual(LOCAL["id"], self.http.state["lock"]["id"])
         self.assertEqual(write, self.http.state["run_writes"]["core"])
         guard.recover(self.controller(), LOCAL["id"], generation)
         self.assertEqual({"ai": other}, self.http.state["run_writes"])
 
-    def test_reserved_rollback_requires_exact_owner_and_quiescence(self):
-        self.http.services["core"]["reconciling"] = True
-        guard.guarded(self.controller(), "runtime.local.tfvars", reserve=True)
-        self.assertFalse(self.commands)
+    def stuck_apply(self):
+        core = self.http.services["core"]
+        def partial():
+            self.apply()
+            core["reconciling"] = True
+            raise lc.Failure("Apply failed")
+        self.run_apply = partial
+        with self.assertRaisesRegex(lc.Failure, "Apply failed"):
+            self.run_guard()
+        name = lc.PARENT + "/operations/terraform-core"
+        self.http.operations[name] = {"name": name, "done": True, "error": {"code": 9},
+                                      "metadata": {k: core[k] for k in ("name", "uid", "generation")}}
+        return core, name, str(self.http.generation)
+
+    def test_stuck_apply_recovers_under_original_lock_without_an_unlock_gap(self):
+        core, operation, generation = self.stuck_apply()
+        with patch("builtins.input", return_value=LOCAL["id"]), self.assertRaisesRegex(lc.Failure, "outstanding"):
+            guard.recover(self.controller(), LOCAL["id"], generation)
+        with self.assertRaisesRegex(lc.Failure, "Terraform owns"):
+            guard.guarded(self.controller(), "runtime.local.tfvars", reserve="offertrack-stg-core-prior")
+        for action in ("off", "expire"):
+            with self.assertRaisesRegex(lc.Failure, "Terraform owns"):
+                self.controller(OWNER).execute(action)
+        self.assertEqual("ALWAYS", self.http.sql["settings"]["activationPolicy"])
+        prior = "offertrack-stg-core-prior"
+        with patch("builtins.input", side_effect=[LOCAL["id"], operation]):
+            self.recovery_command(generation, "--reserve-recovery", prior)
+        self.assertTrue(all(lock and lock["id"] == LOCAL["id"] for lock in self.http.lock_writes()))
         self.assertIsNone(self.http.state["mail_release"])
         self.assertEqual("PAUSED", self.http.schedule["state"])
-        generation = str(self.http.generation)
         with patch("builtins.input", return_value=LOCAL["id"]):
             with self.assertRaises(lc.Failure):
                 guard.recover(self.controller(), LOCAL["id"], generation)
-            self.http.services["core"]["reconciling"] = False
+            generation = str(self.http.generation)
+            with self.assertRaises(lc.Failure):
+                guard.recover(self.controller(), LOCAL["id"], generation)
+            core.update(reconciling=False, generation="3", observedGeneration="3")
+            with self.assertRaises(lc.Failure):
+                guard.recover(self.controller(), LOCAL["id"], generation)
+            core.update(traffic=[dict(PIN, revision=prior)], trafficStatuses=[{"revision": prior, "percent": 100}])
             guard.recover(self.controller(), LOCAL["id"], generation)
+        self.clock.pause(9 * 3600)
+        self.assertEqual("off", self.controller(OWNER).execute("expire"))
+        self.assertEqual("NEVER", self.http.sql["settings"]["activationPolicy"])
+
+    def test_unverified_terraform_operation_cannot_authorize_routing(self):
+        _, operation, generation = self.stuck_apply()
+        result = self.http.operations[operation]
+        for change in ({"done": False}, {"name": "other"}, {"metadata": {}},
+                       {"metadata": dict(result["metadata"], name=self.http.services["web"]["name"])},
+                       {"metadata": dict(result["metadata"], generation="1")}):
+            with self.subTest(change=change), patch.dict(result, change), \
+                    patch("builtins.input", side_effect=[LOCAL["id"], operation]), self.assertRaises(lc.Failure):
+                guard.recover(self.controller(), LOCAL["id"], generation, "offertrack-stg-core-prior")
+            self.assertEqual(generation, str(self.http.generation))
+            self.assertEqual(dict(LOCAL, operation="terraform"), self.http.state["lock"])
+
+    def test_change_during_recovery_drain_preserves_retained_apply_lock(self):
+        core, operation, generation = self.stuck_apply()
+        controller = self.controller()
+        def drift(seconds):
+            self.clock.pause(seconds)
+            core.update(generation="3", observedGeneration="3")
+        controller.pause = drift
+        with patch("builtins.input", side_effect=[LOCAL["id"], operation]), self.assertRaisesRegex(lc.Failure, "drain"):
+            guard.recover(controller, LOCAL["id"], generation, "offertrack-stg-core-prior")
+        self.assertEqual(dict(LOCAL, operation="terraform"), self.http.state["lock"])
+        self.assertIsNone(self.http.state["mail_release"])
+
+    @patch("builtins.input", return_value=LOCAL["id"])
+    def test_correct_unused_reservation_without_a_lifecycle_write(self, _confirm):
+        prior = "offertrack-stg-core-prior"
+        guard.guarded(self.controller(), "runtime.local.tfvars", reserve="offertrack-stg-core-wrong")
+        guard.recover(self.controller(), LOCAL["id"], str(self.http.generation), prior)
+        core = self.http.services["core"]
+        core.update(generation="2", observedGeneration="2", traffic=[dict(PIN, revision=prior)],
+                    trafficStatuses=[{"revision": prior, "percent": 100}])
+        generation = str(self.http.generation)
+        with self.assertRaises(lc.Failure):
+            guard.recover(self.controller(), LOCAL["id"], generation, "offertrack-stg-core-other")
+        with patch.dict(core["template"], timeout="10s"), self.assertRaises(lc.Failure):
+            guard.recover(self.controller(), LOCAL["id"], generation)
+        guard.recover(self.controller(), LOCAL["id"], generation)
         self.assertIsNone(self.http.state["lock"])
+
+    @patch("builtins.input", return_value=LOCAL["id"])
+    def test_cancel_untouched_reservation_keeps_write_and_allows_correction(self, _confirm):
+        self.interrupted_on()
+        original = copy.deepcopy(self.http.state["run_writes"])
+        guard.guarded(self.controller(), "runtime.local.tfvars", reserve="offertrack-stg-core-wrong")
+        generation = str(self.http.generation)
+        core = self.http.services["core"]
+        with patch.dict(core["template"], timeout="10s"), self.assertRaises(lc.Failure):
+            guard.recover(self.controller(), LOCAL["id"], generation)
+        guard.recover(self.controller(), LOCAL["id"], generation)
+        self.assertIsNone(self.http.state["lock"])
+        self.assertEqual(original, self.http.state["run_writes"])
+        self.assertIsNone(self.http.state["mail_release"])
+        self.rollback()
+        guard.recover(self.controller(), LOCAL["id"], str(self.http.generation))
+        self.assertFalse(self.http.state["run_writes"])
 
     def test_verification_failure_never_unlocks_an_ambiguous_apply(self):
         def unexpected_rollout():

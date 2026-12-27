@@ -1234,6 +1234,47 @@ class LifecycleTest(unittest.TestCase):
                 self.controller(http).execute("expire")
             self.assertEqual([], http.resource_writes())
 
+    def test_drain_waits_without_polling_and_rechecks_before_sql_stop(self):
+        for fault in ("generation", "enabled", "none"):
+            with self.subTest(fault=fault):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.schedule["state"] = "ENABLED"
+                controller = self.controller(http)
+                def pause(seconds):
+                    self.clock.pause(seconds)
+                    if fault == "generation":
+                        http.services["core"].update(generation="3", observedGeneration="3")
+                    elif fault == "enabled":
+                        http.services["web"]["scaling"] = {"scalingMode": "AUTOMATIC"}
+                controller.pause = pause
+                read = controller.service
+                def check_wait(service):
+                    self.assertFalse(0 < self.clock.seconds < lc.MAIL_DISPATCH_GRACE_SECONDS)
+                    return read(service)
+                controller.service = check_wait
+                if fault == "none":
+                    self.assertEqual("off", controller.execute("off"))
+                else:
+                    with self.assertRaises(lc.Failure):
+                        controller.execute("off")
+                    self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+                    self.assertEqual("stopping", http.state["state"])
+                self.assertGreaterEqual(self.clock.seconds, lc.MAIL_DISPATCH_GRACE_SECONDS)
+
+    def test_interrupted_drain_reuses_deadline_and_respects_budget(self):
+        http = FakeHttp(True)
+        controller = self.controller(http)
+        http.services["core"]["template"]["timeout"] = "3600s"
+        with self.assertRaisesRegex(lc.Failure, "budget"):
+            controller.execute("off")
+        self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
+        deadline = lc.instant(http.state["drain_until"])
+        self.clock.pause((deadline - self.clock.now()).total_seconds() - 150)
+        http.services["core"]["template"]["timeout"] = "60s"
+        self.assertEqual("off", self.controller(http).execute("expire"))
+        self.assertGreaterEqual(self.clock.now(), deadline)
+
     def test_off_drains_older_revision_timeout_and_handles_failed_candidate_condition(self):
         http = FakeHttp(True)
         http.services["core"]["terminalCondition"]["state"] = "CONDITION_FAILED"
@@ -1468,16 +1509,14 @@ class LifecycleTest(unittest.TestCase):
                 if scenario == "preflight":
                     http.busy = 2  # Two Cloud Run reconciliation polls at five seconds each.
                 else:
-                    http.pending_operations = 2  # Preflight reads SQL but does not wait on its operations.
+                    http.pending_operations = 2
                 controller = self.controller(http)
-                with patch.object(controller, "verify_active_runtime", wraps=controller.verify_active_runtime) as verify, \
-                        patch.object(controller, "release", wraps=controller.release) as release:
+                with patch.object(controller, "release", wraps=controller.release) as release:
                     code, summary, stderr = self.run_controller("expire", controller)
                 self.assertEqual(0, code, stderr)
                 release.assert_called_once_with()
                 self.assertEqual(1, sum(lock is None for lock in http.lock_writes()))
                 self.assertTrue(all(lock == dict(OWNER, operation="expire") for lock in http.lock_writes()[:-1]))
-                self.assertEqual(scenario != "preflight", verify.called)
                 if scenario == "still valid":
                     self.assertIn("Unexpired lease verified", summary)
                     self.assertIn(expiry, summary)
