@@ -74,7 +74,7 @@ resource "google_project_iam_custom_role" "lifecycle_state" {
 }
 
 resource "google_storage_bucket_iam_member" "lifecycle_state" {
-  for_each = toset(["lifecycle", "deployer"])
+  for_each = toset(["lifecycle", "deployer", "infra"])
 
   bucket = google_storage_bucket.lifecycle.name
   role   = google_project_iam_custom_role.lifecycle_state.name
@@ -119,6 +119,21 @@ resource "google_project_iam_custom_role" "lifecycle_run" {
   role_id     = "offertrackStgLifecycleRun"
   title       = "OfferTrack staging service activation"
   permissions = ["run.services.get", "run.services.update", "run.revisions.get"]
+}
+
+# Operation names are children of the location, outside service IAM policies.
+resource "google_project_iam_custom_role" "lifecycle_operation" {
+  project     = var.project_id
+  role_id     = "offertrackStgLifecycleOperation"
+  title       = "OfferTrack staging Cloud Run operation status"
+  permissions = ["run.operations.get"]
+}
+
+resource "google_project_iam_member" "lifecycle_operation" {
+  # Keep the exact grant known at plan time, including on first creation.
+  project = var.project_id
+  role    = "projects/${var.project_id}/roles/${google_project_iam_custom_role.lifecycle_operation.role_id}"
+  member  = "serviceAccount:${google_service_account.staging["lifecycle"].email}"
 }
 
 resource "google_cloud_run_v2_service_iam_member" "lifecycle_run" {

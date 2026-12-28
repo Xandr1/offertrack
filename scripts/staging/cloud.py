@@ -42,6 +42,9 @@ class Http:
             with self.opener.open(request, timeout=30) as response:
                 raw = response.read(2_000_001)
         except HTTPError as error:
+            # HTTPError owns the response stream. Python 3.14 can include the
+            # raw server reason in a ResourceWarning if left to the collector.
+            error.close()
             raise ApiFailure(error.code) from None
         except (URLError, TimeoutError, OSError):
             raise Failure("API connection failed or timed out; outcome may be unknown, rerun to reconcile") from None

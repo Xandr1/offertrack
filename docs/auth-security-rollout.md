@@ -46,28 +46,22 @@ The cutover requires a maintenance window and reauthentication. Follow
 
 ## Maintenance-window sequence
 
-1. Notify staging users and apply `auth_maintenance_enabled=true` before
+1. Notify staging users and use the [staging guard](gcp-staging-infrastructure.md#guarded-staging-applies)
+   for a separate `auth_maintenance_enabled=true` apply before
    switching browser traffic. Confirm application/auth routes return 503,
    including with a forged candidate selector; exact deployment probes remain
    available. Restrict old/default Web/Core entry points as configured.
-2. Apply the final Terraform runtime settings: same-site public URLs, exact Web
-   CORS origin, explicit Google callback, host-only Lax cookies, 15-minute access
-   JWTs, seven-day inactivity, thirty-day absolute expiry, and ten sessions.
-   Check the effective Cloud SQL logging settings without printing credentials.
-3. If an outbox already exists, confirm aggregate backlog and the approved
-   delivery window before resuming the release. Enable/run the manual
-   **Deploy staging** workflow for the CI-approved commit
-   while staging is ON. Serialize privileged Terraform and manual migration work
-   with lifecycle/deployment operations; never start a migration outside their
-   shared operation lock while an OFF operation could run.
-   Preserve the [deployment workflow order](gcp-staging-infrastructure.md#deployment-workflow-and-rollback):
-   prepare all three immutable images (Web with the final Core URL), scan their
-   exact digests and pass the aggregate gate before any candidate or migration.
-   Verify and promote AI, then pause/drain the sender and clear the previous
-   mail release before the Flyway migration through V14. Verify and promote Core
-   and Web and run smoke. Update the paused mail job to the scanned Core digest,
-   verify it and commit the release marker before enabling the schedule under
-   the valid lease.
+2. Follow the [ordered change window](gcp-staging-infrastructure.md#ordered-change-window).
+   Keep SQL ON and healthy serving revisions pinned for Core changes, including
+   SMTP and shared secrets. Apply same-site public URLs, exact Web CORS origin,
+   the Google callback, host-only Lax cookies, 15-minute access JWTs, seven-day
+   inactivity, 30-day absolute expiry and ten sessions. Check effective SQL
+   logging without printing credentials.
+3. After the guard unlocks, check aggregate outbox backlog and the approved
+   delivery window. Run [Deploy staging](gcp-staging-infrastructure.md#deployment-workflow-and-rollback)
+   for the CI-approved commit under maintenance. Require the three image scans,
+   mail drain, Flyway through V14, candidate checks, smoke and verified sender
+   release in workflow order. Never run a parallel migration or apply.
 4. For Core, verify candidate readiness and authenticated dependency health
    using its pinned health key, plus the workflow's runtime URL/session checks.
    For Web, verify the candidate `/login` probe, which can pass while maintenance
@@ -80,7 +74,7 @@ The cutover requires a maintenance window and reauthentication. Follow
    controlled end-to-end delivery. Web's public API URL is compiled into its image,
    so a runtime environment change alone is insufficient. Run staging smoke while
    maintenance remains active.
-6. Review and apply the Terraform plan setting
+6. Review and apply a separate guarded maintenance plan setting
    `auth_maintenance_enabled=false`. Confirm normal routes reopen, then
    immediately perform the browser acceptance checks below. Re-enable
    maintenance if a release gate fails.
@@ -278,7 +272,7 @@ CSRF token belongs to a different account. Preserve the authenticated
 `GET /api/me` identity bootstrap without an expected-account header. Deploy matching Core and Web
 revisions in the existing order and keep maintenance until both are ready.
 Preserve queued work, hashes, consumed links and session revocations.
-OFF and pre-migration checks pause the scheduler and drain executions. ON
+OFF, guarded runtime applies and pre-migration checks pause the scheduler and drain executions. ON
 restores delivery only when the serving Core revision and worker UID/generation
 match the recorded release, after dependency health and lease checks. First ON
 under maintenance allows the deployment and migration to establish readiness.
@@ -384,6 +378,12 @@ On failed rollout or acceptance, keep or restore maintenance. Preserve additive
 tables, consumed refresh tokens, session revocations, and cleared passwords.
 Correct the failure, create new immutable images, rerun the ordered workflow,
 and verify again before reopening.
+
+After an incompatible or partial Terraform change, preserve paused mail and
+the missing release marker. Resolve a retained infra lock or stuck route using
+the [operator recovery procedure](gcp-staging-infrastructure.md#local-lock-and-stuck-routing-recovery).
+Only the mail-aware deployment may promote a new candidate and establish
+fresh release evidence.
 
 Preserve the V14 outbox, due times, leases, budgets and prior accepted token
 state. Keep the schedule paused during incompatible rollback. A successful

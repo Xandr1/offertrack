@@ -47,6 +47,9 @@ jobs:
       id-token: write
 
     steps:
+      - name: Reserve three minutes for cleanup within the 60-minute job
+        run: echo "STAGING_DEADLINE=$(($(date +%s) + 57 * 60))" >> "$GITHUB_ENV"
+
       - name: Checkout the CI-approved commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -275,7 +278,7 @@ jobs:
 
           gcloud run services update-traffic "$AI_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
-            --to-latest --clear-tags --quiet
+            --to-revisions="$expected_revision=100" --clear-tags --quiet
           curl --fail --silent --show-error \
             --connect-timeout 5 --max-time 20 --retry 4 --retry-all-errors --retry-delay 2 \
             --header @- \
@@ -380,7 +383,7 @@ jobs:
           echo "Promoting Core candidate"
           gcloud run services update-traffic "$CORE_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
-            --to-latest --clear-tags --quiet
+            --to-revisions="$expected_revision=100" --clear-tags --quiet
           curl --fail --silent --show-error \
             --connect-timeout 5 --max-time 20 --retry 4 --retry-all-errors --retry-delay 2 \
             --output "$response" \
@@ -418,7 +421,7 @@ jobs:
 
           gcloud run services update-traffic "$WEB_SERVICE" \
             --project "$PROJECT_ID" --region "$REGION" \
-            --to-latest --clear-tags --quiet
+            --to-revisions="$expected_revision=100" --clear-tags --quiet
           printf '%s\n' "WEB_URL=$canonical_url" "WEB_REVISION=$expected_revision" >> "$GITHUB_ENV"
 
       - name: Mint a fresh AI ID token for staging smoke

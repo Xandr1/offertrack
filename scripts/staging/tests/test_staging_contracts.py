@@ -90,7 +90,7 @@ class CloudRunContractTest(unittest.TestCase):
         for gated in (job, scheduler, capture, invoker):
             self.assertRegex(gated, r"count\s*=\s*var.enable_cloud_run_runtime \? 1 : 0")
         self.assertIn("image = local.runtime_images.core_api", job)
-        self.assertRegex(job, r"ignore_changes\s*=\s*\[template\[0\]\.template\[0\]\.containers\[0\]\.image\]")
+        self.assertIn("ignore_changes = [client, client_version, template[0].template[0].containers[0].image]", job)
         self.assertIn('egress = "PRIVATE_RANGES_ONLY"', job)
         self.assertRegex(job, r"max_retries\s*=\s*0")
         self.assertRegex(job, r'timeout\s*=\s*"110s"')
@@ -634,7 +634,8 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
         indexes = [self.workflow.index(marker) for marker in ordered_markers]
         self.assertEqual(indexes, sorted(indexes))
         self.assertEqual(3, self.workflow.count("--no-traffic"))
-        self.assertEqual(3, self.workflow.count("--to-latest --clear-tags"))
+        self.assertNotIn("--to-latest", self.workflow)
+        self.assertEqual(3, self.workflow.count('--to-revisions="$expected_revision=100" --clear-tags'))
         migration = self.step("Update and execute the migration job")
         self.assertLess(migration.index("lifecycle.py deploy-check"), migration.index('gcloud run jobs update "$MIGRATION_JOB"'))
         self.assertIn('gcloud run jobs execute "$MIGRATION_JOB"', migration)
@@ -705,7 +706,7 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
                     if re.search(r"\$(?:canonical_url|\{canonical_url\})", line):
                         self.assertNotRegex(line, r"\s(?:==|=|!=)\s")
                 self.assertLess(
-                    step.index("--to-latest --clear-tags"),
+                    step.index('--to-revisions="$expected_revision=100" --clear-tags'),
                     step.index(f'"{service}_URL=$canonical_url"'),
                 )
 
@@ -715,14 +716,14 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
         ]
         self.assertLess(
             ai_step.index('"$candidate_url/health"'),
-            ai_step.index("--to-latest --clear-tags"),
+            ai_step.index('--to-revisions="$expected_revision=100" --clear-tags'),
         )
         self.assertLess(
             ai_step.index('jq -e \'.status == "ok"\''),
-            ai_step.index("--to-latest --clear-tags"),
+            ai_step.index('--to-revisions="$expected_revision=100" --clear-tags'),
         )
         self.assertLess(
-            ai_step.index("--to-latest --clear-tags"),
+            ai_step.index('--to-revisions="$expected_revision=100" --clear-tags'),
             ai_step.index('"$canonical_url/health"'),
         )
         self.assertRegex(
@@ -735,7 +736,7 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
             self.workflow.index("Deploy and verify the Web candidate revision")
         ]
         self.assertLess(
-            core_step.index("--to-latest --clear-tags"),
+            core_step.index('--to-revisions="$expected_revision=100" --clear-tags'),
             core_step.index('"$canonical_url/actuator/health/readiness"'),
         )
         self.assertRegex(
@@ -744,6 +745,8 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
             r'jq -e \'\.status == "UP"\'',
         )
         self.assertIn('"$candidate_url/actuator/health/dependencies"', core_step)
+        self.assertLess(core_step.index('"$candidate_url/actuator/health/dependencies"'),
+                        core_step.index('--to-revisions="$expected_revision=100" --clear-tags'))
         self.assertIn('--next-public-api-url "$core_public_url"', self.image_preparation)
 
         smoke = read("scripts/staging/smoke.sh")
