@@ -532,7 +532,7 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
 5. at the pre-migration lease check, pause the schedule, allow 120 seconds
    for dispatch propagation, drain mail executions and clear the release marker;
 6. update the migration job to the Core digest and wait for a successful
-   execution, including V14;
+   execution, including V14 and V15;
 7. create Core at zero traffic, resolve the dedicated health-secret version
    from that revision, and require readiness plus authenticated dependency
    health without exporting the credential globally;

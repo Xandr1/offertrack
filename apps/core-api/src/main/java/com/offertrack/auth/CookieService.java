@@ -20,6 +20,19 @@ public class CookieService {
     this.clock = clock;
   }
 
+  String registrationCookieName() {
+    return properties.isSecure() ? "__Host-registration" : "registration";
+  }
+
+  void setRegistrationProof(HttpServletResponse response, String proof) {
+    addCookie(
+        response,
+        registrationCookieName(),
+        "/",
+        proof,
+        proof.isEmpty() ? Duration.ZERO : AuthTokenService.REGISTRATION_TTL);
+  }
+
   public void addSessionCookies(HttpServletResponse response, SessionTokens tokens) {
     addCookie(
         response,

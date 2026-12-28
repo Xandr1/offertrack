@@ -18,6 +18,7 @@ public final class BrowserCsrfRequestMatcher implements RequestMatcher {
           "/auth/logout",
           "/auth/refresh",
           "/auth/logout-all",
+          "/auth/email/confirm",
           "/auth/email/verify",
           "/auth/email/verification/resend",
           "/auth/password/forgot",

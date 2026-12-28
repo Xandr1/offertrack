@@ -67,7 +67,8 @@ class FlywayMigrationRunnerTest {
             "users|table",
             "job_applications|table",
             "rate_limit_counters|table",
-            "auth_mail_outbox|table");
+            "auth_mail_outbox|table",
+            "pending_registrations|table");
     assertThat(second.successful()).isTrue();
     assertThat(second.migrationsExecuted()).isZero();
     assertThat(secondHistory).isEqualTo(firstHistory);
@@ -118,7 +119,7 @@ class FlywayMigrationRunnerTest {
     var runner = new FlywayMigrationRunner();
     var first = runner.run(configuration());
     assertThat(first.successful()).isTrue();
-    assertThat(first.migrationsExecuted()).isEqualTo(1);
+    assertThat(first.migrationsExecuted()).isEqualTo(2);
     assertThat(runner.run(configuration()).migrationsExecuted()).isZero();
     assertThat(sessions.authenticates(jwt.verify(existingSession.accessToken()).orElseThrow()))
         .isTrue();
@@ -257,7 +258,7 @@ class FlywayMigrationRunnerTest {
         select table_name, 'table'
         from information_schema.tables
         where table_schema = 'public'
-          and table_name in ('users', 'job_applications', 'application_interviews', 'rate_limit_counters', 'auth_mail_outbox')
+          and table_name in ('users', 'job_applications', 'application_interviews', 'rate_limit_counters', 'auth_mail_outbox', 'pending_registrations')
         order by table_name
         """);
   }

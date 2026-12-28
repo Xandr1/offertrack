@@ -1,6 +1,7 @@
 package com.offertrack.auth;
 
 import com.offertrack.auth.dto.AuthResponse;
+import com.offertrack.auth.dto.ConfirmEmailRequest;
 import com.offertrack.auth.dto.CsrfTokenResponse;
 import com.offertrack.auth.dto.ForgotPasswordRequest;
 import com.offertrack.auth.dto.GenericSuccessResponse;
@@ -70,9 +71,14 @@ public class AuthController {
 
   @PostMapping("/auth/register")
   public RegisterResponse register(
-      @Valid @RequestBody RegisterRequest request, HttpServletRequest httpRequest) {
+      @Valid @RequestBody RegisterRequest request,
+      HttpServletRequest httpRequest,
+      HttpServletResponse response) {
     rateLimitGuard.checkRegistration(request.email(), httpRequest.getRemoteAddr());
-    RegisterResponse result = authService.register(request);
+    String proof = RefreshTokenCodec.generate();
+    RegisterResponse result = authService.register(request, proof);
+    // Keep the response identical for pending, established and Google-only accounts.
+    cookieService.setRegistrationProof(response, proof);
     tokenCleanup.afterAuthOperation();
     return result;
   }
@@ -130,6 +136,21 @@ public class AuthController {
     csrfTokenInvalidationService.invalidate(request, response);
     cookieService.clearSessionCookies(response);
     return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+  }
+
+  @PostMapping("/auth/email/confirm")
+  public VerifyEmailResponse confirmEmail(
+      @Valid @RequestBody ConfirmEmailRequest request,
+      HttpServletRequest httpRequest,
+      HttpServletResponse response) {
+    rateLimitGuard.checkEmailVerification(request.token(), httpRequest.getRemoteAddr());
+    String proof =
+        JwtAuthenticationFilter.cookie(httpRequest, cookieService.registrationCookieName())
+            .orElse(null);
+    VerifyEmailResponse result = authService.confirmEmail(request.token(), proof);
+    if (result.verified()) cookieService.setRegistrationProof(response, "");
+    tokenCleanup.afterAuthOperation();
+    return result;
   }
 
   @PostMapping("/auth/email/verify")

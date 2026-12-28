@@ -71,6 +71,7 @@ export type Settings = z.infer<typeof settingsSchema>;
 
 export type RegisterRequest = {
   email: string;
+  password: string;
 };
 
 export type LoginRequest = {

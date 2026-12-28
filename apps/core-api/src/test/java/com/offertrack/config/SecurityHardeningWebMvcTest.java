@@ -375,7 +375,7 @@ class SecurityHardeningWebMvcTest {
   void validBoundAuthRequestsDelegateToEndpointRateLimitGuards() throws Exception {
     IssuedCsrf issued = issueCsrf();
     String remoteAddress = "203.0.113.42";
-    when(authService.register(any())).thenReturn(new RegisterResponse(true));
+    when(authService.register(any(), any())).thenReturn(new RegisterResponse(true));
     when(authService.verifyEmail(any()))
         .thenReturn(new com.offertrack.auth.dto.VerifyEmailResponse(true));
     when(authService.resendVerificationEmail(any())).thenReturn(new GenericSuccessResponse(true));
@@ -408,7 +408,7 @@ class SecurityHardeningWebMvcTest {
                 "/auth/email/verify",
                 issued,
                 """
-                {"token":"verification-token-value","newPassword":"valid synthetic passphrase"}
+                {"token":"verification-token-value","newPassword":"valid synthetic passphrase 1"}
                 """,
                 remoteAddress))
         .andExpect(status().isOk());
@@ -438,7 +438,7 @@ class SecurityHardeningWebMvcTest {
                 "/auth/password/reset",
                 issued,
                 """
-                {"token":"reset-token-value","newPassword":"valid synthetic passphrase"}
+                {"token":"reset-token-value","newPassword":"valid synthetic passphrase 1"}
                 """,
                 remoteAddress))
         .andExpect(status().isOk());

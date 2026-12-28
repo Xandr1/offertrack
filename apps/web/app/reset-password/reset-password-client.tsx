@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useState } from "react";
+import { newPasswordError, passwordHelp } from "@/lib/auth/new-password";
 import { useRecoveryToken } from "@/lib/auth/use-recovery-token";
 import { getPasswordValidationMessage, resetPassword } from "@/lib/api";
 import { getRequestErrorMessage } from "@/lib/request-errors";
@@ -39,6 +40,12 @@ const ResetPasswordForm = ({ token, isCurrent }: ResetPasswordFormProps) => {
 
     if (!token) {
       setError("Open the password reset link from your email.");
+      return;
+    }
+
+    const message = newPasswordError(newPassword);
+    if (message) {
+      setError(message);
       return;
     }
 
@@ -96,7 +103,7 @@ const ResetPasswordForm = ({ token, isCurrent }: ResetPasswordFormProps) => {
             required
           />
           <p className={textStyles.helper} id="reset-password-help">
-            Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.
+            {passwordHelp}
           </p>
         </div>
 

@@ -7,6 +7,7 @@ import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -43,10 +44,18 @@ public class AuthService {
     this.clock = clock;
   }
 
-  public RegisterResponse register(RegisterRequest request) {
+  public RegisterResponse register(RegisterRequest request, String proof) {
     String email = normalizeEmail(request.email());
+    String passwordHash = passwordService.hash(request.password());
     userRepository.insertPendingIfAbsent(email, OffsetDateTime.now(clock));
-    enqueueVerificationIfPending(email);
+    pendingRegistration(email)
+        .ifPresent(
+            user -> {
+              UUID mailId = outbox.enqueue(user, AuthMailPurpose.EMAIL_VERIFICATION);
+              // A repeated submit must never rebind an already queued or in-flight link.
+              if (mailId != null)
+                authTokenService.saveRegistration(user.id(), mailId, proof, passwordHash);
+            });
     return new RegisterResponse(true);
   }
 
@@ -89,31 +98,42 @@ public class AuthService {
 
   public VerifyEmailResponse verifyEmail(VerifyEmailRequest request) {
     UUID userId = authTokenService.findUser(request.token(), AuthTokenPurpose.EMAIL_VERIFICATION);
-    String passwordHash = passwordService.hash(request.newPassword());
+    return completeRegistration(
+        userId, request.token(), passwordService.hash(request.newPassword()), request.name(), null);
+  }
+
+  public VerifyEmailResponse confirmEmail(String token, String proof) {
+    UUID userId = authTokenService.findUser(token, AuthTokenPurpose.EMAIL_VERIFICATION);
+    return completeRegistration(userId, token, null, null, proof);
+  }
+
+  private VerifyEmailResponse completeRegistration(
+      UUID userId, String token, String passwordHash, String name, String proof) {
     userRepository
         .lockById(userId)
         .filter(this::isPendingRegistration)
         .orElseThrow(InvalidAuthTokenException::new);
     if (sessions.hasActiveSessionLocked(userId)) throw new InvalidAuthTokenException();
     OffsetDateTime now = OffsetDateTime.now(clock);
-    authTokenService.consumeToken(
-        userId, request.token(), AuthTokenPurpose.EMAIL_VERIFICATION, now);
-    userRepository.completeRegistration(userId, passwordHash, request.name(), now);
+    if (passwordHash == null) {
+      passwordHash = authTokenService.pendingPassword(userId, token, proof, now).orElse(null);
+      if (passwordHash == null) return new VerifyEmailResponse(false);
+    }
+    authTokenService.consumeToken(userId, token, AuthTokenPurpose.EMAIL_VERIFICATION, now);
+    userRepository.completeRegistration(userId, passwordHash, name, now);
     authTokenService.consumeAllForUser(userId);
     outbox.cancelLinks(userId);
     return new VerifyEmailResponse(true);
   }
 
   public GenericSuccessResponse resendVerificationEmail(ResendVerificationRequest request) {
-    enqueueVerificationIfPending(normalizeEmail(request.email()));
+    pendingRegistration(normalizeEmail(request.email()))
+        .ifPresent(user -> outbox.enqueue(user, AuthMailPurpose.EMAIL_VERIFICATION));
     return new GenericSuccessResponse(true);
   }
 
-  private void enqueueVerificationIfPending(String email) {
-    userRepository
-        .lockByEmail(email)
-        .filter(this::isPendingRegistration)
-        .ifPresent(user -> outbox.enqueue(user, AuthMailPurpose.EMAIL_VERIFICATION));
+  private Optional<User> pendingRegistration(String email) {
+    return userRepository.lockByEmail(email).filter(this::isPendingRegistration);
   }
 
   private boolean isPendingRegistration(User user) {

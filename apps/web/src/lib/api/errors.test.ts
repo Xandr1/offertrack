@@ -5,12 +5,13 @@ const validationError = (field: string, message: string, status = 400, code = "V
 
 describe("password validation wording", () => {
   it.each([
-    "Password must be at least 15 characters",
-    "Password must be at most 64 characters",
-    "Password must be at most 72 UTF-8 bytes",
+    "Use at least 8 characters",
+    "Password is too long",
+    "Include at least 1 letter",
+    "Include at least 1 number",
     "Password must contain valid Unicode",
     "Password must not contain line breaks",
-    "Password is too common or predictable. Choose a different password",
+    "Choose a less common password",
   ])("preserves server feedback: %s", message => {
     const error = validationError("newPassword", message);
     expect(getPasswordValidationMessage(error)).toBe(message);

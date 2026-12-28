@@ -130,7 +130,8 @@ public class AuthMailDispatcher {
       return false;
     }
     if (prepared.purpose().tokenPurpose() != null) {
-      tokens.activateToken(user.id(), prepared.purpose().tokenPurpose(), prepared.token(), now);
+      tokens.activateToken(
+          user.id(), prepared.purpose().tokenPurpose(), prepared.token(), now, current.getId());
     }
     outbox.complete(current, now);
     return true;

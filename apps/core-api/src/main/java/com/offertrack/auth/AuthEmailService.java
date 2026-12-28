@@ -31,11 +31,14 @@ public class AuthEmailService {
     message.setSubject("Verify your OfferTrack email");
     message.setText(
         """
-        Open this link to verify your email address and set your OfferTrack password:
+        Confirm your email to finish creating your OfferTrack account.
+        Open the link in the browser where you signed up to use the password you chose.
+        In another browser, or if prompted, set a password when you verify.
 
         %s
 
-        This link expires in 24 hours. If you did not request it, you can ignore this email.
+        This link expires in 24 hours. If you did not sign up, ignore this email.
+        Do not share the link or confirm a registration you did not start.
         """
             .formatted(verificationUrl));
 

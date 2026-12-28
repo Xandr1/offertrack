@@ -12,6 +12,11 @@ public final class NewPasswordValidator implements ConstraintValidator<NewPasswo
           "123456",
           "123456789",
           "password",
+          "password1",
+          "password123",
+          "password123!",
+          "qwerty123",
+          "welcome1",
           "qwerty",
           "123456789012345",
           "1234567890123456",
@@ -29,31 +34,25 @@ public final class NewPasswordValidator implements ConstraintValidator<NewPasswo
 
   @Override
   public boolean isValid(String value, ConstraintValidatorContext context) {
-    if (value == null || value.isBlank()) return true; // Presence is checked separately.
-    // HTML password inputs cannot round-trip carriage returns or line feeds.
-    if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) {
-      context.disableDefaultConstraintViolation();
-      context
-          .buildConstraintViolationWithTemplate("Password must not contain line breaks")
-          .addConstraintViolation();
-      return false;
-    }
-    if (value.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) {
-      context.disableDefaultConstraintViolation();
-      context.buildConstraintViolationWithTemplate("Password is required").addConstraintViolation();
-      return false;
-    }
+    String error = validationError(value);
+    if (error == null) return !BLOCKED.contains(value.toLowerCase(Locale.ROOT));
+    context.disableDefaultConstraintViolation();
+    context.buildConstraintViolationWithTemplate(error).addConstraintViolation();
+    return false;
+  }
+
+  private static String validationError(String value) {
+    if (value == null || value.isEmpty()) return "Password is required";
     int length = value.codePointCount(0, value.length());
-    if (length < 15 || length > 64) {
-      context.disableDefaultConstraintViolation();
-      context
-          .buildConstraintViolationWithTemplate(
-              length < 15
-                  ? "Password must be at least 15 characters"
-                  : "Password must be at most 64 characters")
-          .addConstraintViolation();
-      return false;
-    }
-    return !BLOCKED.contains(value.toLowerCase(Locale.ROOT));
+    if (length > 64) return "Password is too long";
+    String byteError = PasswordByteLengthValidator.lengthError(value);
+    if (byteError != null) return byteError;
+    // HTML password inputs cannot round-trip carriage returns or line feeds.
+    if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0)
+      return "Password must not contain line breaks";
+    if (length < 8) return "Use at least 8 characters";
+    if (value.codePoints().noneMatch(Character::isLetter)) return "Include at least 1 letter";
+    if (value.codePoints().noneMatch(Character::isDigit)) return "Include at least 1 number";
+    return null;
   }
 }

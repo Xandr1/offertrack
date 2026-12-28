@@ -5,17 +5,14 @@ import static java.lang.annotation.RetentionPolicy.RUNTIME;
 
 import jakarta.validation.Constraint;
 import jakarta.validation.Payload;
-import jakarta.validation.constraints.NotBlank;
 import java.lang.annotation.Retention;
 import java.lang.annotation.Target;
 
 @Target({FIELD, METHOD, PARAMETER, RECORD_COMPONENT})
 @Retention(RUNTIME)
-@NotBlank(message = "Password is required")
-@PasswordByteLength
 @Constraint(validatedBy = NewPasswordValidator.class)
 public @interface NewPassword {
-  String message() default "Password is too common or predictable. Choose a different password";
+  String message() default "Choose a less common password";
 
   Class<?>[] groups() default {};
 

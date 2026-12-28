@@ -4,7 +4,8 @@ import { FormEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { getPasswordValidationMessage, verifyEmail } from "@/lib/api";
+import { confirmEmail, getPasswordValidationMessage, verifyEmail } from "@/lib/api";
+import { newPasswordError, passwordHelp } from "@/lib/auth/new-password";
 import { useRecoveryToken } from "@/lib/auth/use-recovery-token";
 import { getRequestErrorMessage } from "@/lib/request-errors";
 import { buttonStyles, formStyles, pageStyles, textStyles } from "@/lib/styles";
@@ -32,36 +33,68 @@ function VerifyEmailForm({ token, isCurrent }: { token: string; isCurrent: () =>
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [verified, setVerified] = useState(false);
+  const [step, setStep] = useState<"confirm" | "password" | "verified">("confirm");
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (pending.current || !isCurrent()) return;
-    if (!newPassword || newPassword !== confirmPassword) {
-      setError("Passwords must match.");
-      return;
+    if (step === "password") {
+      const message = newPasswordError(newPassword);
+      if (message || newPassword !== confirmPassword) {
+        setError(message ?? "Passwords must match.");
+        return;
+      }
     }
 
     pending.current = true;
     setIsSubmitting(true);
     setError(null);
     try {
-      await verifyEmail({ token, newPassword, name: name.trim() || undefined });
+      const result = step === "confirm"
+        ? await confirmEmail(token)
+        : await verifyEmail({ token, newPassword, name: name.trim() || undefined });
       if (isCurrent()) {
         setNewPassword("");
         setConfirmPassword("");
         setName("");
-        setVerified(true);
+        setStep(result.verified ? "verified" : "password");
       }
     } catch (requestError) {
       if (!isCurrent()) return;
       setError(getPasswordValidationMessage(requestError) ?? getRequestErrorMessage(requestError));
-      setIsSubmitting(false);
-      pending.current = false;
+    } finally {
+      if (isCurrent()) {
+        setIsSubmitting(false);
+        pending.current = false;
+      }
     }
   }
 
-  if (verified) return <VerifyEmailStatus status="success" />;
+  if (step === "verified") return <VerifyEmailStatus status="success" />;
+
+  if (step === "confirm") {
+    return (
+      <Card variant="auth">
+        <h1 className={textStyles.pageTitle}>Confirm your email</h1>
+        <p className={textStyles.description}>
+          Only confirm if you signed up for OfferTrack and chose the password in this browser.
+        </p>
+        <form className={pageStyles.authForm} onSubmit={handleSubmit}>
+          {error && <div className={formStyles.error} role="alert">{error}</div>}
+          <Button type="submit" variant="primary" disabled={isSubmitting}>
+            {isSubmitting ? "Confirming..." : "Confirm email"}
+          </Button>
+          <Button type="button" variant="secondary" disabled={isSubmitting} onClick={() => {
+            setError(null);
+            setStep("password");
+          }}>
+            Set a different password
+          </Button>
+        </form>
+        <VerificationLinkFooter />
+      </Card>
+    );
+  }
 
   return (
     <Card variant="auth">
@@ -81,7 +114,7 @@ function VerifyEmailForm({ token, isCurrent }: { token: string; isCurrent: () =>
             required
           />
           <p className={textStyles.helper} id="verify-email-password-help">
-            Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.
+            {passwordHelp}
           </p>
         </div>
         <div>

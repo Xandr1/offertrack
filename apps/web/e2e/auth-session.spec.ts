@@ -126,11 +126,13 @@ for (const reset of [false, true]) {
 
   test(`${operation} shows human-readable password validation`, async ({ page }) => {
     await assertPasswordFeedback(page, reset, [
-      ["x".repeat(14), "Password must be at least 15 characters"],
-      ["😀".repeat(14), "Password must be at least 15 characters"],
-      ["x".repeat(65), "Password must be at most 64 characters"],
-      ["x".repeat(13) + "😀".repeat(15), "Password must be at most 72 UTF-8 bytes"],
-      ["offertrackpassword", "Password is too common or predictable. Choose a different password"],
+      ["a123456", "Use at least 8 characters"],
+      ["a1" + "😀".repeat(5), "Use at least 8 characters"],
+      ["x".repeat(64) + "1", "Password is too long"],
+      ["x".repeat(12) + "1" + "😀".repeat(15), "Password is too long"],
+      ["12345678!", "Include at least 1 letter"],
+      ["only letters", "Include at least 1 number"],
+      ["OfferTrack123456", "Choose a less common password"],
     ]);
   });
 
@@ -138,18 +140,19 @@ for (const reset of [false, true]) {
     test.skip(process.env.APP_ENV !== "e2e" || baseURL !== "http://127.0.0.1:13000" ||
       api !== "http://127.0.0.1:18080", "Requires the isolated local E2E services.");
     await assertPasswordFeedback(page, reset, [
-      ["x".repeat(15), "Link is invalid or expired."],
-      ["😀".repeat(15), "Link is invalid or expired."],
-      ["x".repeat(64), "Link is invalid or expired."],
-      ["x".repeat(12) + "😀".repeat(15), "Link is invalid or expired."],
-      [" a single class phrase ", "Link is invalid or expired."],
+      ["x1234567", "Link is invalid or expired."],
+      ["Ж١" + "😀".repeat(6), "Link is invalid or expired."],
+      ["x".repeat(63) + "1", "Link is invalid or expired."],
+      ["x".repeat(11) + "1" + "😀".repeat(15), "Link is invalid or expired."],
+      [" a phrase 8! ", "Link is invalid or expired."],
     ]);
   });
 }
 
 async function assertPasswordFeedback(page: Page, reset: boolean, cases: [string, string][]) {
   await page.goto((reset ? "/reset-password" : "/verify-email") + "#token=" + "r".repeat(43));
-  await expect(page.getByText("Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.")).toBeVisible();
+  if (!reset) await page.getByRole("button", { name: "Set a different password" }).click();
+  await expect(page.getByText("Use a unique password with at least 8 characters, including at least 1 letter and 1 number")).toBeVisible();
   for (const [value, message] of cases) {
     const prefix = reset ? "reset-password" : "verify-email";
     await fillAuthFields(page, {
@@ -207,11 +210,14 @@ test("verification replaces a link on the same document without carrying credent
     }
   });
 
-  async function openFragment(fragment: string, heading = "Set your password") {
+  async function openFragment(fragment: string, heading = "Confirm your email") {
     await page.evaluate(hash => { window.location.hash = hash; }, fragment);
     await page.getByRole("heading", { name: heading, exact: true }).waitFor({ timeout: 5000 });
     await page.waitForFunction(() => location.hash === "", undefined, { timeout: 5000 });
     expect(await page.locator("main").getAttribute("data-same-document")).toBe("true");
+    if (heading === "Confirm your email") {
+      await page.getByRole("button", { name: "Set a different password" }).click();
+    }
   }
 
   try {
@@ -263,15 +269,17 @@ test("local Mailpit registration and reset require committed links and explicit 
   const mailpit = "http://127.0.0.1:58025/api/v1";
   let submissions = 0;
   page.on("request", sent => {
-    if (sent.method() === "POST" && sent.url() === api + "/auth/email/verify") submissions++;
+    if (sent.method() === "POST" && [api + "/auth/email/verify", api + "/auth/email/confirm"].includes(sent.url())) submissions++;
   });
 
   try {
     await page.goto("/register");
     await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
-    await expect(page.getByLabel(/password/i)).toHaveCount(0);
-    await fillAuthFields(page, { "register-email": address });
-    await page.getByRole("button", { name: "Send verification link", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Continue with Google" })).toHaveAttribute("href", api + "/auth/oauth2/google/start");
+    await expect(page.locator("form input")).toHaveCount(2);
+    await expect(page.getByRole("button", { name: "Resend verification link" })).toHaveCount(0);
+    await fillAuthFields(page, { "register-email": address, "register-password": initialPassword });
+    await page.getByRole("button", { name: "Sign up", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
 
     const seenMessages = new Set<string>();
@@ -327,7 +335,7 @@ test("local Mailpit registration and reset require committed links and explicit 
       try {
         // Avoid putting the fragment in a navigation step title.
         await page.evaluate(url => { window.location.assign(url); }, link);
-        await page.getByRole("heading", { name: "Set your password" }).waitFor({ timeout: 5000 });
+        await page.getByRole("heading", { name: "Confirm your email" }).waitFor({ timeout: 5000 });
       } catch {
         throw new Error("Could not open the verification form.");
       }
@@ -342,21 +350,29 @@ test("local Mailpit registration and reset require committed links and explicit 
     await openVerificationLink();
     expect(await page.locator("main").getAttribute("data-same-document")).toBe("true");
     expect(submissions).toBe(0);
-    await fillAuthFields(page, {
-      "verify-email-password": "offertrackpassword",
-      "verify-email-confirm": "offertrackpassword",
-    });
-    await page.getByRole("button", { name: "Verify email and set password" }).click();
-    await expect(page.locator("form").getByRole("alert")).toHaveText(
-      "Password is too common or predictable. Choose a different password",
-    );
-    await fillAuthFields(page, {
-      "verify-email-password": initialPassword,
-      "verify-email-confirm": initialPassword,
-    });
-    await page.getByRole("button", { name: "Verify email and set password" }).click();
+    const otherBrowser = await browser.newContext({ baseURL });
+    try {
+      const otherTab = await otherBrowser.newPage();
+      await otherTab.goto("/verify-email");
+      await expect(otherTab.getByRole("heading", { name: "Verification link missing" })).toBeVisible();
+      await otherTab.evaluate(url => { window.location.assign(url); }, link);
+      await expect(otherTab.getByRole("heading", { name: "Confirm your email" })).toBeVisible();
+      await otherTab.getByRole("button", { name: "Confirm email" }).click({ timeout: 5000 });
+      await expect(otherTab.getByRole("heading", { name: "Set your password" })).toBeVisible();
+      await fillAuthFields(otherTab, {
+        "verify-email-password": "OfferTrack123456",
+        "verify-email-confirm": "OfferTrack123456",
+      });
+      await otherTab.getByRole("button", { name: "Verify email and set password" }).click();
+      await expect(otherTab.locator("form").getByRole("alert")).toHaveText("Choose a less common password");
+    } finally {
+      await otherBrowser.close();
+    }
+    await expect(page.getByLabel(/password/i)).toHaveCount(0);
+    await page.getByRole("button", { name: "Confirm email" }).click();
     await expect(page.getByRole("heading", { name: "Email verified" })).toBeVisible();
-    expect(submissions).toBe(2);
+    expect(submissions).toBe(1);
+    expect((await context.cookies(api)).some(cookie => cookie.name === "registration")).toBe(false);
     const cookieNames = (await context.cookies(api + "/auth/refresh")).map(cookie => cookie.name);
     expect(cookieNames).not.toContain("access_token");
     expect(cookieNames).not.toContain("refresh_token");
@@ -461,6 +477,9 @@ test("local Mailpit registration and reset require committed links and explicit 
         await context.clearCookies();
         await context.addCookies(savedCookies);
       }
+      const signedInTab = await context.newPage();
+      await signedInTab.goto("/dashboard");
+      await expect(signedInTab.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
       await page.goto("/forgot-password");
       await expect(page.getByRole("heading", { name: "Reset password" })).toBeVisible();
       await fillAuthFields(page, { "forgot-password-email": address });
@@ -480,6 +499,11 @@ test("local Mailpit registration and reset require committed links and explicit 
       await page.getByRole("button", { name: "Reset password", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Password reset" })).toBeVisible();
       expect(resetSubmissions).toBe(1);
+      await signedInTab.reload();
+      await expect(signedInTab).toHaveURL(/\/login$/);
+      await expect(page.getByRole("heading", { name: "Password reset" })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login");
+      await signedInTab.close();
       const notice = await receiveMail("Your OfferTrack password changed");
       expect(notice.includes(newPassword)).toBe(false);
       for (const session of [context, another]) {

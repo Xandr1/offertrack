@@ -7,6 +7,8 @@ import { register, resendVerificationEmail } from "@/lib/api";
 import { getRequestErrorMessage, resolveRequestError } from "@/lib/request-errors";
 import { clearAuthSessionQueries } from "@/lib/auth-session-cache";
 import { useFreshAuthSession } from "@/lib/auth/use-fresh-auth-session";
+import { GoogleAction } from "@/components/auth/google-action";
+import { newPasswordError, passwordHelp } from "@/lib/auth/new-password";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -17,6 +19,7 @@ export default function RegisterPage() {
   const queryClient = useQueryClient();
   const session = useFreshAuthSession();
   const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [registeredEmail, setRegisteredEmail] = useState<string | null>(null);
@@ -29,6 +32,11 @@ export default function RegisterPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const message = newPasswordError(password);
+    if (message) {
+      setError(message);
+      return;
+    }
     await requestLink(email.trim(), false);
   }
 
@@ -39,8 +47,9 @@ export default function RegisterPage() {
     setIsSubmitting(true);
 
     try {
-      const send = resend ? resendVerificationEmail : register;
-      await send({ email: address });
+      if (resend) await resendVerificationEmail({ email: address });
+      else await register({ email: address, password });
+      setPassword("");
       setRegisteredEmail(address);
     } catch (requestError) {
       const resolvedError = await resolveRequestError(requestError);
@@ -94,9 +103,9 @@ export default function RegisterPage() {
     <main className={pageStyles.centered}>
       <Card variant="auth">
         <h1 className={textStyles.pageTitle}>Create account</h1>
-        <p className={textStyles.description}>
-          Enter your email to get a link and set your password.
-        </p>
+        <p className={textStyles.description}>Start with your job search tracker</p>
+
+        <GoogleAction divider="or sign up with your email" />
 
         <form onSubmit={handleSubmit} className={pageStyles.authForm}>
           <div>
@@ -113,19 +122,25 @@ export default function RegisterPage() {
             />
           </div>
 
+          <div>
+            <label className={`block ${textStyles.label}`} htmlFor="register-password">Password</label>
+            <Input
+              id="register-password"
+              autoComplete="new-password"
+              aria-describedby="register-password-help"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              type="password"
+              variant="auth"
+              required
+            />
+            <p className={`${textStyles.helper} text-balance`} id="register-password-help">{passwordHelp}</p>
+          </div>
+
           {error && <div className={formStyles.error} role="alert">{error}</div>}
 
           <Button variant="primary" disabled={isSubmitting} type="submit">
-            Send verification link
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={isSubmitting}
-            onClick={(event) => {
-              if (event.currentTarget.form?.reportValidity()) void requestLink(email.trim(), true);
-            }}
-          >
-            Resend verification link
+            {isSubmitting ? "Signing up..." : "Sign up"}
           </Button>
         </form>
 
