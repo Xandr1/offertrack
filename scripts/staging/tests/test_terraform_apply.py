@@ -230,6 +230,23 @@ class GuardTest(unittest.TestCase):
             guard.run_plan(None, DOMAIN, "runtime.local.tfvars", bootstrap=True)
         self.assertEqual(2, self.commands.count("apply"))
 
+    def test_refreshed_bucket_id_keeps_exact_bootstrap_checks(self):
+        self.plan = plan(STATE)
+        self.plan["applyable"] = False
+        change = self.plan["resource_changes"][0]["change"]
+        refreshed = dict(change["after"], bucket=f"b/{lc.BUCKET}")
+        change.update(actions=["no-op"], before=copy.deepcopy(refreshed), after=refreshed, after_unknown={})
+        original = copy.deepcopy(self.plan)
+        self.assertEqual((None, {}), guard.classify(self.plan, DOMAIN))
+        self.assertEqual(original, self.plan)
+        for side in ("before", "after"):
+            for wrong in ("b/other", f"b/b/{lc.BUCKET}", f"other/{lc.BUCKET}"):
+                with self.subTest(side=side, bucket=wrong), patch.dict(change[side], bucket=wrong):
+                    with self.assertRaises(lc.Failure):
+                        guard.classify(self.plan, DOMAIN)
+        with patch.dict(refreshed["condition"][0], expression="true"), self.assertRaises(lc.Failure):
+            guard.classify(self.plan, DOMAIN)
+
     def test_both_modes_refuse_unexpected_or_unknown_privileges(self):
         for address, field, value in (
                 (IAM, "project", "unrelated"), (IAM, "role_id", "other"), (IAM, "name", ROLE + "Other"),

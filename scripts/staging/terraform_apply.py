@@ -77,7 +77,12 @@ def verify_bootstrap(entry):
         # Optional provider descriptions have no effect on IAM evaluation.
         after["condition"] = [{k: v for k, v in c.items() if k != "description"}
                               for c in after.get("condition") or []]
-    before = change.get("before")
+    before = dict(change.get("before") or {})
+    if "bucket" in expected:
+        # Google records b/<name> when it reads a bucket IAM member.
+        for value in (before, after):
+            if value.get("bucket") == f"b/{BUCKET}":
+                value["bucket"] = BUCKET
     require((not before or all(before.get(k) == expected[k] for k in ("project", "role_id", "bucket") if k in expected))
             and all(after.get(key) == value for key, value in expected.items()),
             "Bootstrap requires the exact staging role, principals and lifecycle object condition")
