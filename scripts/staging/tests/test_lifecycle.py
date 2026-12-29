@@ -543,6 +543,18 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("operator action required", self.output.getvalue())
         self.assertNotIn(SENTINEL, self.output.getvalue())
 
+    def test_on_preserves_deployment_maintenance_and_points_to_redeploy(self):
+        http = FakeHttp()
+        for matcher in http.edge["pathMatchers"]:
+            matcher["routeRules"][-1]["priority"] = DEPLOYMENT_GATE
+        before = copy.deepcopy(http.edge)
+        code, summary, _ = self.run_controller("on", self.controller(http))
+        self.assertEqual(0, code)
+        self.assertEqual(before, http.edge)
+        self.assertIn("Observed maintenance: enabled (deployment)", summary)
+        self.assertIn("Deploy staging", self.output.getvalue())
+        self.assertNotIn("Terraform", self.output.getvalue())
+
     def test_legacy_adoption_under_maintenance_does_not_infer_mail_readiness(self):
         http = FakeHttp()
         http.state = None

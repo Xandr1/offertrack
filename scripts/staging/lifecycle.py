@@ -1018,6 +1018,11 @@ class Lifecycle:
         self.poll(lambda: self.http.health(f"https://staging.{self.domain}/login", {}, None), 180, "Web readiness")
 
     def on(self, hours, renew):
+        def observe_maintenance():
+            _, owner = self.edge.read()
+            self.maintenance = f"enabled ({owner})" if owner else "disabled"
+            return owner
+
         services = self.preflight()
         require(not any(item.get("tag") for value in services.values() for key in ("traffic", "trafficStatuses")
                         for item in value.get(key, [])), "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
@@ -1025,9 +1030,9 @@ class Lifecycle:
         try:
             schedule = self.schedule()
             self.check_schedule(schedule)
-            self.maintenance = self.maintenance_enabled()
+            owner = observe_maintenance()
             verified = self.mail_release_matches(services["core"], self.mail_job())
-            require(verified or self.maintenance is True, "Mail-aware deployment required before activation outside maintenance")
+            require(verified or owner, "Mail-aware deployment required before activation outside maintenance")
             if schedule["state"] == "ENABLED" and (
                     self.state["state"] != "on" or not verified):
                 self.set_mail_schedule(schedule, False)
@@ -1051,14 +1056,16 @@ class Lifecycle:
             self.phase = "mail-ready"
             verified = self.mail_release_matches(core, self.mail_job())
             if not verified:
-                self.maintenance = self.maintenance_enabled()
-                require(self.maintenance is True, "Mail-aware deployment required before activation outside maintenance")
+                owner = observe_maintenance()
+                require(owner, "Mail-aware deployment required before activation outside maintenance")
             self.set_mail_schedule(self.schedule(), verified)
             if not verified:
                 self.mail_status = "paused; successful mail-aware deployment required"
                 print("staging-lifecycle: infrastructure healthy; mail release pending")
-            print("staging-lifecycle: auth_maintenance_enabled=" + str(self.maintenance).lower())
-            if self.maintenance:
+            print(f"staging-lifecycle: observed maintenance {self.maintenance}")
+            if owner == "deployment":
+                print("staging-lifecycle: fix the failed phase and rerun Deploy staging to reopen automatically")
+            elif owner == "manual":
                 print("staging-lifecycle: operator action required: use the Terraform-controlled auth-security rollout before reopening application traffic")
             self.save(state="on", phase="ready", mail_release=self.state.get("mail_release") if verified else None)
         except (Exception, KeyboardInterrupt):
@@ -1223,8 +1230,8 @@ def write_summary(operation, result=None, lifecycle=None, *, failed=False):
     if lifecycle and lifecycle.verified_expiry:
         label = "Last confirmed lease expiry (UTC)" if failed else "Lease expiry (UTC)"
         lines.append(f"- {label}: {stamp(instant(lifecycle.verified_expiry))}")
-    if lifecycle and type(lifecycle.maintenance) is bool:
-        lines.append(f"- Observed maintenance: {'enabled' if lifecycle.maintenance else 'disabled'}")
+    if lifecycle and lifecycle.maintenance:
+        lines.append(f"- Observed maintenance: {lifecycle.maintenance}")
     if lifecycle and lifecycle.mail_status:
         lines.append(f"- Auth mail: {lifecycle.mail_status}")
     try:

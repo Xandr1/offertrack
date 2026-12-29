@@ -588,8 +588,9 @@ Terraform reserves **1000** for operator control. The
 tracks rule priority but omits rule descriptions. For a security cutover,
 use the guarded `true` plan before deploying. It can also take over a failed
 deployment by changing only those two priorities. Do not apply a `false`
-plan to clear failed deployment gates. Mixed rules or unrelated drift require operator investigation
-and reconciliation before retrying. Never edit lifecycle metadata to reopen.
+plan to clear failed deployment gates. ON reports which owner holds the window.
+Mixed rules or unrelated drift require operator investigation and reconciliation
+before retrying. Never edit lifecycle metadata to reopen.
 
 AI failure stops before migration. Migration failure stops before Core and Web.
 Failed candidates leave serving traffic pinned. A smoke failure after promotion
@@ -687,7 +688,8 @@ For each normal apply, use the Python command above with the current local
 inputs. It impersonates infra for the backend and provider. Review the
 configuration and sanitized summary before typing `apply`. For IAM, check the
 principal, scope, role and permission changes. Resolve unknown inputs first.
-The guard rejects conditional grants outside the protected bootstrap set.
+The guard accepts conditional grants only for the protected bootstrap and
+the exact [deployer browser resources](#deployment-workflow-and-rollback).
 Planning and approval leave expiry free to run. Any intervening lifecycle
 write invalidates approval. The guard checks and applies the same saved plan
 under the shared lock, verifies the result, then unlocks. Rerun after stale
