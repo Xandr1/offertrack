@@ -56,12 +56,17 @@ OUTPUTS = {"conditions", "create_time", "creator", "effective_annotations", "eff
            "terminal_condition", "terraform_labels", "traffic_statuses", "update_time", "uri", "urls"}
 
 
+def unknown_paths(value, path=()):
+    if isinstance(value, (dict, list)):
+        children = value.items() if isinstance(value, dict) else enumerate(value)
+        for key, child in children:
+            yield from unknown_paths(child, path + (key,))
+    elif value is not False:
+        yield path, value
+
+
 def unknown(value, outputs=()):
-    if isinstance(value, dict):
-        return any(unknown(item) for key, item in value.items() if key not in outputs)
-    if isinstance(value, list):
-        return any(unknown(item) for item in value)
-    return value is not False
+    return any(not path or path[0] not in outputs for path, _ in unknown_paths(value))
 
 
 def verify_bootstrap(entry):
@@ -128,6 +133,21 @@ def maintenance_shape(edge, enabled):
                     "Unexpected maintenance rule")
         result[matcher["name"]] = dict(matcher, route_rules=[r for r in rules if r not in gates])
     return result
+
+
+def check_maintenance_inputs(change, enabled):
+    allowed = {("fingerprint",)}
+    # Google 7.45 can compute an omitted max_stream_duration when adding a
+    # route action. Only the new 503 rules validated by maintenance_shape qualify.
+    if enabled is True:
+        for i, matcher in enumerate(change["after"].get("path_matcher", [])):
+            for j, rule in enumerate(matcher.get("route_rules", [])):
+                actions = rule.get("route_action", [])
+                if (rule.get("priority") == 1000 and len(actions) == 1
+                        and actions[0].get("max_stream_duration") in (None, [])):
+                    allowed.add(("path_matcher", i, "route_rules", j, "route_action", 0, "max_stream_duration"))
+    require(all(flag is True and path in allowed for path, flag in unknown_paths(change["after_unknown"])),
+            "Unknown maintenance input; resolve it and replan")
 
 
 def image(value, job):
@@ -205,16 +225,16 @@ def classify(plan, domain, bootstrap=False):
         require(address in RUNTIME or address == EDGE, "Unrecognized resource change; split the plan")
         require(actions == ["update"] and before["project"] == after["project"] == PROJECT,
                 "Only in-place staging updates are supported")
-        outputs = {"fingerprint"} if address == EDGE else OUTPUTS
-        require(not unknown(change["after_unknown"], outputs),
-                "Unknown runtime input; resolve it and replan")
         if address == EDGE:
             enabled = variables["auth_maintenance_enabled"]["value"]
+            check_maintenance_inputs(change, enabled)
             require(type(enabled) is bool and before["name"] == after["name"] == "offertrack-stg-browser"
                     and maintenance_shape(before, not enabled) == maintenance_shape(after, enabled),
                     "Only an isolated maintenance toggle is supported")
             kinds.add("close" if enabled else "open")
             continue
+        require(not unknown(change["after_unknown"], OUTPUTS),
+                "Unknown runtime input; resolve it and replan")
         job = RUNTIME[address] in {JOB, MAIL_JOB}
         require(variables["auth_maintenance_enabled"]["value"] is True,
                 "Runtime changes require maintenance to remain enabled")
