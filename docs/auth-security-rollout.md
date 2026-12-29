@@ -178,10 +178,15 @@ token and IP quotas.
    with a new mail intent gets a separate bcrypt hash and a digest of the random
    browser proof. The user row, pending data and credential-free intent commit
    together. A failed commit returns a sanitized 503.
-2. **Check your email** and the email-only form at `/register?resend=1` use
+2. **Check your email**, the email-only form at `/register?resend=1` and the
+   unverified sign-in prompt use
    `POST /auth/email/verification/resend` with `{email}`. Missing and expired
    links offer this form. A successful request shows the same feedback for
-   every address. Only the matching unexpired registration cookie can associate
+   every address. The first resend is available immediately. Each successful
+   request starts a two-minute countdown for that address in the mounted form.
+   HTTP 429 follows `Retry-After`. Other failures allow immediate retry.
+   Server quotas still apply across reloads, tabs and flows.
+   Only the matching unexpired registration cookie can associate
    a new mail intent with the pending password. Resending never extends the
    30-minute deadline or changes an already queued or in-flight intent.
    For a matching resend, the original shortcut stays active until SMTP

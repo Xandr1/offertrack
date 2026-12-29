@@ -2,9 +2,10 @@
 
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { ApiError, getCurrentUser } from "@/lib/api";
+import { ApiError, getCurrentUser, login, resendVerificationEmail } from "@/lib/api";
+import { emitAuthEvent } from "@/lib/auth-coordinator";
 import { queryKeys } from "@/lib/query-keys";
 import { LoginClient } from "./login-client";
 
@@ -19,6 +20,8 @@ jest.mock("next/navigation", () => ({
 jest.mock("@/lib/api", () => ({
   ...jest.requireActual("@/lib/api"),
   getCurrentUser: jest.fn(),
+  login: jest.fn(),
+  resendVerificationEmail: jest.fn(),
 }));
 
 const mockedGetCurrentUser = jest.mocked(getCurrentUser);
@@ -26,6 +29,40 @@ const mockedGetCurrentUser = jest.mocked(getCurrentUser);
 describe("LoginClient session verification", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    emitAuthEvent("signed-in");
+  });
+
+  it("uses the same server wait and resend cooldown for unverified sign-ins", async () => {
+    emitAuthEvent("signed-out");
+    jest.mocked(login).mockRejectedValue(new ApiError(403, '{"code":"EMAIL_NOT_VERIFIED"}'));
+    const resend = jest.mocked(resendVerificationEmail)
+      .mockRejectedValueOnce(new ApiError(429, "", "15"))
+      .mockResolvedValue({ ok: true });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><LoginClient /></QueryClientProvider>);
+    const email = await screen.findByLabelText("Email");
+    const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+    jest.useFakeTimers();
+    fireEvent.change(email, { target: { value: "first@example.invalid" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+    await act(async () => { fireEvent.click(button("Sign in")); });
+    await act(async () => { fireEvent.click(button("Resend verification email")); });
+    expect(screen.getByRole("alert").textContent).toMatch(/Too many requests/);
+    expect(button("Resend in 00:15").disabled).toBe(true);
+    act(() => jest.advanceTimersByTime(15_000));
+    await act(async () => { fireEvent.click(button("Resend verification email")); });
+    expect(screen.getByRole("status").textContent).toBe("New link requested.");
+    expect(button("Resend in 02:00").disabled).toBe(true);
+    expect(resend).toHaveBeenCalledTimes(2);
+    expect(resend).toHaveBeenCalledWith({ email: "first@example.invalid" });
+    fireEvent.change(email, { target: { value: "second@example.invalid" } });
+    await act(async () => { fireEvent.click(button("Sign in")); });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(button("Resend verification email").disabled).toBe(false);
   });
 
   it("does not redirect from stale auth after a fresh unauthorized response", async () => {

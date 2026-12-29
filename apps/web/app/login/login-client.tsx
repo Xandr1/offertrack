@@ -3,15 +3,11 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  getErrorMessage,
-  login,
-  resendVerificationEmail,
-} from "@/lib/api";
+import { getErrorMessage, login } from "@/lib/api";
 import { clearAuthSessionQueries } from "@/lib/auth-session-cache";
 import { useFreshAuthSession } from "@/lib/auth/use-fresh-auth-session";
+import { useVerificationResend } from "@/lib/auth/use-verification-resend";
 import {
-  getRequestErrorMessage,
   isEmailNotVerifiedError,
   resolveRequestError,
 } from "@/lib/request-errors";
@@ -31,11 +27,8 @@ export const LoginClient = () => {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [requiresEmailVerification, setRequiresEmailVerification] =
-    useState(false);
-  const [isResendingVerification, setIsResendingVerification] = useState(false);
-  const [resendMessage, setResendMessage] = useState<string | null>(null);
-  const [resendError, setResendError] = useState<string | null>(null);
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
+  const verification = useVerificationResend(email);
 
   const session = useFreshAuthSession();
 
@@ -54,9 +47,7 @@ export const LoginClient = () => {
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError(null);
-    setRequiresEmailVerification(false);
-    setResendMessage(null);
-    setResendError(null);
+    setUnverifiedEmail(null);
     setIsSubmitting(true);
 
     try {
@@ -65,7 +56,7 @@ export const LoginClient = () => {
       router.push("/dashboard");
     } catch (requestError) {
       if (isEmailNotVerifiedError(requestError)) {
-        setRequiresEmailVerification(true);
+        setUnverifiedEmail(email);
         return;
       }
 
@@ -76,33 +67,14 @@ export const LoginClient = () => {
     }
   };
 
-  const handleResendVerification = async () => {
-    setIsResendingVerification(true);
-    setResendMessage(null);
-    setResendError(null);
-
-    try {
-      await resendVerificationEmail({ email });
-      setResendMessage("If this address needs verification, you’ll receive another link.");
-    } catch (requestError) {
-      setResendError(getRequestErrorMessage(requestError));
-    } finally {
-      setIsResendingVerification(false);
-    }
-  };
-
   const handleEmailChange = (value: string) => {
     setEmail(value);
-    setRequiresEmailVerification(false);
-    setResendMessage(null);
-    setResendError(null);
+    setUnverifiedEmail(null);
   };
 
   const handlePasswordChange = (value: string) => {
     setPassword(value);
-    setRequiresEmailVerification(false);
-    setResendMessage(null);
-    setResendError(null);
+    setUnverifiedEmail(null);
   };
 
   if (session.status === "verifying") {
@@ -169,12 +141,13 @@ export const LoginClient = () => {
           <LoginGoogleOAuthErrorMessage oauthError={oauthError} />
           {sessionError && <div className={formStyles.error}>{sessionError}</div>}
           {error && <div className={formStyles.error}>{error}</div>}
-          {requiresEmailVerification && (
+          {unverifiedEmail === email && (
             <LoginEmailVerificationMessage
-              isResending={isResendingVerification}
-              resendError={resendError}
-              resendMessage={resendMessage}
-              onResend={handleResendVerification}
+              isResending={verification.sending}
+              countdown={verification.countdown}
+              resendError={verification.error}
+              resendMessage={verification.message}
+              onResend={verification.resend}
             />
           )}
 
@@ -212,6 +185,7 @@ export const LoginGoogleOAuthErrorMessage = ({
 
 type LoginEmailVerificationMessageProps = {
   isResending: boolean;
+  countdown: string | null;
   resendError: string | null;
   resendMessage: string | null;
   onResend: () => void;
@@ -219,6 +193,7 @@ type LoginEmailVerificationMessageProps = {
 
 export const LoginEmailVerificationMessage = ({
   isResending,
+  countdown,
   resendError,
   resendMessage,
   onResend,
@@ -227,13 +202,13 @@ export const LoginEmailVerificationMessage = ({
     <p>Please verify your email before signing in.</p>
     <Button
       className="mt-3"
-      disabled={isResending}
+      disabled={isResending || !!countdown}
       onClick={onResend}
       variant="secondary"
     >
-      {isResending ? "Sending..." : "Resend verification email"}
+      {countdown ?? (isResending ? "Sending..." : "Resend verification email")}
     </Button>
-    {resendMessage && <p className="mt-2 text-amber-900">{resendMessage}</p>}
-    {resendError && <p className="mt-2 text-red-700">{resendError}</p>}
+    {resendMessage && <p className="mt-2 text-amber-900" role="status">{resendMessage}</p>}
+    {resendError && <p className="mt-2 text-red-700" role="alert">{resendError}</p>}
   </div>
 );

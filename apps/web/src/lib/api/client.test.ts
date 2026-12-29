@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { authState, emitAuthEvent } from "../auth-coordinator";
-import { login, logout, logoutAll } from "./auth";
+import { login, logout, logoutAll, resendVerificationEmail } from "./auth";
 import { ApiError } from "./errors";
 import { clearCsrfToken, request } from "./client";
 
@@ -36,6 +36,19 @@ describe("API client CSRF handling", () => {
     clearCsrfToken();
     emitAuthEvent("signed-out");
     emitAuthEvent("signed-in");
+  });
+
+  it("exposes the retry delay from the final resend response after CSRF replay", async () => {
+    const limited = jsonResponse({ code: "RATE_LIMITED" }, 429);
+    limited.headers.set("Retry-After", "137");
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ token: "old", headerName: "X-XSRF-TOKEN" }))
+      .mockResolvedValueOnce(jsonResponse({ code: "CSRF_INVALID" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ token: "new", headerName: "X-XSRF-TOKEN" }))
+      .mockResolvedValueOnce(limited);
+    await expect(resendVerificationEmail({ email: "person@example.invalid" }))
+      .rejects.toMatchObject({ status: 429, retryAfter: "137" });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it("does not send an A mutation when the identity changes during its CSRF request", async () => {

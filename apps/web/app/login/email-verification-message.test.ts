@@ -11,15 +11,16 @@ describe("LoginEmailVerificationMessage", () => {
     const markup = renderToStaticMarkup(
       React.createElement(LoginEmailVerificationMessage, {
         isResending: false,
+        countdown: null,
         resendError: null,
-        resendMessage: "Another verification email has been sent.",
+        resendMessage: "New link requested.",
         onResend: () => undefined,
       }),
     );
 
     expect(markup).toContain("Please verify your email before signing in.");
     expect(markup).toContain("Resend verification email");
-    expect(markup).toContain("Another verification email has been sent.");
+    expect(markup).toContain("New link requested.");
   });
 });
 

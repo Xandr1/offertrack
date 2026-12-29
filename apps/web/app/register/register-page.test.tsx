@@ -1,6 +1,6 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { register, resendVerificationEmail } from "@/lib/api";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { ApiError, NetworkError, register, resendVerificationEmail } from "@/lib/api";
 import RegisterPage from "./page";
 
 jest.mock("next/navigation", () => ({
@@ -23,10 +23,23 @@ const resend = jest.mocked(resendVerificationEmail);
 const address = "new-user@example.invalid";
 
 beforeEach(() => {
+  jest.useFakeTimers();
   history.replaceState(null, "", "/register");
   start.mockReset().mockResolvedValue({ emailVerificationRequired: true });
   resend.mockReset().mockResolvedValue({ ok: true });
 });
+
+afterEach(() => { jest.useRealTimers(); });
+
+const resendButton = (name = "Resend verification link") =>
+  screen.getByRole("button", { name }) as HTMLButtonElement;
+
+function expectConfirmation() {
+  const email = screen.getByText(address, { selector: "strong" });
+  expect(email.parentElement?.textContent).toBe(
+    `Check your inbox at ${address} for a verification link. If you haven’t received it within 5 minutes, check your spam folder.`,
+  );
+}
 
 const password = "  Ža!٢bc";
 
@@ -51,15 +64,34 @@ it("offers the existing Google flow and one email/password form, with resend onl
   signUp(password);
   await screen.findByRole("heading", { name: "Check your email" });
   expect(start).toHaveBeenCalledWith({ email: address, password });
-  expect(screen.getByText(/^If .* needs verification/)).toBeTruthy();
+  expectConfirmation();
   expect(screen.getByRole("link", { name: "Sign in" }).getAttribute("href")).toBe("/login");
 
-  fireEvent.click(screen.getByRole("button", { name: "Resend verification link" }));
-  await waitFor(() => {
-    expect(resend).toHaveBeenCalledWith({ email: address });
-    expect(screen.getByRole("button", { name: "Resend verification link" })).toBeTruthy();
+  expect(resendButton().disabled).toBe(false);
+  let finish!: () => void;
+  resend.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true }); }));
+  const button = resendButton();
+  fireEvent.click(button);
+  fireEvent.click(button);
+  fireEvent.submit(button.form!);
+  expect(button.disabled).toBe(true);
+  expect(resend).toHaveBeenCalledTimes(1);
+  expect(resend).toHaveBeenCalledWith({ email: address });
+  await act(async () => { finish(); });
+  expect(screen.getByRole("status").textContent).toBe("New link requested.");
+  expect(resendButton("Resend in 02:00").disabled).toBe(true);
+  act(() => jest.advanceTimersByTime(1000));
+  expect(resendButton("Resend in 01:59").disabled).toBe(true);
+  fireEvent.submit(button.form!);
+  expect(resend).toHaveBeenCalledTimes(1);
+  act(() => {
+    jest.setSystemTime(Date.now() + 119_000);
+    document.dispatchEvent(new Event("visibilitychange"));
   });
-  expect(screen.getByRole("status").textContent).toContain("New link requested");
+  expect(resendButton().disabled).toBe(false);
+  await act(async () => { fireEvent.click(resendButton()); });
+  expect(resend).toHaveBeenCalledTimes(2);
+  expect(resendButton("Resend in 02:00").disabled).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Back to registration" }));
   expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
   expect(start).toHaveBeenCalledTimes(1);
@@ -72,11 +104,57 @@ it("requests a replacement link with email alone and gives generic feedback", as
   expect(screen.queryByLabelText("Password")).toBeNull();
   expect(screen.queryByRole("link", { name: "Continue with Google" })).toBeNull();
   fireEvent.change(screen.getByLabelText("Email"), { target: { value: address } });
-  fireEvent.click(screen.getByRole("button", { name: "Resend verification link" }));
-  expect((await screen.findByRole("status")).textContent).toContain("New link requested");
-  expect(screen.getByText(/^If .* needs verification/)).toBeTruthy();
+  await act(async () => { fireEvent.click(resendButton()); });
+  expect(screen.getByRole("status").textContent).toBe("New link requested.");
+  expectConfirmation();
+  expect(resendButton("Resend in 02:00").disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Use a different email" }));
+  fireEvent.change(screen.getByLabelText("Email"), { target: { value: "other@example.invalid" } });
+  expect(resendButton().disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText("Email"), { target: { value: address.toUpperCase() } });
+  expect(resendButton("Resend in 02:00").disabled).toBe(true);
   expect(resend).toHaveBeenCalledWith({ email: address });
   expect(start).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["137", "02:17", 137],
+  ["Thu, 01 Jan 1970 00:01:07 GMT", "01:07", 67],
+  ["invalid", "02:00", 120],
+] as const)("respects Retry-After %s without duplicate form submissions", async (header, label, seconds) => {
+  jest.setSystemTime(0);
+  history.replaceState(null, "", "/register?resend=1");
+  resend.mockRejectedValueOnce(new ApiError(429, "", header));
+  const { unmount } = render(<RegisterPage />);
+  fireEvent.change(screen.getByLabelText("Email"), { target: { value: address } });
+  await act(async () => { fireEvent.click(resendButton()); });
+  expect(screen.getByRole("alert").textContent).toMatch(/Too many requests/);
+  const button = resendButton("Resend in " + label);
+  expect(button.disabled).toBe(true);
+  fireEvent.submit(button.form!);
+  expect(resend).toHaveBeenCalledTimes(1);
+  act(() => jest.advanceTimersByTime(seconds * 1000));
+  expect(resendButton().disabled).toBe(false);
+  await act(async () => { fireEvent.click(resendButton()); });
+  expectConfirmation();
+  expect(screen.queryByRole("alert")).toBeNull();
+  act(() => jest.advanceTimersByTime(0));
+  expect(jest.getTimerCount()).toBe(1);
+  unmount();
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+it.each([new NetworkError(), new ApiError(503, "")])("allows immediate retry after %s", async error => {
+  resend.mockRejectedValueOnce(error);
+  render(<RegisterPage />);
+  signUp(password);
+  await screen.findByRole("heading", { name: "Check your email" });
+  await act(async () => { fireEvent.click(resendButton()); });
+  expect(screen.getByRole("alert")).toBeTruthy();
+  expect(resendButton().disabled).toBe(false);
+  await act(async () => { fireEvent.click(resendButton()); });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(resendButton("Resend in 02:00").disabled).toBe(true);
 });
 
 it("rejects oversized passwords without truncation", () => {

@@ -59,7 +59,8 @@ const readSuccessfulJson = <T,>(
   schema: z.ZodType<T>,
 ): T => {
   if (!response.ok) {
-    throw new ApiError(response.status, text);
+    const retryAfter = response.status === 429 ? response.headers.get("Retry-After") : null;
+    throw new ApiError(response.status, text, retryAfter);
   }
 
   if (!text) {

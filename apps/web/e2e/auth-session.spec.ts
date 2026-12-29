@@ -259,13 +259,50 @@ test("verification replaces a link on the same document without carrying credent
     await page.getByRole("link", { name: "Request a new verification link" }).click();
     await expect(page.getByRole("heading", { name: "Request a new verification link" })).toBeVisible();
     await expect(page.locator("form input")).toHaveCount(1);
-    await fillAuthFields(page, { "register-email": "unknown-" + randomUUID() + "@e2e.invalid" });
-    await page.getByRole("button", { name: "Resend verification link" }).click();
-    await expect(page.getByRole("status")).toContainText("New link requested");
-    await expect(page.getByText(/^If .* needs verification/)).toBeVisible();
+    await page.setViewportSize({ width: 320, height: 640 });
+    const address = "unknown-long-address-" + randomUUID() + "@e2e.invalid";
+    await fillAuthFields(page, { "register-email": address });
+    await page.locator("#register-email").press("Enter");
+    await expect(page.getByRole("status")).toHaveText("New link requested.");
+    await expect(page.getByRole("button", { name: /^Resend in / })).toBeDisabled();
+    await expect(page.locator("main strong")).toHaveText(address);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   } finally {
     await context.close();
   }
+});
+
+test("local login resend waits for Retry-After and restores the action after success", async ({ page, baseURL }) => {
+  test.skip(process.env.APP_ENV !== "e2e" || baseURL !== "http://127.0.0.1:13000" ||
+    api !== "http://127.0.0.1:18080", "Requires the isolated local E2E services.");
+  const headers = { "Access-Control-Allow-Origin": baseURL!, "Access-Control-Allow-Credentials": "true" };
+  await page.route(api + "/auth/login", route => route.fulfill({
+    status: 403, headers, json: { code: "EMAIL_NOT_VERIFIED" },
+  }));
+  let requests = 0;
+  await page.route(api + "/auth/email/verification/resend", route => {
+    requests++;
+    return route.fulfill(requests === 1 ? {
+      status: 429, headers: { ...headers, "Access-Control-Expose-Headers": "Retry-After", "Retry-After": "75" },
+      json: { code: "RATE_LIMITED" },
+    } : { status: 200, headers, json: { ok: true } });
+  });
+  await page.clock.install();
+  await page.goto("/login");
+  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+  await fillAuthFields(page, { "login-email": "unverified@e2e.invalid", "login-password": "Synthetic-" + randomUUID() });
+  await page.getByRole("button", { name: "Sign in" }).click();
+  const resend = page.getByRole("button", { name: "Resend verification email" });
+  await resend.click();
+  await expect(page.locator("form").getByRole("alert")).toContainText("Too many requests");
+  await expect(page.getByRole("button", { name: /^Resend in 01:1/ })).toBeDisabled();
+  await page.clock.fastForward(75_000);
+  await resend.press("Enter");
+  await expect(page.getByRole("status")).toHaveText("New link requested.");
+  await expect(page.getByRole("button", { name: /^Resend in / })).toBeDisabled();
+  await page.clock.fastForward(120_000);
+  await expect(resend).toBeEnabled();
+  expect(requests).toBe(2);
 });
 
 test("local Mailpit registration and reset require committed links and explicit submission", async ({ page, context, request, baseURL, browser }) => {
@@ -289,6 +326,11 @@ test("local Mailpit registration and reset require committed links and explicit 
     await fillAuthFields(page, { "register-email": address, "register-password": initialPassword });
     await page.getByRole("button", { name: "Sign up", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
+    await expect(page.getByText(
+      `Check your inbox at ${address} for a verification link. If you haven’t received it within 5 minutes, check your spam folder.`,
+      { exact: true },
+    )).toBeVisible();
+    await expect(page.getByRole("button", { name: "Resend verification link" })).toBeEnabled();
 
     const seenMessages = new Set<string>();
     async function receiveMail(subject: string, purpose?: "email_verification" | "password_reset"): Promise<string> {
@@ -336,7 +378,8 @@ test("local Mailpit registration and reset require committed links and explicit 
 
     const link = await receiveMail("Verify your OfferTrack email", "email_verification");
     await page.getByRole("button", { name: "Resend verification link" }).click();
-    await expect(page.getByRole("status")).toContainText("New link requested");
+    await expect(page.getByRole("status")).toHaveText("New link requested.");
+    await expect(page.getByRole("button", { name: /^Resend in / })).toBeDisabled();
     const resent = await receiveMail("Verify your OfferTrack email", "email_verification");
     expect(resent !== link).toBe(true);
 
