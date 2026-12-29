@@ -23,6 +23,12 @@ from maintenance import DEPLOYMENT_GATE, GATE_OWNERS, MANUAL_GATE
 ROOT = Path(__file__).resolve().parents[2] / "infra/terraform/staging"
 EDGE = "google_compute_url_map.browser[0]"
 OPERATION_ROLE = "offertrackStgLifecycleOperation"
+EDGE_ROLES = {
+    "google_project_iam_custom_role.deployment_edge": (
+        "offertrackStgDeploymentEdge", {"compute.urlMaps.get", "compute.urlMaps.update", "compute.backendServices.use"}),
+    "google_project_iam_custom_role.deployment_edge_operation": (
+        "offertrackStgEdgeOperation", {"compute.globalOperations.get"}),
+}
 BOOTSTRAP = {
     "google_project_iam_custom_role.lifecycle_operation": {
         "project": PROJECT, "role_id": OPERATION_ROLE, "permissions": ["run.operations.get"]},
@@ -94,6 +100,22 @@ def verify_bootstrap(entry):
             "Bootstrap requires the exact staging role, principals and lifecycle object condition")
 
 
+def verify_edge_role(entry, create_allowed):
+    role_id, permissions = EDGE_ROLES[entry["address"]]
+    name = f"projects/{PROJECT}/roles/{role_id}"
+    change = entry["change"]
+    role = change["after"]
+    require(entry["type"] == "google_project_iam_custom_role" and entry["mode"] == "managed"
+            and ((change["actions"] == ["no-op"] and change["before"] == role)
+                 or (create_allowed and change["actions"] == ["create"] and change["before"] is None))
+            and role.get("project") == PROJECT and role.get("role_id") == role_id
+            and role.get("name", name) == role.get("id", name) == name and not role.get("deleted")
+            and role.get("stage", "GA") == "GA" and isinstance(role.get("permissions"), list)
+            and sorted(role["permissions"]) == sorted(permissions)
+            and not unknown(change.get("before_sensitive", {})) and not unknown(change.get("after_sensitive", {})),
+            "Expected exact staging edge roles. Use --bootstrap-edge-roles for creation only")
+
+
 def iam_summary(resource, value):
     # Omit free text, Terraform instance keys and arbitrary IAM conditions.
     patterns = IAM_SCOPES[resource]
@@ -106,13 +128,15 @@ def iam_summary(resource, value):
                 "Unsupported IAM permissions")
         return dict(scope, stage=stage, permissions=sorted(permissions))
     member, role = value.get("member") or "", value.get("role") or ""
+    if role in {f"projects/{PROJECT}/roles/{name}" for name, _ in EDGE_ROLES.values()}:
+        require(resource == "google_project_iam_member"
+                and member == f"serviceAccount:offertrack-stg-deployer@{PROJECT}.iam.gserviceaccount.com",
+                "Unexpected deployment edge principal")
     if role == f"projects/{PROJECT}/roles/offertrackStgDeploymentEdge":
         require(len(value.get("condition") or []) == 1, "Missing deployment edge condition")
         condition, = value["condition"]
         expression = condition["expression"]
-        require(resource == "google_project_iam_member"
-                and member == f"serviceAccount:offertrack-stg-deployer@{PROJECT}.iam.gserviceaccount.com"
-                and condition["title"] == "OnlyStagingBrowserResource"
+        require(condition["title"] == "OnlyStagingBrowserResource"
                 and re.fullmatch(rf"resource\.name == 'projects/{PROJECT}/global/"
                                  r"(urlMaps/offertrack-stg-browser|backendServices/offertrack-stg-(web|core)-(candidate|stable))'",
                                  expression), "Unsupported deployment edge grant")
@@ -198,10 +222,14 @@ def revision_resets(plan):
     return revisions
 
 
-def classify(plan, domain, bootstrap=False):
+def classify(plan, domain, bootstrap=False, *, edge_roles=False):
     require(plan["format_version"].split(".")[0] == "1" and plan["errored"] is False
-            and (bootstrap or plan["complete"] is True) and not plan.get("deferred_changes")
+            and (bootstrap or edge_roles or plan["complete"] is True) and not plan.get("deferred_changes")
             and not plan.get("action_invocations"), "Unsupported, incomplete or inapplicable plan")
+    if edge_roles:
+        require(not bootstrap and sorted(e["address"] for e in plan["resource_changes"]) == sorted(EDGE_ROLES)
+                and all(c["actions"] == ["no-op"] for c in plan.get("output_changes", {}).values()),
+                "Only the two deployment edge roles can be bootstrapped")
     variables = plan["variables"]
     for key, expected in (("project_id", PROJECT), ("project_number", NUMBER), ("region", REGION),
                           ("staging_base_domain", domain), ("enable_cloud_run_runtime", True)):
@@ -215,6 +243,8 @@ def classify(plan, domain, bootstrap=False):
         require(not entry.get("previous_address") and not change.get("importing"), "Split state moves and imports")
         if address in BOOTSTRAP:
             verify_bootstrap(entry)
+        if address in EDGE_ROLES:
+            verify_edge_role(entry, edge_roles)
         if actions == ["no-op"]:
             require(not unknown(change.get("after_unknown", {})), "Unknown no-op inputs")
             continue
@@ -270,7 +300,7 @@ def classify(plan, domain, bootstrap=False):
                     "Deploy a verified explicit revision first; Terraform cannot change traffic or scaling")
         kinds.add("runtime")
     if not changes:
-        require(plan["complete"] is True and plan["applyable"] is False
+        require((edge_roles or plan["complete"] is True) and plan["applyable"] is False
                 and all(e["change"]["actions"] == ["no-op"] for e in plan["resource_changes"])
                 and all(c["actions"] == ["no-op"] for c in plan.get("output_changes", {}).values()),
                 "Incomplete or ambiguous empty plan")
@@ -384,22 +414,24 @@ def acquire(controller, generation=None):
     print(f"staging-apply: owner={controller.owner['id']} generation={controller.generation}", flush=True)
 
 
-def run_plan(controller, domain, var_file, *, bootstrap=False):
+def run_plan(controller, domain, var_file, *, bootstrap=False, edge_roles=False):
+    require(not (bootstrap and edge_roles), "Choose one bootstrap scope")
     require(re.fullmatch(r"[a-zA-Z0-9_-]+\.local\.tfvars", var_file), "Use an ignored staging .local.tfvars basename")
     if not bootstrap:
         # Review is read-only. Even a completed intervening operation changes
         # the GCS generation, invalidating approval before any side effects.
         state, generation = controller.store.read()
         require(state["lock"] is None, "Terraform or GitHub owns staging; wait for release and replan")
-    targets = [f"-target={name}" for name in sorted(BOOTSTRAP)] if bootstrap else []
+    scope = EDGE_ROLES if edge_roles else BOOTSTRAP if bootstrap else {}
+    targets = [f"-target={name}" for name in sorted(scope)]
     with tempfile.TemporaryDirectory(prefix="staging-") as directory:
         path = Path(directory) / "apply.tfplan"
 
         def create_plan(revisions):
             terraform("plan", "-input=false", f"-var-file={var_file}", f"-out={path}", *targets,
-                      "-var=unchanged_service_revisions=" + json.dumps(revisions), bootstrap=bootstrap)
+                      "-var=unchanged_service_revisions=" + json.dumps(revisions), bootstrap=bool(scope))
             digest = hashlib.sha256(path.read_bytes()).digest()
-            plan = json.loads(terraform("show", "-json", str(path), bootstrap=bootstrap))
+            plan = json.loads(terraform("show", "-json", str(path), bootstrap=bool(scope)))
             require(hashlib.sha256(path.read_bytes()).digest() == digest, "Saved plan changed during review")
             return plan, digest
 
@@ -412,7 +444,7 @@ def run_plan(controller, domain, var_file, *, bootstrap=False):
             unchanged = {entry["address"] for entry in plan["resource_changes"] if entry["change"]["actions"] == ["no-op"]}
             require(all(f"google_cloud_run_v2_service.{s}[0]" in unchanged for s in revisions),
                     "Deployment drift did not resolve; replan")
-        kind, changes = classify(plan, domain, bootstrap)
+        kind, changes = classify(plan, domain, bootstrap, edge_roles=edge_roles)
         if not changes:
             print("No changes")
             return
@@ -445,7 +477,7 @@ def run_plan(controller, domain, var_file, *, bootstrap=False):
         require(hashlib.sha256(path.read_bytes()).digest() == digest, "Saved plan changed; refusing apply")
         controller.budget(900)
         controller.phase = "applying"
-        terraform("apply", "-input=false", str(path))
+        terraform("apply", "-input=false", str(path), bootstrap=edge_roles)
         prerequisites(controller, kind, changes, applied=True)
         controller.phase = "verified"
 
@@ -536,13 +568,13 @@ def recover(controller, owner_id=None, generation=None, prior=None):
     controller.release(**changes)
 
 
-def guarded(controller, var_file, reserve=None):
+def guarded(controller, var_file, reserve=None, *, edge_roles=False):
     try:
         if reserve:
             acquire(controller)
             recover(controller, prior=reserve)
         else:
-            run_plan(controller, controller.domain, var_file)
+            run_plan(controller, controller.domain, var_file, edge_roles=edge_roles)
     finally:
         if controller.phase == "applying":
             # The provider or a detached CLI child can outlive a failed apply.
@@ -558,12 +590,14 @@ def guarded(controller, var_file, reserve=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap-iam", action="store_true")
+    bootstrap = parser.add_mutually_exclusive_group()
+    bootstrap.add_argument("--bootstrap-iam", action="store_true")
+    bootstrap.add_argument("--bootstrap-edge-roles", action="store_true")
     parser.add_argument("--reserve-recovery", metavar="PRIOR")
     parser.add_argument("--recover", nargs=2, metavar=("OWNER", "GENERATION"))
     parser.add_argument("--var-file", default="runtime.local.tfvars")
     args = parser.parse_args()
-    if args.bootstrap_iam and (args.recover or args.reserve_recovery is not None):
+    if (args.bootstrap_iam or args.bootstrap_edge_roles) and (args.recover or args.reserve_recovery is not None):
         parser.error("Bootstrap cannot be combined with recovery")
     if args.reserve_recovery is not None and not re.fullmatch("offertrack-stg-core-[a-z0-9-]+", args.reserve_recovery):
         parser.error("Supply the previously verified Core revision")
@@ -583,7 +617,7 @@ def main():
             if args.recover:
                 recover(controller, *args.recover, prior=args.reserve_recovery)
             else:
-                guarded(controller, args.var_file, args.reserve_recovery)
+                guarded(controller, args.var_file, args.reserve_recovery, edge_roles=args.bootstrap_edge_roles)
     except (Exception, KeyboardInterrupt) as error:
         detail = str(error) if isinstance(error, Failure) else "Interrupted or invalid input/response; inspect lock before retry"
         print(f"staging-apply: {detail}", file=sys.stderr)

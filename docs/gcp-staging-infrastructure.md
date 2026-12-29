@@ -506,9 +506,10 @@ For routine releases, use **Staging ON or OFF** to activate staging, run
 Leave `auth_maintenance_enabled=false` in the normal Terraform inputs.
 No Terraform apply is part of a routine deployment.
 
-**One-time upgrade.** Before the first automated rollout, review the IAM-only
-plan with the [existing guard](#guarded-staging-applies) against the current
-manual setting. The deployer needs [URL map get/update and backend use](https://cloud.google.com/compute/docs/reference/rest/v1/urlMaps/patch)
+**One-time upgrade.** Before the first automated rollout, [bootstrap the two
+edge roles](#deployment-edge-role-bootstrap), then review the separate IAM
+bindings with the current manual setting. The deployer needs
+[URL map get/update and backend use](https://cloud.google.com/compute/docs/reference/rest/v1/urlMaps/patch)
 conditioned on the browser map and its four backends, plus project-level
 [`compute.globalOperations.get`](https://cloud.google.com/compute/docs/reference/rest/v1/globalOperations/get)
 to poll the exact operation. Verify those grants during authorized acceptance.
@@ -676,7 +677,9 @@ Never upload or log plan files, JSON, tfvars, access tokens or raw CLI diagnosti
    Both the active gcloud account and Terraform ADC must be authorized to
    impersonate `offertrack-stg-infra@offertrack-staging.iam.gserviceaccount.com`.
    Confirm the local alias sets both [GCS backend and provider impersonation](https://developer.hashicorp.com/terraform/language/backend/gcs#configuration-variables).
-   Use this operator's shell with the same `STAGING_BASE_DOMAIN`.
+   Use this operator's shell with the same `STAGING_BASE_DOMAIN`. For the first
+   automated rollout complete the [edge role bootstrap](#deployment-edge-role-bootstrap)
+   before the normal plan.
 
    ```bash
    set +x
@@ -699,6 +702,37 @@ Deployment metadata alone requires no apply. Leave `unchanged_service_revisions`
 out of tfvars. The guard preserves a deployed name only for an unchanged
 service and verifies the replan. `No changes` ends without approval. Changed
 templates get a fresh revision while the prior serving route stays pinned.
+
+### Deployment edge role bootstrap
+
+The infra account has role viewer access. Keep it that way. With the existing
+lifecycle object initialized and workflows idle, a foundation operator needs
+approved short-lived ADC for the existing backend and custom role creation,
+plus permission to impersonate infra for the lifecycle lock. Use the same
+staging domain, current inputs and state as [above](#one-time-access-and-git-bash-setup).
+Do not initialize a new state or rerun the unlocked lifecycle bootstrap.
+
+```bash
+set +x
+unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT
+terraform -chdir=infra/terraform/staging init -reconfigure -input=false -lockfile=readonly
+python scripts/staging/terraform_apply.py --bootstrap-edge-roles --var-file runtime.local.tfvars
+```
+
+Approve creation only in `offertrack-staging`. Check the displayed permissions
+for `offertrackStgDeploymentEdge` (`compute.urlMaps.get`, `compute.urlMaps.update`,
+`compute.backendServices.use`) and `offertrackStgEdgeOperation`
+(`compute.globalOperations.get`). The guard targets these two roles, accepts
+unchanged matching roles on retry and applies the reviewed plan under the
+generation-checked lock. It refuses role edits, replacements and bindings.
+For an interrupted apply follow [lock recovery](#local-lock-and-stuck-routing-recovery).
+
+End the privileged session. After propagation, use the normal infra shell and
+`git tf-staging init -reconfigure -input=false -lockfile=readonly`, then
+`python scripts/staging/terraform_apply.py --var-file runtime.local.tfvars`.
+Review the IAM-only plan for the deployer, with five exact resource conditions
+and one operation-read binding. Keep maintenance and all runtime inputs unchanged.
+Never grant role administration to infra or deployer.
 
 ### Ordered change window
 

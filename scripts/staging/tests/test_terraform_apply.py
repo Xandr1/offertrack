@@ -21,6 +21,12 @@ IAM = "google_project_iam_custom_role.lifecycle_operation"
 OPERATOR = "google_project_iam_member.lifecycle_operation"
 STATE = 'google_storage_bucket_iam_member.lifecycle_state["infra"]'
 ROLE = f"projects/{lc.PROJECT}/roles/offertrackStgLifecycleOperation"
+EDGE_ROLES = {
+    "google_project_iam_custom_role.deployment_edge": ("offertrackStgDeploymentEdge",
+        ["compute.backendServices.use", "compute.urlMaps.update", "compute.urlMaps.get"]),
+    "google_project_iam_custom_role.deployment_edge_operation": ("offertrackStgEdgeOperation",
+        ["compute.globalOperations.get"]),
+}
 CONDITION = {"title": "OnlyLifecycleObject", "description": None,
              "expression": f"resource.name == 'projects/_/buckets/{lc.BUCKET}/objects/lifecycle.json'"}
 LOCAL = {"identity": lc.INFRA, "id": "a" * 32}
@@ -39,7 +45,11 @@ def plan(*addresses, close=True):
                  "staging_base_domain": DOMAIN, "enable_cloud_run_runtime": True, "auth_maintenance_enabled": close}
     resources = []
     for address in addresses:
-        if address in (IAM, OPERATOR, STATE):
+        if address in EDGE_ROLES:
+            role_id, permissions = EDGE_ROLES[address]
+            entry = change(address, {}, project=lc.PROJECT, role_id=role_id, permissions=permissions.copy(), stage="GA")
+            entry["change"].update(actions=["create"], before=None, after_unknown={"id": True, "name": True, "deleted": True})
+        elif address in (IAM, OPERATOR, STATE):
             after = {
                 IAM: {"project": lc.PROJECT, "role_id": "offertrackStgLifecycleOperation",
                       "title": "OfferTrack staging Cloud Run operation status", "permissions": ["run.operations.get"]},
@@ -139,12 +149,15 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(env.get("GOOGLE_IMPERSONATE_SERVICE_ACCOUNT"), env.get("GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT"))
         command = args[2]
         if command == "plan":
-            self.bootstrap = any(a.startswith("-target=") for a in args)
+            self.targets = {a.removeprefix("-target=") for a in args if a.startswith("-target=")}
+            self.bootstrap = bool(self.targets)
         if not self.bootstrap:
             self.assertEqual(lc.INFRA, env["GOOGLE_IMPERSONATE_SERVICE_ACCOUNT"])
             self.assertEqual(dict(LOCAL, operation="terraform") if command == "apply" else None, self.http.state["lock"])
         else:
             self.assertNotIn("GOOGLE_IMPERSONATE_SERVICE_ACCOUNT", env)
+            if self.targets == set(EDGE_ROLES) and command == "apply":
+                self.assertEqual(dict(LOCAL, operation="terraform"), self.http.state["lock"])
         self.commands.append(command)
         if command == "plan":
             self.path = Path(next(a[5:] for a in args if a.startswith("-out=")))
@@ -229,6 +242,95 @@ class GuardTest(unittest.TestCase):
         with self.assertRaises(lc.Failure):
             guard.run_plan(None, DOMAIN, "runtime.local.tfvars", bootstrap=True)
         self.assertEqual(2, self.commands.count("apply"))
+
+    def test_edge_role_creation_uses_foundation_only_for_two_roles_under_existing_lock(self):
+        self.plan = plan(*EDGE_ROLES)
+        self.plan["complete"] = False
+        before = copy.deepcopy(self.http.state)
+        guard.guarded(self.controller(), "runtime.local.tfvars", edge_roles=True)
+        self.assertEqual(set(EDGE_ROLES), self.targets)
+        self.assertEqual(["plan", "show", "apply"], self.commands)
+        self.assertEqual(before, self.http.state)
+        for role, permissions in EDGE_ROLES.values():
+            for item in [role, *permissions]:
+                self.assertIn(item, self.output.getvalue())
+
+        binding = change("google_project_iam_member.deployment_edge_operation[0]", {},
+                         project=lc.PROJECT, role=f"projects/{lc.PROJECT}/roles/offertrackStgEdgeOperation",
+                         member=f"serviceAccount:offertrack-stg-deployer@{lc.PROJECT}.iam.gserviceaccount.com")
+        binding["change"].update(actions=["create"], before=None)
+        self.plan = plan()
+        self.plan["resource_changes"].append(binding)
+        self.run_guard()
+        self.assertFalse(self.targets)
+        self.assertEqual(2, self.commands.count("apply"))
+        with patch.dict(binding["change"]["after"], member="serviceAccount:" + lc.INFRA), self.assertRaises(lc.Failure):
+            self.run_guard()
+
+    def test_partial_edge_bootstrap_rechecks_existing_role_and_review_generation(self):
+        self.plan = plan(*EDGE_ROLES)
+        first = self.plan["resource_changes"][0]["change"]
+        first.update(actions=["no-op"], before=copy.deepcopy(first["after"]), after_unknown={})
+        with patch.dict(first["after"], permissions=["compute.urlMaps.update"]), self.assertRaises(lc.Failure):
+            guard.guarded(self.controller(), "runtime.local.tfvars", edge_roles=True)
+
+        def intervene(_):
+            self.http.generation += 1
+            return "apply"
+
+        with patch("builtins.input", side_effect=intervene), self.assertRaisesRegex(lc.Failure, "during review"):
+            guard.guarded(self.controller(), "runtime.local.tfvars", edge_roles=True)
+        self.assertNotIn("apply", self.commands)
+        guard.guarded(self.controller(), "runtime.local.tfvars", edge_roles=True)
+        self.assertIn("apply", self.commands)
+
+    def test_edge_bootstrap_rejects_noncanonical_plans_before_approval(self):
+        for fault in ("extra", "missing", "address", "project", "role_id", "permissions", "duplicate",
+                      "unknown", "sensitive", "update", "deleted", "stage", "binding", "replacement", "move"):
+            with self.subTest(fault=fault):
+                self.plan = plan(*EDGE_ROLES)
+                entries = self.plan["resource_changes"]
+                entry = entries[0]
+                change = entry["change"]
+                after = change["after"]
+                if fault == "extra":
+                    entries.extend(plan(OPERATOR)["resource_changes"])
+                elif fault == "missing":
+                    entries.pop()
+                elif fault == "address":
+                    entry["address"] += "_other"
+                elif fault in ("project", "role_id", "stage"):
+                    after[fault] = "other"
+                elif fault == "permissions":
+                    after["permissions"].append("compute.globalOperations.list")
+                elif fault == "duplicate":
+                    after["permissions"].append(after["permissions"][0])
+                elif fault == "unknown":
+                    change["after_unknown"]["permissions"] = [True]
+                elif fault == "sensitive":
+                    change["after_sensitive"] = {"role_id": True}
+                elif fault == "update":
+                    change.update(actions=["update"], before=copy.deepcopy(after))
+                elif fault == "deleted":
+                    after["deleted"] = True
+                elif fault == "binding":
+                    entry["type"] = "google_project_iam_member"
+                elif fault == "replacement":
+                    change["actions"] = ["delete", "create"]
+                else:
+                    entry["previous_address"] = IAM
+                with self.assertRaises(lc.Failure):
+                    guard.guarded(self.controller(), "runtime.local.tfvars", edge_roles=True)
+        self.assertNotIn("apply", self.commands)
+        self.assertFalse(self.http.lock_writes())
+
+    def test_edge_roles_cannot_use_unlocked_bootstrap_or_normal_infra_creation(self):
+        self.plan = plan(*EDGE_ROLES)
+        with self.assertRaises(lc.Failure):
+            guard.run_plan(None, DOMAIN, "runtime.local.tfvars", bootstrap=True)
+        with self.assertRaises(lc.Failure):
+            self.run_guard()
+        self.assertNotIn("apply", self.commands)
 
     def test_refreshed_bucket_id_keeps_exact_bootstrap_checks(self):
         self.plan = plan(STATE)
