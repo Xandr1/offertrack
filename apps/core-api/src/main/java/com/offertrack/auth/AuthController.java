@@ -1,6 +1,7 @@
 package com.offertrack.auth;
 
 import com.offertrack.auth.dto.AuthResponse;
+import com.offertrack.auth.dto.ConfirmEmailRequest;
 import com.offertrack.auth.dto.CsrfTokenResponse;
 import com.offertrack.auth.dto.ForgotPasswordRequest;
 import com.offertrack.auth.dto.GenericSuccessResponse;
@@ -70,9 +71,14 @@ public class AuthController {
 
   @PostMapping("/auth/register")
   public RegisterResponse register(
-      @Valid @RequestBody RegisterRequest request, HttpServletRequest httpRequest) {
+      @Valid @RequestBody RegisterRequest request,
+      HttpServletRequest httpRequest,
+      HttpServletResponse response) {
     rateLimitGuard.checkRegistration(request.email(), httpRequest.getRemoteAddr());
-    RegisterResponse result = authService.register(request);
+    String proof = RefreshTokenCodec.generate();
+    RegisterResponse result = authService.register(request, proof);
+    // Keep the response identical for pending, established and Google-only accounts.
+    cookieService.setRegistrationProof(response, proof);
     tokenCleanup.afterAuthOperation();
     return result;
   }
@@ -132,6 +138,24 @@ public class AuthController {
     return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
   }
 
+  private String registrationProof(HttpServletRequest request) {
+    return JwtAuthenticationFilter.cookie(request, cookieService.registrationCookieName())
+        .orElse(null);
+  }
+
+  @PostMapping("/auth/email/confirm")
+  public VerifyEmailResponse confirmEmail(
+      @Valid @RequestBody ConfirmEmailRequest request,
+      HttpServletRequest httpRequest,
+      HttpServletResponse response) {
+    rateLimitGuard.checkEmailVerification(request.token(), httpRequest.getRemoteAddr());
+    VerifyEmailResponse result =
+        authService.confirmEmail(request.token(), registrationProof(httpRequest));
+    if (result.verified()) cookieService.setRegistrationProof(response, "");
+    tokenCleanup.afterAuthOperation();
+    return result;
+  }
+
   @PostMapping("/auth/email/verify")
   public VerifyEmailResponse verifyEmail(
       @Valid @RequestBody VerifyEmailRequest request, HttpServletRequest httpRequest) {
@@ -145,7 +169,8 @@ public class AuthController {
   public GenericSuccessResponse resendVerificationEmail(
       @Valid @RequestBody ResendVerificationRequest request, HttpServletRequest httpRequest) {
     rateLimitGuard.checkVerificationResend(request.email(), httpRequest.getRemoteAddr());
-    GenericSuccessResponse result = authService.resendVerificationEmail(request);
+    GenericSuccessResponse result =
+        authService.resendVerificationEmail(request, registrationProof(httpRequest));
     tokenCleanup.afterAuthOperation();
     return result;
   }

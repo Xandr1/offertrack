@@ -1,8 +1,8 @@
+import { GoogleAction } from "@/components/auth/google-action";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   LoginEmailVerificationMessage,
-  LoginGoogleAction,
   LoginGoogleOAuthErrorMessage,
 } from "./login-client";
 
@@ -23,9 +23,9 @@ describe("LoginEmailVerificationMessage", () => {
   });
 });
 
-describe("LoginGoogleAction", () => {
+describe("GoogleAction", () => {
   it("renders a normal link to the backend Google OAuth start endpoint", () => {
-    const markup = renderToStaticMarkup(React.createElement(LoginGoogleAction));
+    const markup = renderToStaticMarkup(React.createElement(GoogleAction, { divider: "or sign in with email" }));
 
     expect(markup).toContain("Continue with Google");
     expect(markup).toContain(

@@ -33,6 +33,7 @@ All cookies are host-only: never set Domain.
 | access_token | Secure, HttpOnly, SameSite=Lax, Path=/; lifetime matches JWT |
 | refresh_token | Secure, HttpOnly, SameSite=Lax, Path=/auth; lifetime matches refresh expiry |
 | XSRF-TOKEN | Secure, HttpOnly, SameSite=Lax, Path=/; masked value returned by /auth/csrf |
+| `__Host-registration` | Secure, HttpOnly, SameSite=Lax, Path=/, 30 minutes, single-use browser proof for explicit email confirmation |
 | OAuth request | signed, Secure, HttpOnly, SameSite=Lax, Path=/; 180 seconds |
 
 Use Google's top-level GET authorization-code callback at

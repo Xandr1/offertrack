@@ -195,7 +195,9 @@ class AuthServiceTest {
     User pending = user(false);
     when(users.lockByEmail("user@example.com")).thenReturn(Optional.of(pending));
     assertThat(
-            service.resendVerificationEmail(new ResendVerificationRequest("user@example.com")).ok())
+            service
+                .resendVerificationEmail(new ResendVerificationRequest("user@example.com"), null)
+                .ok())
         .isTrue();
     verify(mail).enqueue(pending, AuthMailPurpose.EMAIL_VERIFICATION);
     verifyNoInteractions(tokens);

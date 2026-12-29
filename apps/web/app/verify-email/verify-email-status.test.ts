@@ -20,6 +20,6 @@ describe("VerifyEmailStatus", () => {
     );
 
     expect(markup).toContain("Verification link missing");
-    expect(markup).toContain('href="/register"');
+    expect(markup).toContain('href="/register?resend=1"');
   });
 });

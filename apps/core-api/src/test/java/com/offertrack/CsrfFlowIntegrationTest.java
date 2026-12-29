@@ -57,7 +57,7 @@ class CsrfFlowIntegrationTest {
   @Test
   void publicMailRequestRequiresRealCsrfBeforeAnyIntentIsCommitted() throws Exception {
     var issued = issueCsrf();
-    String body = "{\"email\":\"csrf-mail@example.com\"}";
+    String body = "{\"email\":\"csrf-mail@example.com\",\"password\":\"Synthetic 8\"}";
     for (String token : java.util.List.of("", "invalid")) {
       mockMvc
           .perform(

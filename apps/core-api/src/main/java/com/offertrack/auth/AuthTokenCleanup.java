@@ -44,6 +44,14 @@ public class AuthTokenCleanup {
 
   int cleanupBatch() {
     dsl.execute("set local statement_timeout = '1000ms'");
+    dsl.execute(
+        """
+        delete from pending_registrations where user_id in (
+          select user_id from pending_registrations where expires_at <= cast(? as timestamptz)
+          order by expires_at limit 100 for update skip locked
+        )
+        """,
+        OffsetDateTime.now(clock));
     return dsl.execute(
         """
         with candidates as (

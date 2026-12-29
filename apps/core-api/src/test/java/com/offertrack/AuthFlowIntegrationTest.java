@@ -2,6 +2,7 @@ package com.offertrack;
 
 import static com.offertrack.jooq.generated.tables.AuthMailOutbox.AUTH_MAIL_OUTBOX;
 import static com.offertrack.jooq.generated.tables.AuthSessions.AUTH_SESSIONS;
+import static com.offertrack.jooq.generated.tables.PendingRegistrations.PENDING_REGISTRATIONS;
 import static com.offertrack.jooq.generated.tables.UserAuthTokens.USER_AUTH_TOKENS;
 import static com.offertrack.jooq.generated.tables.Users.USERS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -36,6 +37,7 @@ import com.offertrack.ratelimit.RateLimitGuard;
 import com.offertrack.ratelimit.RateLimitServiceUnavailableException;
 import com.offertrack.users.User;
 import com.offertrack.users.UserRepository;
+import jakarta.servlet.http.Cookie;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,8 +74,8 @@ import tools.jackson.databind.json.JsonMapper;
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(TestcontainersConfiguration.class)
 class AuthFlowIntegrationTest {
-  private static final String PASSWORD = "initial synthetic passphrase";
-  private static final String NEW_PASSWORD = "new synthetic passphrase one";
+  private static final String PASSWORD = "initial synthetic passphrase 1";
+  private static final String NEW_PASSWORD = "new synthetic passphrase 2";
   private static final Pattern EMAIL_TOKEN_PATTERN = Pattern.compile("token=([A-Za-z0-9_-]+)");
 
   @Autowired private MockMvc mockMvc;
@@ -128,11 +130,14 @@ class AuthFlowIntegrationTest {
         .perform(
             registrationRequest(
                 """
-                {"email":"REGISTER@example.com","password":{"ignored":"legacy"},"name":["legacy"]}
+                {"email":"REGISTER@example.com","password":"Synthetic 8"}
                 """))
         .andExpect(status().isOk())
         .andExpect(content().string("{\"emailVerificationRequired\":true}"))
-        .andExpect(header().doesNotExist(HttpHeaders.SET_COOKIE));
+        .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME))
+        .andExpect(cookie().doesNotExist(CookieService.REFRESH_TOKEN_COOKIE_NAME))
+        .andExpect(cookie().httpOnly("registration", true))
+        .andExpect(cookie().maxAge("registration", 1800));
 
     User user = userRepository.findByEmail(email).orElseThrow();
     assertThat(user.emailVerifiedAt()).isNull();
@@ -161,6 +166,216 @@ class AuthFlowIntegrationTest {
     SimpleMailMessage message = captureOnlyMessage();
     assertThat(message.getTo()).containsExactly(email);
     assertThat(message.getText()).contains("/verify-email#token=");
+  }
+
+  private static MockHttpServletRequestBuilder confirmRequest(String token) {
+    return post("/auth/email/confirm")
+        .contentType(MediaType.APPLICATION_JSON)
+        .content("{\"token\":\"" + token + "\"}");
+  }
+
+  @Test
+  void onlyTheOriginalBrowserAndDeliveredLinkCanActivateTheSubmittedPasswordOnce()
+      throws Exception {
+    String address = "browser@example.com";
+    Cookie original = startRegistration(address, "Ж١# abc!");
+    Cookie repeated = startRegistration(address, NEW_PASSWORD);
+    String token = extractToken(captureOnlyMessage());
+    User pending = userRepository.findByEmail(address).orElseThrow();
+    assertThat(pending.passwordHash()).isNull();
+    mockMvc
+        .perform(
+            post("/auth/login")
+                .with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(credentialsJson(address, "Ж١# abc!")))
+        .andExpect(status().isUnauthorized());
+    mockMvc.perform(confirmRequest(token).cookie(original)).andExpect(status().isForbidden());
+    mockMvc
+        .perform(confirmRequest(token).with(csrf()).cookie(repeated))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(false));
+    assertThat(countUnconsumedTokens(pending.id())).isOne();
+    mockMvc
+        .perform(confirmRequest(token).with(csrf()).cookie(original))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(true))
+        .andExpect(cookie().maxAge("registration", 0))
+        .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME));
+    assertThat(dsl.fetchCount(AUTH_SESSIONS)).isZero();
+    assertThat(dsl.fetchCount(PENDING_REGISTRATIONS)).isZero();
+    assertThat(
+            passwordService.matches(
+                "Ж١# abc!", userRepository.findById(pending.id()).orElseThrow().passwordHash()))
+        .isTrue();
+    mockMvc
+        .perform(confirmRequest(token).with(csrf()).cookie(original))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.code").value("INVALID_AUTH_TOKEN"));
+    expectInvalidToken(token);
+  }
+
+  @Test
+  void sameBrowserResendSwitchesTheShortcutOnlyOnDeliveryWithoutExtendingIt() throws Exception {
+    String address = "same-browser@example.com";
+    Cookie proof = startRegistration(address);
+    String original = extractToken(captureOnlyMessage());
+    reset(mailSender);
+    var pending = dsl.selectFrom(PENDING_REGISTRATIONS).fetchSingle();
+    resendVerification(address, proof)
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.ok").value(true))
+        .andExpect(header().doesNotExist(HttpHeaders.SET_COOKIE));
+    var queued = dsl.selectFrom(PENDING_REGISTRATIONS).fetchSingle();
+    assertThat(queued.getMailId()).isNotEqualTo(pending.getMailId());
+    assertThat(queued.getVerificationTokenHash().equals(pending.getVerificationTokenHash()))
+        .isTrue();
+    String resent = extractToken(captureOnlyMessage());
+    assertThat(dsl.selectFrom(PENDING_REGISTRATIONS).fetchSingle().getExpiresAt())
+        .isEqualTo(pending.getExpiresAt());
+    mockMvc
+        .perform(confirmRequest(original).with(csrf()).cookie(proof))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(false));
+    mockMvc
+        .perform(confirmRequest(resent).with(csrf()))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(false));
+    mockMvc
+        .perform(confirmRequest(resent).with(csrf()).cookie(proof))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(true));
+    assertThat(
+            passwordService.matches(
+                PASSWORD, userRepository.findByEmail(address).orElseThrow().passwordHash()))
+        .isTrue();
+    expectInvalidToken(original);
+    expectInvalidToken(resent);
+  }
+
+  @Test
+  void emailOnlyAndWrongAttemptResendsCannotAdoptThePendingPassword() throws Exception {
+    String address = "isolated@example.com";
+    Cookie previous = startRegistration(address);
+    captureOnlyMessage();
+    reset(mailSender);
+    Cookie current = startRegistration(address, NEW_PASSWORD);
+    String original = extractToken(captureOnlyMessage());
+    reset(mailSender);
+
+    resendVerification(address).andExpect(status().isOk());
+    // Even a matching proof cannot adopt an already queued email-only intent.
+    resendVerification(address, current).andExpect(status().isOk());
+    String emailOnly = extractToken(captureOnlyMessage());
+    reset(mailSender);
+    resendVerification(address, previous).andExpect(status().isOk());
+    String mismatched = extractToken(captureOnlyMessage());
+    for (String token : List.of(emailOnly, mismatched)) {
+      mockMvc
+          .perform(confirmRequest(token).with(csrf()).cookie(current))
+          .andExpect(status().isOk())
+          .andExpect(jsonPath("$.verified").value(false));
+    }
+    mockMvc
+        .perform(confirmRequest(original).with(csrf()).cookie(current))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(true));
+    expectInvalidToken(emailOnly);
+    expectInvalidToken(mismatched);
+  }
+
+  @Test
+  void otherBrowserOrExpiredProofCanOnlySetAFreshPasswordAndOldLinksCannotAdoptAnotherAttempt()
+      throws Exception {
+    String address = "other-browser@example.com";
+    Cookie first = startRegistration(address);
+    String earlier = extractToken(captureOnlyMessage());
+    reset(mailSender);
+    Cookie second = startRegistration(address, NEW_PASSWORD);
+    var replacement = dsl.selectFrom(PENDING_REGISTRATIONS).fetchSingle();
+    assertThat(replacement.getVerificationTokenHash()).isNull();
+    String later = extractToken(captureOnlyMessage());
+    for (var request :
+        List.of(
+            confirmRequest(earlier).cookie(first),
+            confirmRequest(earlier).cookie(second),
+            confirmRequest(later).cookie(first),
+            confirmRequest(later))) {
+      mockMvc
+          .perform(request.with(csrf()))
+          .andExpect(status().isOk())
+          .andExpect(jsonPath("$.verified").value(false));
+    }
+    dsl.update(PENDING_REGISTRATIONS)
+        .set(PENDING_REGISTRATIONS.EXPIRES_AT, OffsetDateTime.now().minusMinutes(1))
+        .execute();
+    reset(mailSender);
+    resendVerification(address, second).andExpect(status().isOk());
+    assertThat(dsl.selectFrom(PENDING_REGISTRATIONS).fetchSingle().getMailId())
+        .isEqualTo(replacement.getMailId());
+    String expiredProofResend = extractToken(captureOnlyMessage());
+    mockMvc
+        .perform(confirmRequest(expiredProofResend).with(csrf()).cookie(second))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(false));
+    mockMvc
+        .perform(confirmRequest(later).with(csrf()).cookie(second))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(false));
+    User user = userRepository.findByEmail(address).orElseThrow();
+    assertThat(user.passwordHash()).isNull();
+    assertThat(user.emailVerifiedAt()).isNull();
+    assertThat(countUnconsumedTokens(user.id())).isEqualTo(3);
+    mockMvc
+        .perform(verificationRequest(earlier, "Owner password 8").with(csrf()))
+        .andExpect(status().isOk());
+    String hash = userRepository.findById(user.id()).orElseThrow().passwordHash();
+    assertThat(passwordService.matches("Owner password 8", hash)).isTrue();
+    assertThat(passwordService.matches(PASSWORD, hash)).isFalse();
+    assertThat(passwordService.matches(NEW_PASSWORD, hash)).isFalse();
+    assertThat(dsl.fetchCount(PENDING_REGISTRATIONS)).isZero();
+    expectInvalidToken(later);
+    expectInvalidToken(expiredProofResend);
+  }
+
+  @Test
+  void registrationRejectsInvalidPasswordsBeforeQuotaOrWork() throws Exception {
+    String address = "invalid@example.com";
+    for (String password : List.of("a123456", "No digits here", "12345678!", "x1\nabcdef")) {
+      mockMvc
+          .perform(
+              registrationRequest(
+                  mapper.writeValueAsString(Map.of("email", address, "password", password))))
+          .andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.fieldErrors[0].field").value("password"));
+    }
+    for (String password :
+        List.of(
+            "A1234567",
+            "Abc12345",
+            "12345678A",
+            "Qwerty1234",
+            "Passw0rd",
+            "pAssword12",
+            "OfferTrack1",
+            "OFFERTRACK123!",
+            "OfferTrack123456",
+            "OfferTrack2026")) {
+      mockMvc
+          .perform(registrationRequest(credentialsJson(address, password)))
+          .andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.fieldErrors[0].message").value("Choose a less common password"));
+    }
+    for (String password : List.of("a".repeat(64) + "1", "x".repeat(12) + "1" + "😀".repeat(15))) {
+      mockMvc
+          .perform(registrationRequest(credentialsJson(address, password)))
+          .andExpect(status().isBadRequest())
+          .andExpect(jsonPath("$.fieldErrors.length()").value(1))
+          .andExpect(jsonPath("$.fieldErrors[0].message").value("Password is too long"));
+    }
+    mockMvc.perform(registrationRequest(emailJson(address))).andExpect(status().isBadRequest());
+    verifyNoInteractions(rateLimitGuard, passwordService, mailSender);
+    assertThat(userRepository.findByEmail(address)).isEmpty();
   }
 
   @Test
@@ -209,6 +424,7 @@ class AuthFlowIntegrationTest {
     for (UUID id : List.of(local.id(), linked.response().user().id())) {
       User before = userRepository.findById(id).orElseThrow();
       startRegistration(before.email());
+      assertThat(dsl.fetchCount(PENDING_REGISTRATIONS)).isZero();
       resendVerification(before.email())
           .andExpect(status().isOk())
           .andExpect(content().string("{\"ok\":true}"));
@@ -223,24 +439,29 @@ class AuthFlowIntegrationTest {
 
   @Test
   void verificationDeliveryFailurePreservesNewUserAndEarlierLinks() throws Exception {
-    RegistrationResult pending = registerViaApi("pending@example.com");
-    User before = userRepository.findById(pending.userId()).orElseThrow();
+    String address = "pending@example.com";
+    Cookie proof = startRegistration(address);
+    String original = extractToken(captureOnlyMessage());
+    User before = userRepository.findByEmail(address).orElseThrow();
     doThrow(new MailSendException("synthetic delivery failure"))
         .when(mailSender)
         .send(any(SimpleMailMessage.class));
 
     mockMvc
-        .perform(registrationRequest(registerJson("undelivered@example.com")))
+        .perform(registrationRequest(credentialsJson("undelivered@example.com")))
         .andExpect(status().isOk());
-    resendVerification(before.email()).andExpect(status().isOk());
+    resendVerification(address, proof).andExpect(status().isOk());
     assertThat(dispatcher.dispatchOne()).isTrue();
     assertThat(dispatcher.dispatchOne()).isTrue();
 
     assertThat(userRepository.findByEmail("undelivered@example.com")).isPresent();
-    assertThat(userRepository.findById(pending.userId()).orElseThrow().equals(before)).isTrue();
+    assertThat(userRepository.findById(before.id()).orElseThrow().equals(before)).isTrue();
     assertThat(dsl.fetchCount(USER_AUTH_TOKENS)).isEqualTo(1);
-    assertThat(countUnconsumedTokens(pending.userId())).isEqualTo(1);
-    completeViaApi(pending.token());
+    assertThat(countUnconsumedTokens(before.id())).isEqualTo(1);
+    mockMvc
+        .perform(confirmRequest(original).with(csrf()).cookie(proof))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(true));
   }
 
   @Test
@@ -250,13 +471,13 @@ class AuthFlowIntegrationTest {
             post("/auth/register")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(registerJson("not-an-email")))
+                .content(credentialsJson("not-an-email")))
         .andExpect(status().isBadRequest());
 
     mockMvc
         .perform(
             registrationRequest(
-                registerJson(
+                credentialsJson(
                     "limit@"
                         + "a".repeat(62)
                         + "."
@@ -276,7 +497,7 @@ class AuthFlowIntegrationTest {
             post("/auth/register")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(registerJson("quota@example.com")))
+                .content(credentialsJson("quota@example.com")))
         .andExpect(status().isOk());
 
     verify(rateLimitGuard).checkRegistration("quota@example.com", "127.0.0.1");
@@ -306,7 +527,7 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("limited@example.com")))
+                .content(credentialsJson("limited@example.com")))
         .andExpect(status().isTooManyRequests())
         .andExpect(header().string(HttpHeaders.RETRY_AFTER, "37"))
         .andExpect(jsonPath("$.code").value("RATE_LIMITED"))
@@ -316,7 +537,7 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("limited@example.com")))
+                .content(credentialsJson("limited@example.com")))
         .andExpect(status().isServiceUnavailable())
         .andExpect(jsonPath("$.code").value("RATE_LIMIT_SERVICE_UNAVAILABLE"))
         .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME));
@@ -326,15 +547,14 @@ class AuthFlowIntegrationTest {
   @Test
   void loginBoundsInputAndKeepsShortLegacyPasswordsUsable() throws Exception {
     var user =
-        userRepository.createUser(
-            "legacy-login@example.com", passwordService.hash("Password1"), null);
+        userRepository.createUser("legacy-login@example.com", passwordService.hash("legacy"), null);
     userRepository.markEmailVerified(user.id(), OffsetDateTime.now());
     org.mockito.Mockito.clearInvocations(passwordService);
     for (String body :
         List.of(
-            loginJson("a".repeat(244) + "@example.com", "Password1"),
-            loginJson(user.email(), "x".repeat(73)),
-            loginJson(user.email(), "x".repeat(13) + "😀".repeat(15)))) {
+            credentialsJson("a".repeat(244) + "@example.com", "legacy"),
+            credentialsJson(user.email(), "x".repeat(73)),
+            credentialsJson(user.email(), "x".repeat(13) + "😀".repeat(15)))) {
       mockMvc
           .perform(
               post("/auth/login")
@@ -350,60 +570,25 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson(user.email(), "Password1")))
+                .content(credentialsJson(user.email(), "legacy")))
         .andExpect(status().isOk());
-    verify(passwordService).matches("Password1", user.passwordHash());
+    verify(passwordService).matches("legacy", user.passwordHash());
   }
 
   @Test
-  void bothNewPasswordEndpointsEnforcePolicyBeforeChangingState() throws Exception {
-    var invalid =
-        List.of(
-            "x".repeat(14),
-            "😀".repeat(14),
-            "x".repeat(65),
-            "x".repeat(13) + "😀".repeat(15),
-            "OfferTrackPassword",
-            "1234567890123456",
-            " ".repeat(15),
-            "\u00a0".repeat(15),
-            "\\uD800" + "x".repeat(15));
+  void verificationAndResetAcceptValidPasswordsWithoutChangingTheirContents() throws Exception {
     var valid =
         List.of(
-            "x".repeat(15),
-            "😀".repeat(15),
-            "x".repeat(64),
-            "x".repeat(12) + "😀".repeat(15),
-            " a single class phrase ",
-            "offertrackpassword longer phrase");
+            "X1234567",
+            "Ж١" + "😀".repeat(6),
+            "x".repeat(63) + "1",
+            "x".repeat(11) + "1" + "😀".repeat(15),
+            " a phrase 8! ",
+            "offertrackpassword longer phrase 8");
     for (String candidate : valid) {
       var pending = registerViaApi(UUID.randomUUID() + "@example.com");
       var existing = createVerifiedUser(UUID.randomUUID() + "@example.com");
       String resetToken = authTokenService.createPasswordResetToken(existing.id());
-      for (String rejected : invalid) {
-        for (String path : List.of("/auth/email/verify", "/auth/password/reset")) {
-          String token = path.endsWith("verify") ? pending.token() : resetToken;
-          mockMvc
-              .perform(
-                  post(path)
-                      .with(csrf())
-                      .contentType(MediaType.APPLICATION_JSON)
-                      .content(passwordResetJson(token, rejected)))
-              .andExpect(status().isBadRequest())
-              .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
-              .andExpect(jsonPath("$.fieldErrors[*].field").value(hasItem("newPassword")));
-        }
-      }
-      assertThat(countUnconsumedTokens(pending.userId())).isEqualTo(1);
-      assertThat(userRepository.findById(pending.userId()).orElseThrow().passwordHash()).isNull();
-      assertThat(countActivePasswordResetTokens(existing.id())).isEqualTo(1);
-      assertThat(
-              userRepository
-                  .findById(existing.id())
-                  .orElseThrow()
-                  .passwordHash()
-                  .equals(existing.passwordHash()))
-          .isTrue();
       mockMvc
           .perform(verificationRequest(pending.token(), candidate).with(csrf()))
           .andExpect(status().isOk());
@@ -424,14 +609,32 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
-  void bothNewPasswordEndpointsRejectLineBreaksAndLeaveLinksUsable() throws Exception {
+  void verificationAndResetRejectInvalidPasswordsAndLeaveLinksUsable() throws Exception {
     var pending = registerViaApi("line-break-verification@example.com");
     var existing = createVerifiedUser("line-break-reset@example.com");
     String resetToken = authTokenService.createPasswordResetToken(existing.id());
     org.mockito.Mockito.clearInvocations(passwordService, rateLimitGuard);
 
-    for (String lineBreak : List.of("\r", "\n", "\r\n")) {
-      String rejected = "synthetic" + lineBreak + " passphrase";
+    // Values go directly into the JSON fixture, including escaped line breaks and a lone surrogate.
+    var invalid =
+        Map.ofEntries(
+            Map.entry("a123456", "Use at least 8 characters"),
+            Map.entry("x1" + "😀".repeat(5), "Use at least 8 characters"),
+            Map.entry("x".repeat(64) + "1", "Password is too long"),
+            Map.entry("x".repeat(12) + "1" + "😀".repeat(15), "Password is too long"),
+            Map.entry("12345678!", "Include at least 1 letter"),
+            Map.entry("long enough", "Include at least 1 number"),
+            Map.entry("OfFeRtRaCk123456", "Choose a less common password"),
+            Map.entry("Password1", "Choose a less common password"),
+            Map.entry("OfferTrackPassword", "Include at least 1 number"),
+            Map.entry("1234567890123456", "Include at least 1 letter"),
+            Map.entry(" ".repeat(15), "Include at least 1 letter"),
+            Map.entry("\u00a0".repeat(15), "Include at least 1 letter"),
+            Map.entry("\\uD800" + "x".repeat(15), "Password must contain valid Unicode"),
+            Map.entry("synthetic\\r passphrase 1", "Password must not contain line breaks"),
+            Map.entry("synthetic\\n passphrase 1", "Password must not contain line breaks"),
+            Map.entry("synthetic\\r\\n passphrase 1", "Password must not contain line breaks"));
+    for (var rejected : invalid.entrySet()) {
       for (String path : List.of("/auth/email/verify", "/auth/password/reset")) {
         String token = path.endsWith("verify") ? pending.token() : resetToken;
         mockMvc
@@ -439,13 +642,12 @@ class AuthFlowIntegrationTest {
                 post(path)
                     .with(csrf())
                     .contentType(MediaType.APPLICATION_JSON)
-                    .content(
-                        mapper.writeValueAsString(Map.of("token", token, "newPassword", rejected))))
+                    .content(passwordResetJson(token, rejected.getKey())))
             .andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
             .andExpect(
                 jsonPath("$.fieldErrors[?(@.field == 'newPassword')].message")
-                    .value(hasItem("Password must not contain line breaks")));
+                    .value(hasItem(rejected.getValue())));
       }
     }
 
@@ -461,7 +663,7 @@ class AuthFlowIntegrationTest {
                 .equals(existing.passwordHash()))
         .isTrue();
 
-    String accepted = " a round trip passphrase 😀 ";
+    String accepted = " a round trip passphrase 1😀 ";
     mockMvc
         .perform(verificationRequest(pending.token(), accepted).with(csrf()))
         .andExpect(status().isOk());
@@ -668,14 +870,14 @@ class AuthFlowIntegrationTest {
             post("/auth/register")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(registerJson(baseEmail)))
+                .content(credentialsJson(baseEmail)))
         .andExpect(status().isOk());
     mockMvc
         .perform(
             post("/auth/register")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(registerJson(aliasEmail)))
+                .content(credentialsJson(aliasEmail)))
         .andExpect(status().isOk());
 
     User baseUser = userRepository.findByEmail(baseEmail).orElseThrow();
@@ -701,7 +903,7 @@ class AuthFlowIntegrationTest {
             post("/auth/password/forgot")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(forgotPasswordJson(baseEmail)))
+                .content(emailJson(baseEmail)))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.ok").value(true));
 
@@ -727,7 +929,7 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("blocked@example.com")))
+                .content(credentialsJson("blocked@example.com")))
         .andExpect(status().isForbidden())
         .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"))
         .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME));
@@ -747,7 +949,7 @@ class AuthFlowIntegrationTest {
               post("/auth/login")
                   .with(csrf())
                   .contentType(MediaType.APPLICATION_JSON)
-                  .content(loginJson(email, wrong)))
+                  .content(credentialsJson(email, wrong)))
           .andExpect(status().isUnauthorized())
           .andExpect(jsonPath("$.code").value("REQUEST_FAILED"))
           .andExpect(jsonPath("$.message").value("Invalid email or password"))
@@ -783,6 +985,10 @@ class AuthFlowIntegrationTest {
       throws Exception {
     User before = createUnverifiedUser("legacy-pending@example.com");
     String first = authTokenService.createEmailVerificationToken(before.id());
+    mockMvc
+        .perform(confirmRequest(first).with(csrf()))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.verified").value(false));
     resendVerification(before.email()).andExpect(status().isOk());
     String resent = extractToken(captureOnlyMessage());
     String staleReset = authTokenService.createPasswordResetToken(before.id());
@@ -804,14 +1010,14 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson(before.email(), PASSWORD)))
+                .content(credentialsJson(before.email(), PASSWORD)))
         .andExpect(status().isUnauthorized());
     mockMvc
         .perform(
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson(before.email(), NEW_PASSWORD)))
+                .content(credentialsJson(before.email(), NEW_PASSWORD)))
         .andExpect(status().isOk());
   }
 
@@ -827,7 +1033,7 @@ class AuthFlowIntegrationTest {
             passwordResetJson(pending.token(), "Password1" + "😀".repeat(16)),
             "{\"token\":\""
                 + pending.token()
-                + "\",\"newPassword\":\"new synthetic passphrase one\",\"name\":\""
+                + "\",\"newPassword\":\"new synthetic passphrase 2\",\"name\":\""
                 + "a".repeat(101)
                 + "\"}")) {
       mockMvc
@@ -849,7 +1055,7 @@ class AuthFlowIntegrationTest {
                 .content(
                     "{\"token\":\""
                         + pending.token()
-                        + "\",\"newPassword\":\"new synthetic passphrase one\",\"name\":\"New User\"}"))
+                        + "\",\"newPassword\":\"new synthetic passphrase 2\",\"name\":\"New User\"}"))
         .andExpect(status().isOk());
     assertThat(userRepository.findById(pending.userId()).orElseThrow().name())
         .isEqualTo("New User");
@@ -917,25 +1123,12 @@ class AuthFlowIntegrationTest {
   void resendVerificationSendsNewTokenForExistingUnverifiedUser() throws Exception {
     User user = createUnverifiedUser("resend@example.com");
 
-    mockMvc
-        .perform(
-            post("/auth/email/verification/resend")
-                .with(csrf())
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"email\":\"resend@example.com\"}"))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$.ok").value(true));
-    assertThat(dispatcher.dispatchOne()).isTrue();
-
-    mockMvc
-        .perform(
-            post("/auth/email/verification/resend")
-                .with(csrf())
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"email\":\"resend@example.com\"}"))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$.ok").value(true));
-    assertThat(dispatcher.dispatchOne()).isTrue();
+    for (int i = 0; i < 2; i++) {
+      resendVerification(user.email())
+          .andExpect(status().isOk())
+          .andExpect(jsonPath("$.ok").value(true));
+      assertThat(dispatcher.dispatchOne()).isTrue();
+    }
 
     assertThat(dsl.fetchCount(USER_AUTH_TOKENS, USER_AUTH_TOKENS.USER_ID.eq(user.id())))
         .isEqualTo(2);
@@ -974,7 +1167,7 @@ class AuthFlowIntegrationTest {
               post("/auth/password/forgot")
                   .with(csrf())
                   .contentType(MediaType.APPLICATION_JSON)
-                  .content(forgotPasswordJson(email)))
+                  .content(emailJson(email)))
           .andExpect(status().isOk())
           .andExpect(content().string("{\"ok\":true}"));
     }
@@ -998,7 +1191,7 @@ class AuthFlowIntegrationTest {
             post("/auth/password/forgot")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(forgotPasswordJson("forgot@example.com")))
+                .content(emailJson("forgot@example.com")))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.ok").value(true));
 
@@ -1030,7 +1223,7 @@ class AuthFlowIntegrationTest {
         "create constraint trigger test_reject_mail after insert on auth_mail_outbox deferrable initially deferred for each row execute function test_reject_mail()");
     try {
       mockMvc
-          .perform(registrationRequest(registerJson("outbox-rollback@example.com")))
+          .perform(registrationRequest(credentialsJson("outbox-rollback@example.com")))
           .andExpect(status().isServiceUnavailable())
           .andExpect(jsonPath("$.code").value("AUTH_SERVICE_UNAVAILABLE"));
     } finally {
@@ -1200,6 +1393,7 @@ class AuthFlowIntegrationTest {
       assertThat(delivery.get(10, TimeUnit.SECONDS)).isTrue();
     }
     expectInvalidToken(candidate.get());
+    assertThat(dsl.fetchCount(PENDING_REGISTRATIONS)).isZero();
     var user = userRepository.findByEmail(address).orElseThrow();
     assertThat(user.emailVerifiedAt()).isNotNull();
     assertThat(user.passwordHash()).isNull();
@@ -1390,7 +1584,7 @@ class AuthFlowIntegrationTest {
             post("/auth/password/forgot")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(forgotPasswordJson("forgot-send-failure@example.com")))
+                .content(emailJson("forgot-send-failure@example.com")))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.ok").value(true));
 
@@ -1444,7 +1638,7 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("reset-success@example.com", PASSWORD)))
+                .content(credentialsJson("reset-success@example.com", PASSWORD)))
         .andExpect(status().isUnauthorized());
 
     mockMvc
@@ -1452,7 +1646,7 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("reset-success@example.com", NEW_PASSWORD)))
+                .content(credentialsJson("reset-success@example.com", NEW_PASSWORD)))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.user.email").value("reset-success@example.com"))
         .andExpect(cookie().exists(CookieService.ACCESS_TOKEN_COOKIE_NAME));
@@ -1499,7 +1693,7 @@ class AuthFlowIntegrationTest {
             post("/auth/login")
                 .with(csrf())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(loginJson("verified@example.com")))
+                .content(credentialsJson("verified@example.com")))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.user.email").value("verified@example.com"))
         .andExpect(cookie().exists(CookieService.ACCESS_TOKEN_COOKIE_NAME));
@@ -1540,12 +1734,22 @@ class AuthFlowIntegrationTest {
     return new RegistrationResult(user.id(), extractToken(captureOnlyMessage()));
   }
 
-  private void startRegistration(String email) throws Exception {
-    mockMvc
-        .perform(registrationRequest(registerJson(email)))
+  private Cookie startRegistration(String email) throws Exception {
+    return startRegistration(email, PASSWORD);
+  }
+
+  private Cookie startRegistration(String email, String password) throws Exception {
+    return mockMvc
+        .perform(registrationRequest(credentialsJson(email, password)))
         .andExpect(status().isOk())
         .andExpect(content().string("{\"emailVerificationRequired\":true}"))
-        .andExpect(header().doesNotExist(HttpHeaders.SET_COOKIE));
+        .andExpect(cookie().doesNotExist(CookieService.ACCESS_TOKEN_COOKIE_NAME))
+        .andExpect(cookie().doesNotExist(CookieService.REFRESH_TOKEN_COOKIE_NAME))
+        .andExpect(cookie().httpOnly("registration", true))
+        .andExpect(cookie().maxAge("registration", 1800))
+        .andReturn()
+        .getResponse()
+        .getCookie("registration");
   }
 
   private static MockHttpServletRequestBuilder registrationRequest(String body) {
@@ -1555,13 +1759,15 @@ class AuthFlowIntegrationTest {
         .content(body);
   }
 
-  private org.springframework.test.web.servlet.ResultActions resendVerification(String email)
-      throws Exception {
-    return mockMvc.perform(
+  private org.springframework.test.web.servlet.ResultActions resendVerification(
+      String email, Cookie... proof) throws Exception {
+    var request =
         post("/auth/email/verification/resend")
             .with(csrf())
             .contentType(MediaType.APPLICATION_JSON)
-            .content(registerJson(email)));
+            .content(emailJson(email));
+    if (proof.length > 0) request.cookie(proof);
+    return mockMvc.perform(request);
   }
 
   private static MockHttpServletRequestBuilder verificationRequest(String token, String password) {
@@ -1649,15 +1855,11 @@ class AuthFlowIntegrationTest {
         .execute();
   }
 
-  private static String registerJson(String email) {
-    return "{\"email\":\"" + email + "\"}";
+  private static String credentialsJson(String email) {
+    return credentialsJson(email, PASSWORD);
   }
 
-  private static String loginJson(String email) {
-    return loginJson(email, PASSWORD);
-  }
-
-  private static String loginJson(String email, String password) {
+  private static String credentialsJson(String email, String password) {
     return """
         {
           "email": "%s",
@@ -1667,7 +1869,7 @@ class AuthFlowIntegrationTest {
         .formatted(email, password);
   }
 
-  private static String forgotPasswordJson(String email) {
+  private static String emailJson(String email) {
     return """
         {
           "email": "%s"

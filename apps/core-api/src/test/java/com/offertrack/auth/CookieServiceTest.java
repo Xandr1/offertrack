@@ -17,6 +17,17 @@ class CookieServiceTest {
     AuthCookieProperties properties = new AuthCookieProperties();
     properties.setSecure(true);
     CookieService cookies = new CookieService(properties, Clock.fixed(now, ZoneOffset.UTC));
+    var proof = new MockHttpServletResponse();
+    cookies.setRegistrationProof(proof, "synthetic");
+    assertThat(proof.getHeader(HttpHeaders.SET_COOKIE))
+        .contains(
+            "__Host-registration=synthetic;",
+            "Path=/;",
+            "Max-Age=1800;",
+            "Secure;",
+            "HttpOnly;",
+            "SameSite=Lax")
+        .doesNotContain("Domain=");
     var set = new MockHttpServletResponse();
     cookies.addSessionCookies(
         set, new SessionTokens("access", "refresh", now.plusSeconds(900), now.plusSeconds(604800)));

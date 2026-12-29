@@ -8,6 +8,8 @@ import { request } from "@/lib/api/client";
 import { useFreshAuthSession } from "@/lib/auth/use-fresh-auth-session";
 import { Providers } from "./providers";
 
+jest.mock("next/navigation", () => ({ usePathname: () => location.pathname }));
+
 test("late mutations and drafts from A cannot repopulate B's cache after an identity change", () => {
   let current!: QueryClient;
   function ObserveClient() {
