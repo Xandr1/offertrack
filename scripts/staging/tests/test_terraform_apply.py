@@ -247,7 +247,17 @@ class GuardTest(unittest.TestCase):
         self.plan = plan(*EDGE_ROLES)
         self.plan["complete"] = False
         before = copy.deepcopy(self.http.state)
-        guard.guarded(self.controller(), "runtime.local.tfvars", edge_roles=True)
+        def foundation(args, **kwargs):
+            if args[0] == "gcloud":
+                self.assertIn("--impersonate-service-account=" + lc.INFRA, args)
+                return subprocess.CompletedProcess(args, 0, SENTINEL, "")
+            return self.cli(args, **kwargs)
+
+        with patch.object(guard, "Lifecycle", return_value=self.controller()), \
+                patch.object(guard.shutil, "which", return_value="gcloud"), \
+                patch("terraform_apply.subprocess.run", side_effect=foundation), \
+                patch.object(sys, "argv", ["guard", "--bootstrap-edge-roles"]):
+            self.assertEqual(0, guard.main())
         self.assertEqual(set(EDGE_ROLES), self.targets)
         self.assertEqual(["plan", "show", "apply"], self.commands)
         self.assertEqual(before, self.http.state)
@@ -432,6 +442,53 @@ class GuardTest(unittest.TestCase):
                            dict(condition=[dict(condition, expression=condition["expression"] + " || true")])):
                 with self.assertRaises(lc.Failure):
                     guard.iam_summary("google_project_iam_member", dict(value, **change))
+
+    def test_lost_edge_ack_requires_unique_operation_and_terminal_proof_under_infra_lock(self):
+        self.http.maintenance = False
+        self.http.defer_edge = True
+        deploy = self.controller(OWNER)
+        deploy.acquire("deploy")
+        deploy.phase_start("deploy")
+        submit = deploy.edge.submit
+
+        def lose_reply(*args):
+            submit(*args)
+            raise KeyboardInterrupt
+
+        with patch.object(deploy.edge, "submit", side_effect=lose_reply), self.assertRaises(KeyboardInterrupt):
+            deploy.deploy_maintenance()
+        deploy.release()
+        pending = self.http.state["edge_write"]
+        operation = self.http.edge_operations["edge-change-1"]
+        self.assertIsNone(pending["operation"])
+        for matches in ({}, {"a": operation, "b": operation}, {"a": dict(operation, targetLink="wrong")}):
+            with patch.dict(self.http.edge_operations, matches, clear=True), self.assertRaises(lc.Failure):
+                guard.guarded(self.controller(), "runtime.local.tfvars", recover_edge=True)
+            self.assertEqual(pending, self.http.state["edge_write"])
+            self.assertIsNone(self.http.state["lock"])
+        with self.assertRaises(lc.Failure):
+            guard.guarded(self.controller(), "runtime.local.tfvars", recover_edge=True)
+        self.assertEqual("edge-change-1", self.http.state["edge_write"]["operation"])
+        self.http.finish_edge("edge-change-1")
+        guard.guarded(self.controller(), "runtime.local.tfvars", recover_edge=True)
+        self.assertIsNone(self.http.state.get("edge_write"))
+        self.assertIsNone(self.http.state["lock"])
+        self.assertTrue(self.http.maintenance)
+        self.assertEqual(1, len(self.http.resource_writes()))
+        self.assertFalse(self.commands)
+
+    def test_terraform_cannot_trust_visible_gates_while_an_edge_write_is_unresolved(self):
+        pending = {"intent": "reopen", "operation": "edge-old",
+                   "request_id": "77777777-1111-4444-8111-0123456789ab"}
+        self.http.state["edge_write"] = pending
+        for candidate in (plan(guard.EDGE, close=False), plan(CORE, MAIL)):
+            self.plan = candidate
+            with self.assertRaisesRegex(lc.Failure, "Unresolved URL map"):
+                self.run_guard()
+            self.assertNotIn("apply", self.commands)
+            self.assertEqual(pending, self.http.state["edge_write"])
+            self.assertEqual("ENABLED", self.http.schedule["state"])
+            self.assertIsNone(self.http.state["lock"])
 
     def test_guard_can_take_over_failed_deployment_without_reopening_or_hiding_drift(self):
         self.plan = plan(guard.EDGE, close=False)

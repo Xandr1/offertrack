@@ -1,6 +1,7 @@
 """Temporary browser maintenance on a Terraform-managed global URL map."""
 
 import re
+from urllib.parse import urlencode
 
 from cloud import ApiFailure, require
 
@@ -10,6 +11,7 @@ from cloud import ApiFailure, require
 MANUAL_GATE = 1000
 DEPLOYMENT_GATE = 1001
 GATE_OWNERS = {MANUAL_GATE: "manual", DEPLOYMENT_GATE: "deployment"}
+OPERATION_NAME = r"[a-zA-Z0-9_-]{1,128}"
 FAULT = {"abort": {"httpStatus": 503, "percentage": 100}}
 PROBES = {
     "web": {"/login"},
@@ -80,7 +82,7 @@ class BrowserEdge:
         require(len(owners) == 1, "Browser services disagree on maintenance ownership; reconcile through Terraform")
         return edge, owners.pop()
 
-    def update(self, edge, enabled):
+    def submit(self, edge, enabled, request_id):
         matchers = edge["pathMatchers"]
         service = next(m["defaultService"] for m in matchers if m["name"] == "core")
         for matcher in matchers:
@@ -90,20 +92,44 @@ class BrowserEdge:
                                               "routeAction": {"faultInjectionPolicy": FAULT}})
             else:
                 matcher["routeRules"] = [r for r in matcher["routeRules"] if r["priority"] != DEPLOYMENT_GATE]
-        operation = self.client.api("PATCH", self.url, {"fingerprint": edge["fingerprint"], "pathMatchers": matchers})
+        operation = self.client.api("PATCH", self.url + "?" + urlencode({"requestId": request_id}),
+                                    {"fingerprint": edge["fingerprint"], "pathMatchers": matchers})
         name = operation.get("name", "")
-        require(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", name), "Invalid URL map operation")
+        require(isinstance(name, str) and re.fullmatch(OPERATION_NAME, name), "Invalid URL map operation")
+        return name
+
+    def check_operation(self, result, request_id):
+        require(result.get("clientOperationId") == request_id
+                and result.get("targetLink") in {self.url, self.url.replace("compute.googleapis.com", "www.googleapis.com")}
+                and result.get("status") in {"PENDING", "RUNNING", "DONE"},
+                "Unexpected URL map operation identity or status")
+
+    def find_operation(self, request_id):
+        # Only the existing infra identity may list operations after a lost acknowledgement.
+        query = urlencode({"filter": f'clientOperationId = "{request_id}"',
+                           "fields": "nextPageToken,items(name,targetLink,clientOperationId,status)"})
+        matches = list(self.client.pages(f"{self.base}/operations?{query}", "items"))
+        require(len(matches) == 1, "Cannot identify a unique URL map operation. Keep the pending write")
+        result, = matches
+        self.check_operation(result, request_id)
+        return result["name"]
+
+    def wait(self, write):
+        name = write["operation"]
+        require(name, "Missing URL map acknowledgement. Use the guarded --recover-edge procedure")
 
         def finished():
             result = self.client.api("GET", f"{self.base}/operations/{name}")
-            require(result.get("name") == name and result.get("targetLink", "").endswith(f"/{self.root}/urlMaps/{self.name}")
-                    and result.get("status") in {"PENDING", "RUNNING", "DONE"}
-                    and not result.get("error") and not result.get("httpErrorStatusCode"), "URL map update failed")
-            return result["status"] == "DONE"
+            self.check_operation(result, write["request_id"])
+            require(result.get("name") == name, "URL map operation name changed")
+            return result if result["status"] == "DONE" else None
 
-        self.client.poll(finished, 90, "URL map update")
+        result = self.client.poll(finished, 90, "URL map update")
+        return "error" not in result and not result.get("httpErrorStatusCode") and not result.get("httpErrorMessage")
 
-    def verify(self, owner):
+    def verify(self, owner, *, offline=False):
+        require(not offline or owner, "Cannot verify open traffic while OFF")
+
         def routed():
             for name, path in (("web", "/register"), ("core", "/auth/csrf")):
                 for headers in ({}, {"X-OfferTrack-Route": "candidate"}):
@@ -115,6 +141,8 @@ class BrowserEdge:
                         status = error.status
                     if status != (503 if owner else 200):
                         return False
+            if offline:
+                return True
             self.client.budget()
             if not self.client.http.health("https://" + self.hosts["web"] + "/login", {}, None):
                 return False

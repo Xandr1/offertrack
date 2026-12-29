@@ -158,6 +158,9 @@ class FakeHttp(cloud.Http):
         self.conflict = False
         self.edge = browser_map()
         self.maintenance = True
+        self.edge_operations = {}
+        self.edge_updates = {}
+        self.defer_edge = False
         self.busy = 0
         self.stale_tags = False
         self.return_cleared_count = False
@@ -179,6 +182,15 @@ class FakeHttp(cloud.Http):
                     "priority": 1000, "service": self.edge["pathMatchers"][1]["defaultService"],
                     "matchRules": [{"prefixMatch": "/"}],
                     "routeAction": {"faultInjectionPolicy": {"abort": {"httpStatus": 503, "percentage": 100}}}})
+
+    def finish_edge(self, name, *, failed=False):
+        body = self.edge_updates.pop(name)
+        operation = self.edge_operations[name]
+        operation["status"] = "DONE"
+        if failed:
+            operation["error"] = {"message": SENTINEL}
+        else:
+            self.edge.update(pathMatchers=body["pathMatchers"], fingerprint=str(int(body["fingerprint"]) + 1))
 
     def request(self, method, url, *, token=None, body=None, headers=None, json_response=True):
         self.calls.append((method, url, copy.deepcopy(body)))
@@ -287,15 +299,26 @@ class FakeHttp(cloud.Http):
             return {"payload": {"data": base64.b64encode(SENTINEL.encode()).decode()}}
         if parts.netloc == "compute.googleapis.com":
             target = f"/compute/v1/projects/{lc.PROJECT}/global/urlMaps/offertrack-stg-browser"
-            if parts.path.endswith("/operations/edge-change"):
-                return {"name": "edge-change", "targetLink": "https://www.googleapis.com" + target, "status": "DONE"}
+            if parts.path.endswith("/global/operations"):
+                assert self.state["lock"]["operation"] == "terraform"
+                assert query["filter"] == [f'clientOperationId = "{self.state["edge_write"]["request_id"]}"']
+                return {"items": [copy.deepcopy(op) for op in self.edge_operations.values()
+                                  if op["clientOperationId"] == self.state["edge_write"]["request_id"]]}
+            if "/global/operations/" in parts.path:
+                return copy.deepcopy(self.edge_operations[parts.path.split("/")[-1]])
             assert parts.path == target
             if method == "PATCH":
-                assert set(body) == {"fingerprint", "pathMatchers"} and self.state["lock"]["operation"] == "deploy"
+                assert set(body) == {"fingerprint", "pathMatchers"} and self.state["lock"]["operation"] in ("deploy", "terraform")
                 if body["fingerprint"] != self.edge["fingerprint"]:
                     raise cloud.ApiFailure(412)
-                self.edge.update(pathMatchers=copy.deepcopy(body["pathMatchers"]), fingerprint=str(int(body["fingerprint"]) + 1))
-                return {"name": "edge-change"}
+                name = f"edge-change-{len(self.edge_operations) + 1}"
+                operation = {"name": name, "targetLink": "https://www.googleapis.com" + target,
+                             "clientOperationId": query.get("requestId", [None])[0], "status": "RUNNING"}
+                self.edge_operations[name] = operation
+                self.edge_updates[name] = copy.deepcopy(body)
+                if not self.defer_edge:
+                    self.finish_edge(name)
+                return copy.deepcopy(operation)
             return copy.deepcopy(self.edge)
         if parts.path in {"/register", "/auth/csrf"}:
             assert token is None and not json_response
@@ -820,6 +843,7 @@ class LifecycleTest(unittest.TestCase):
                 self.assertEqual(manual, http.maintenance)
                 self.assertIn("manual" if manual else "verified normal", result)
                 self.assertEqual(before, dict(http.edge, fingerprint=before["fingerprint"]))
+                self.assertNotIn("edge_write", http.state)
                 self.assertEqual("ENABLED", http.schedule["state"])
                 self.assertEqual(http.release_marker(), http.state["mail_release"])
                 if manual:
@@ -833,17 +857,17 @@ class LifecycleTest(unittest.TestCase):
                 deployment.release()
 
     def test_redeploy_recovers_interrupted_closure_but_cleanup_never_reopens(self):
-        for failure in ("prepare", "lost reply", "migration", "resume"):
+        for failure in ("prepare", "interrupted poll", "migration", "resume"):
             with self.subTest(failure=failure):
                 http = FakeHttp(True)
                 http.maintenance = False
                 deployment = self.prepare_deploy(http)
-                if failure == "lost reply":
+                if failure == "interrupted poll":
                     original = http.request
 
                     def interrupt(method, url, **kwargs):
                         response = original(method, url, **kwargs)
-                        if method == "PATCH":
+                        if "/operations/edge-change-" in url:
                             raise KeyboardInterrupt
                         return response
 
@@ -868,6 +892,248 @@ class LifecycleTest(unittest.TestCase):
                 retry.deploy_check()
                 retry.deploy_complete(http.release_expected())
                 self.assertFalse(http.maintenance)
+                self.assertEqual(2, len(http.resource_writes()))
+
+    def pending_reopen(self, fault="timeout"):
+        http = FakeHttp(True)
+        http.maintenance = False
+        deployment = self.prepare_deploy(http)
+        deployment.deploy_maintenance()
+        deployment.deploy_check()
+        http.defer_edge = True
+        original = http.request
+
+        def delayed(method, url, **kwargs):
+            result = original(method, url, **kwargs)
+            if fault == "lost" and method == "PATCH":
+                raise cloud.ApiFailure(503)
+            if "/operations/edge-change-2" in url:
+                if fault == "503":
+                    raise cloud.ApiFailure(503)
+                if fault == "cancel":
+                    raise KeyboardInterrupt
+            return result
+
+        with patch.object(http, "request", side_effect=delayed), self.assertRaises(
+                KeyboardInterrupt if fault == "cancel" else lc.Failure):
+            deployment.deploy_complete(http.release_expected())
+        self.assertTrue(http.maintenance)
+        self.assertEqual(2, len(http.resource_writes()))
+        self.assertEqual("RUNNING", http.edge_operations["edge-change-2"]["status"])
+        self.assertEqual(http.release_marker(), http.state["mail_release"])
+        self.assertEqual("ENABLED", http.schedule["state"])
+        return http, deployment
+
+    def test_delayed_reopen_must_finish_before_new_deployment_can_trust_closed_hosts(self):
+        for fault in ("timeout", "503", "cancel"):
+            with self.subTest(fault=fault):
+                self.clock = Clock()
+                http, deployment = self.pending_reopen(fault)
+                deployment.cleanup_lock(operation_failed=True)
+                pending = http.state.get("edge_write")
+                self.assertIsNotNone(pending)
+                self.assertEqual("reopen", pending["intent"])
+                self.assertEqual("edge-change-2", pending["operation"])
+                self.assertLessEqual(self.clock.seconds, 300)
+                code, _, _ = self.run_controller("deploy-acquire", self.controller(http))
+                self.assertEqual(1, code)
+                self.assertEqual(pending, http.state["edge_write"])
+                self.assertIsNone(http.state["lock"])
+                self.assertEqual(2, len(http.resource_writes()))
+
+                # The old gates really do disappear after both failed attempts.
+                http.finish_edge("edge-change-2")
+                self.assertFalse(http.maintenance)
+                http.defer_edge = False
+                retry = self.prepare_deploy(http)
+                self.assertTrue(http.maintenance)
+                self.assertIsNone(http.state.get("edge_write"))
+                self.assertEqual(http.release_marker(), http.state["mail_release"])
+                retry.deploy_maintenance()
+                retry.deploy_check()
+                retry.deploy_complete(http.release_expected())
+                self.assertFalse(http.maintenance)
+                self.assertEqual(4, len(http.resource_writes()))
+
+    def test_pending_close_survives_abandoned_owner_and_fences_old_attempt(self):
+        http = FakeHttp(True)
+        http.maintenance = False
+        http.defer_edge = True
+        old = self.prepare_deploy(http)
+        with self.assertRaises(lc.Failure):
+            old.deploy_maintenance()
+        self.assertFalse(http.maintenance)
+        write = http.state.get("edge_write")
+        self.assertIsNotNone(write)
+        self.assertEqual("close", write["intent"])
+        http.state["lock"]["attempt"] = "2"
+        http.active_owner = True
+        self.assertEqual(1, self.run_controller("deploy-acquire", self.controller(http))[0])
+        http.active_owner = False
+        self.assertEqual(1, self.run_controller("deploy-acquire", self.controller(http))[0])
+        with self.assertRaises(lc.Failure):
+            old.release()
+        self.assertEqual(write, http.state["edge_write"])
+        self.assertEqual(1, len(http.resource_writes()))
+        http.finish_edge("edge-change-1")
+        retry = self.prepare_deploy(http)
+        retry.deploy_maintenance()
+        self.assertEqual(1, len(http.resource_writes()))
+        self.assertIsNone(http.state.get("edge_write"))
+
+    def test_edge_intent_precedes_each_patch_and_bad_operation_proof_blocks_routing(self):
+        for fault in ("name", "targetLink", "clientOperationId", "status"):
+            with self.subTest(fault=fault):
+                http, deployment = self.pending_reopen("503")
+                deployment.release()
+                http.finish_edge("edge-change-2")
+                original = http.edge_operations["edge-change-2"]
+                for index, (_, url, _) in enumerate(http.resource_writes(), 1):
+                    request_id, = parse_qs(urlsplit(url).query)["requestId"]
+                    self.assertRegex(request_id, r"^[0-9a-f-]{36}$")
+                    patch_index = next(i for i, call in enumerate(http.calls) if call[1] == url)
+                    updates = [b for m, u, b in http.calls[:patch_index]
+                               if m == "POST" and "storage.googleapis.com" in u]
+                    self.assertEqual({"intent": "close" if index == 1 else "reopen", "request_id": request_id,
+                                      "operation": None}, updates[-1]["edge_write"])
+                self.assertNotEqual(original["clientOperationId"], http.edge_operations["edge-change-1"]["clientOperationId"])
+                with patch.dict(original, {fault: SENTINEL}):
+                    code, _, error = self.run_controller("deploy-acquire", self.controller(http))
+                self.assertEqual(1, code)
+                self.assertNotIn(SENTINEL, error)
+                self.assertEqual("edge-change-2", http.state["edge_write"]["operation"])
+                self.assertEqual(2, len(http.resource_writes()))
+
+    def test_uncertain_reopen_survives_off_and_expiry_and_blocks_on(self):
+        for action in ("off", "expire"):
+            with self.subTest(action=action):
+                self.clock = Clock()
+                http, deployment = self.pending_reopen("lost")
+                deployment.release()
+                write = http.state.get("edge_write")
+                self.assertIsNotNone(write)
+                self.assertIsNone(write["operation"])
+                self.assertEqual(1, self.run_controller("deploy-acquire", self.controller(http))[0])
+                with self.assertRaises(lc.Failure):
+                    self.controller(http).execute("expire")
+                if action == "expire":
+                    self.clock.pause(8 * 3600)
+                self.assertEqual("off", self.controller(http).execute(action))
+                http.finish_edge("edge-change-2")
+                self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+                self.assertEqual("PAUSED", http.schedule["state"])
+                http.calls.clear()
+                with self.assertRaises(lc.Failure):
+                    self.controller(http).execute("on")
+                self.assertFalse(http.resource_writes())
+                self.assertEqual(write, http.state["edge_write"])
+                self.assertEqual(http.release_marker(), http.state["mail_release"])
+                http.defer_edge = False
+                infra = self.controller(http, {"identity": lc.INFRA, "id": "c" * 32})
+                infra.acquire("terraform")
+                infra.recover_edge()
+                infra.release()
+                self.assertTrue(http.maintenance)
+                self.assertIsNone(http.state.get("edge_write"))
+                self.assertEqual("PAUSED", http.schedule["state"])
+                self.assertEqual("NEVER", http.sql["settings"]["activationPolicy"])
+                self.assertEqual("on", self.controller(http).execute("on"))
+                self.assertTrue(http.maintenance)
+                self.assertEqual("ENABLED", http.schedule["state"])
+
+    def test_failed_compensating_close_is_itself_reconciled_without_another_reopen(self):
+        http, deployment = self.pending_reopen("503")
+        http.finish_edge("edge-change-2")
+        with self.assertRaises(lc.Failure):
+            deployment.recover_edge()
+        deployment.release()
+        self.assertFalse(http.maintenance)
+        write = http.state["edge_write"]
+        self.assertEqual("close", write["intent"])
+        self.assertEqual("edge-change-3", write["operation"])
+        http.finish_edge("edge-change-3")
+        for path in ("/register", "/auth/csrf"):
+            http.failure = ("GET", path, 502)
+            self.assertEqual(1, self.run_controller("deploy-acquire", self.controller(http))[0])
+            self.assertEqual(write, http.state["edge_write"])
+        http.failure = None
+        self.prepare_deploy(http)
+        self.assertIsNone(http.state.get("edge_write"))
+        self.assertEqual(3, len(http.resource_writes()))
+
+    def test_edge_write_keeps_last_acknowledged_generation_on_interruption(self):
+        for failure in ("intent", "ack", "stale"):
+            with self.subTest(failure=failure):
+                http = FakeHttp(True)
+                http.maintenance = False
+                deployment = self.prepare_deploy(http)
+                original = deployment.store.write
+
+                def interrupt(snapshot, generation):
+                    write = snapshot.get("edge_write")
+                    if write and ((failure == "intent" and not write["operation"]) or
+                                  (failure == "ack" and write["operation"])):
+                        raise KeyboardInterrupt
+                    saved = original(snapshot, generation)
+                    if write and failure == "stale":
+                        http.generation += 1
+                    return saved
+
+                with patch.object(deployment.store, "write", side_effect=interrupt), self.assertRaises(
+                        lc.Failure if failure == "stale" else KeyboardInterrupt):
+                    deployment.deploy_maintenance()
+                deployment.cleanup_lock(operation_failed=True)
+                self.assertEqual(int(failure == "ack"), len(http.resource_writes()))
+                if failure == "intent":
+                    self.assertIsNone(http.state.get("edge_write"))
+                else:
+                    self.assertIsNone(http.state["edge_write"]["operation"])
+                    self.assertEqual("close", http.state["edge_write"]["intent"])
+
+    def test_malformed_pending_edge_identity_is_rejected(self):
+        write = dict(intent="close", operation="edge-1", request_id="77777777-1111-4444-8111-0123456789ab")
+        for invalid in ({"operation": "../other"}, {"request_id": "00000000-0000-0000-0000-000000000000"},
+                        {"operation": 123}, {"intent": "manual"}, {"request_id": None}, {"extra": SENTINEL}):
+            with self.subTest(field=next(iter(invalid))), self.assertRaises(lc.Failure):
+                lc.validate_state(dict(state(), edge_write=dict(write, **invalid)))
+
+    def test_terminal_failure_or_operator_takeover_never_replays_reopen(self):
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                http, deployment = self.pending_reopen("503")
+                deployment.release()
+                http.finish_edge("edge-change-2", failed=True)
+                if manual:
+                    http.maintenance = True
+                before = copy.deepcopy(http.edge)
+                retry = self.prepare_deploy(http)
+                retry.deploy_maintenance()
+                self.assertEqual(before, http.edge)
+                self.assertEqual(2, len(http.resource_writes()))
+                self.assertIsNone(http.state.get("edge_write"))
+                self.assertNotIn(SENTINEL, self.output.getvalue())
+
+    def test_outstanding_reopen_does_not_mask_a_stale_mail_release(self):
+        http, deployment = self.pending_reopen("lost")
+        deployment.release()
+        http.mail_job["generation"] = "2"
+        with self.assertRaisesRegex(lc.Failure, "verified release"):
+            self.controller(http).execute("expire")
+        self.assertEqual("PAUSED", http.schedule["state"])
+        self.assertEqual("reopen", http.state["edge_write"]["intent"])
+
+    def test_terminal_reopen_cannot_use_an_old_closed_snapshot_or_partial_routes(self):
+        http, deployment = self.pending_reopen("cancel")
+        deployment.release()
+        closed = copy.deepcopy(http.edge)
+        http.finish_edge("edge-change-2")
+        for stale in (True, False):
+            with self.subTest(stale=stale):
+                if not stale:
+                    closed["pathMatchers"][0]["routeRules"].pop()
+                with patch.object(http, "edge", closed):
+                    self.assertEqual(1, self.run_controller("deploy-acquire", self.controller(http))[0])
+                self.assertEqual("edge-change-2", http.state["edge_write"]["operation"])
                 self.assertEqual(2, len(http.resource_writes()))
 
     def test_deploy_refuses_partial_or_ambiguous_gates_and_changed_probes(self):
@@ -917,7 +1183,7 @@ class LifecycleTest(unittest.TestCase):
                     if url.endswith("/login") and fault == "probe":
                         raise cloud.ApiFailure(503)
                     result = original(method, url, **kwargs)
-                    if url.endswith("/operations/edge-change"):
+                    if "/operations/edge-change-" in url:
                         if fault == "error":
                             result["error"] = {"message": SENTINEL}
                         elif fault == "head":

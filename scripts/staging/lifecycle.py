@@ -16,11 +16,12 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
 from cloud import ApiFailure, Failure, Http, access_token, require
-from maintenance import BrowserEdge
+from maintenance import BrowserEdge, OPERATION_NAME
 
 PROJECT = "offertrack-staging"
 NUMBER = "765846644391"
@@ -84,13 +85,22 @@ def validate_state(state, now=None):
         "version", "project", "region", "state", "expires_at", "activated_at",
         "updated_at", "phase", "lock",
     }
-    optional = {"mail_release", "run_writes", "drain_seconds", "drain_until"}
+    optional = {"mail_release", "run_writes", "edge_write", "drain_seconds", "drain_until"}
     require(isinstance(state, dict) and fields <= set(state) <= fields | optional,
             "Lifecycle state is missing or malformed; use the documented recovery procedure")
     require(type(state["version"]) is int and state["version"] == 1 and state["project"] == PROJECT and state["region"] == REGION,
             "Lifecycle state targets an unexpected environment")
     require(state["state"] in STATES and state["phase"] in PHASES, "Invalid lifecycle state or phase")
     instant(state["updated_at"])
+    edge = state.get("edge_write")
+    if edge is not None:
+        require(isinstance(edge, dict) and set(edge) == {"intent", "request_id", "operation"}
+                and edge["intent"] in ("close", "reopen")
+                and isinstance(edge["request_id"], str)
+                and re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", edge["request_id"])
+                and (edge["operation"] is None or (isinstance(edge["operation"], str)
+                                                  and re.fullmatch(OPERATION_NAME, edge["operation"]))),
+                "Invalid pending URL map write")
     writes = state.get("run_writes", {})
     require(isinstance(writes, dict) and set(writes) <= set(SERVICES), "Invalid outstanding services")
     for write in writes.values():
@@ -222,6 +232,9 @@ class Lifecycle:
 
     def save(self, **changes):
         candidate = {**self.state, **changes, "updated_at": stamp(self.now())}
+        # Restore the original v1 shape once the edge is reconciled.
+        if candidate.get("edge_write") is None:
+            candidate.pop("edge_write", None)
         # Cleanup must use the last acknowledged snapshot after an uncertain write.
         generation = self.store.write(candidate, self.generation)
         self.state, self.generation, self.verified_expiry = candidate, generation, candidate["expires_at"]
@@ -494,27 +507,93 @@ class Lifecycle:
             self.pause_mail_after_failure()
             raise
 
-    def check_deploy_owner(self):
+    def check_edge_owner(self):
         state, generation = self.store.read()
-        require(self.locked and generation == self.generation and state["lock"] == dict(self.owner, operation="deploy"),
-                "Deployment lock or generation changed")
+        operation = "terraform" if self.owner.get("identity") == INFRA else "deploy"
+        require(self.locked and generation == self.generation and state["lock"] == dict(self.owner, operation=operation),
+                "URL map lock or generation changed")
+
+    def require_settled_edge(self):
+        require(not self.state.get("edge_write"),
+                "Unresolved URL map write. Recover through Deploy staging or guarded --recover-edge before activation")
+
+    def write_edge(self, edge, enabled):
+        # A previous terminal write stays fenced until its compensating close
+        # replaces it in one generation-conditional save.
+        previous = self.state.get("edge_write")
+        self.check_edge_owner()
+        if not enabled:
+            self.require_settled_edge()
+            require(self.state["lock"]["operation"] == "deploy", "Only deployment may reopen traffic")
+        self.budget()
+        write = dict(intent="close" if enabled else "reopen", request_id=str(uuid.uuid4()), operation=None)
+        self.save(edge_write=write)
+        self.check_edge_owner()
+        try:
+            self.budget()
+            if not enabled:
+                self.require_active_lease(minutes=5)
+        except Failure:
+            self.save(edge_write=previous)
+            raise
+        try:
+            name = self.edge.submit(edge, enabled, write["request_id"])
+        except ApiFailure as error:
+            if error.status in {400, 401, 403, 404, 412}:
+                # Definitive rejection. A lost response or 5xx stays outstanding.
+                self.save(edge_write=previous)
+            raise
+        write = dict(write, operation=name)
+        self.save(edge_write=write)
+        require(self.edge.wait(write), "URL map update failed. Reconcile before continuing")
+
+    def confirm_closed(self, owner, *, offline=False):
+        require(owner, "Missing browser maintenance")
+        self.edge.verify(owner, offline=offline)
+        self.check_edge_owner()
+        if self.state.get("edge_write"):
+            self.save(edge_write=None)
+
+    def recover_edge(self):
+        """Finish a prior operation. Recovery may close the edge, never reopen it."""
+        self.check_edge_owner()
+        write = self.state.get("edge_write")
+        require(write, "No pending URL map write")
+        offline = self.state["state"] == "off"
+        if offline:
+            self.verify_off()
+        if not write["operation"] and self.owner.get("identity") == INFRA:
+            write = dict(write, operation=self.edge.find_operation(write["request_id"]))
+            self.save(edge_write=write)
+        succeeded = self.edge.wait(write)
+        edge, owner = self.edge.read()
+        if succeeded:
+            require(owner == "manual" or bool(owner) == (write["intent"] == "close"),
+                    "URL map does not yet match the completed operation. Retry recovery")
+        else:
+            print("staging-lifecycle: prior URL map operation failed. Checking maintenance")
+        if owner is None:
+            self.write_edge(edge, True)
+            owner = "deployment"
+        self.confirm_closed(owner, offline=offline)
 
     def deploy_maintenance(self):
         self.phase = "deploy-maintenance"
+        self.require_settled_edge()
         require(self.state["phase"] == "deploy", "Deployment preparation is incomplete")
         self.require_active_lease(minutes=20)
         self.budget(180)
         edge, owner = self.edge.read()
-        self.check_deploy_owner()
         if owner is None:
-            self.edge.update(edge, True)
+            self.write_edge(edge, True)
             owner = "deployment"
-        self.edge.verify(owner)
+        self.confirm_closed(owner)
         self.require_active_lease(minutes=20)
         self.phase_start("deploy-maintenance")
         print(f"staging-lifecycle: verified {owner} maintenance")
 
     def deploy_check(self):
+        self.require_settled_edge()
         self.active(minutes=20)
         require(self.state["phase"] == "deploy-maintenance" and self.maintenance_enabled(),
                 "Verified maintenance required before migration")
@@ -571,6 +650,7 @@ class Lifecycle:
                     "Mail secret reference or numeric version differs from serving Core")
 
     def deploy_complete(self, expected):
+        self.require_settled_edge()
         self.require_active_lease()
         require(self.state["phase"] == "deploy-mail-paused" and self.state.get("mail_release") is None,
                 "Mail rollout did not establish the paused release fence")
@@ -614,13 +694,12 @@ class Lifecycle:
 
     def deploy_reopen(self):
         self.phase = "deploy-reopen"
+        self.require_settled_edge()
         edge, owner = self.edge.read()
         require(owner, "Maintenance missing before reopening")
-        self.check_deploy_owner()
         self.require_active_lease()
         if owner == "manual":
-            self.edge.verify(owner)
-            self.check_deploy_owner()
+            self.confirm_closed(owner)
             self.require_active_lease()
             return "manual maintenance remains enabled"
 
@@ -631,19 +710,16 @@ class Lifecycle:
         deadline = self.deadline
         self.deadline -= 120
         try:
-            self.edge.update(edge, False)
+            self.write_edge(edge, False)
             self.edge.verify(None)
-            self.check_deploy_owner()
+            self.check_edge_owner()
             self.require_active_lease()
+            self.save(edge_write=None)
         except (Exception, KeyboardInterrupt):
             self.deadline = deadline
             try:
-                current, observed = self.edge.read()
-                self.check_deploy_owner()
-                if observed is None:
-                    self.edge.update(current, True)
-                    observed = "deployment"
-                self.edge.verify(observed)
+                if self.state.get("edge_write"):
+                    self.recover_edge()
             except (Exception, KeyboardInterrupt):
                 print("staging-lifecycle: closure unconfirmed; inspect both hosts before recovery", file=sys.stderr)
             raise
@@ -1023,6 +1099,7 @@ class Lifecycle:
             self.maintenance = f"enabled ({owner})" if owner else "disabled"
             return owner
 
+        self.require_settled_edge()
         services = self.preflight()
         require(not any(item.get("tag") for value in services.values() for key in ("traffic", "trafficStatuses")
                         for item in value.get(key, [])), "Traffic tags remain; run Staging OFF to clean abandoned candidates before ON")
@@ -1052,6 +1129,8 @@ class Lifecycle:
                 self.scale(name, True)
             self.phase_start("health")
             core = self.health()
+            if owner:
+                self.edge.verify(owner)
             require(instant(self.state["expires_at"]) > self.now(), "Lease expired during activation; run Staging OFF")
             self.phase = "mail-ready"
             verified = self.mail_release_matches(core, self.mail_job())
@@ -1145,6 +1224,7 @@ class Lifecycle:
                     require(state == "on", "Interrupted activation has an unexpired lease; rerun ON to reconcile, or OFF")
                     services = self.active()
                     self.verify_mail_active(services["core"])
+                    self.require_settled_edge()
                     if expiry > self.now():
                         return "unexpired"
                 except Failure:
@@ -1263,6 +1343,10 @@ def main():
         if args.operation == "deploy-acquire":
             lifecycle.acquire("deploy")
             try:
+                if lifecycle.state.get("edge_write"):
+                    lifecycle.phase = "deploy-maintenance"
+                    lifecycle.require_active_lease(minutes=70)
+                    lifecycle.recover_edge()
                 lifecycle.active(minutes=70)
                 lifecycle.no_migrations()
                 lifecycle.check_schedule(lifecycle.schedule())

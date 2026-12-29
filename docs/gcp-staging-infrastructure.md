@@ -527,7 +527,8 @@ The [source dependency OSV check](dependency-security.md) is advisory and runs
 independently of staging operations.
 
 After WIF authentication, deployment acquires the durable lifecycle lock and
-checks that the state is ON, SQL is `ALWAYS/RUNNABLE` with no pending operation,
+checks for an [outstanding URL map write](#recover-a-deployment-window).
+It also checks that the state is ON, SQL is `ALWAYS/RUNNABLE` with no pending operation,
 and the three services use automatic scaling. At least **70 minutes** must
 remain at this check, covering the job's 60-minute timeout plus margin. Before
 migration it checks again for at least **20 minutes**. OFF or an insufficient
@@ -547,7 +548,9 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
 3. resolve all three digests, scan each exact registry reference, and pass the
    aggregate gate with existing availability unchanged. Immediately before AI,
    verify the exact host and GET probe rules and close both matchers in one
-   fingerprint-checked PATCH unless already closed. Wait for the operation
+   fingerprint-checked PATCH unless already closed. Record the intent and
+   [request ID](https://docs.cloud.google.com/compute/docs/reference/rest/v1/urlMaps/patch)
+   before each PATCH and its operation name on acknowledgement. Wait for the operation
    and bounded routing probes. Web `/register` and Core `/auth/csrf` must
    return 503 with and without the candidate selector. Web `/login` and Core
    readiness must still work;
@@ -574,14 +577,37 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
 
 ### Recover a deployment window
 
-Failures before closure leave routing alone. After closure, check the failed
-step and lifecycle phase. Wait for the prior attempt and any URL map operation
-to finish. Inspect both hosts, especially after cancellation or an unconfirmed
-write. Reopening failures trigger a bounded attempt to close again under the
-same lock. A killed runner cannot guarantee this. Lock release never reopens
-traffic. Reconcile abandoned candidate tags through OFF, activate or renew ON
-as needed, fix the failure and rerun **Deploy staging**. Lease expiry and ON/OFF
-do not remove maintenance.
+Failures before closure leave routing alone. Check the failed step and phase.
+A timeout, cancellation or lost response can leave a PATCH running even while
+both hosts still return 503. A late reopen can expose traffic. Treat routing
+as unknown until reconciled. The runner tries to confirm the terminal result
+and restore closure within its budget. Lock release and abandoned-owner
+takeover preserve unresolved writes. Recovery never replays a reopen.
+
+1. Verify the prior workflow attempt is terminal. If staging is ON with enough
+   lease, **Deploy staging** reconciles a recorded operation under the lock
+   before preparation. A failed or late reopen requires verified closure before
+   a fresh rollout. Manual windows remain closed.
+2. **OFF** and due expiry still pause mail and shut down safely. Use OFF to
+   remove abandoned candidates or reclaim a terminated GitHub owner's lock.
+   ON, renewal, runtime changes and manual routing plans cannot proceed with
+   an outstanding write.
+3. If the operation acknowledgement was lost, staging is OFF or the lease is
+   too short, use the [normal infra shell](#one-time-access-and-git-bash-setup)
+   with the correct domain and an idle lock. Run
+   `python scripts/staging/terraform_apply.py --recover-edge`. This acquires the
+   shared lock without running Terraform. Only the existing infra identity
+   uses [filtered operation lookup](https://docs.cloud.google.com/compute/docs/reference/rest/v1/globalOperations/list)
+   for a missing name. The guard checks the exact request ID, operation name,
+   target and [terminal result](https://docs.cloud.google.com/compute/docs/reference/rest/v1/globalOperations/get).
+   It may restore closure. It verifies the map and both hosts with and without
+   the candidate header before clearing the write. While verified OFF the
+   service health checks wait for ON. Mail release evidence is unchanged.
+4. If the operation is still running, wait and retry. Missing, expired,
+   mismatched or ambiguous operation evidence requires operator investigation.
+   Keep staging OFF if uncertain. Never erase the pending write or use the
+   current HTTP status alone as proof. Once reconciled, activate or renew ON
+   if needed, fix the failed phase and rerun **Deploy staging**.
 
 Both exact catch-all rules must have priority **1001** for automatic recovery.
 Terraform reserves **1000** for operator control. The
@@ -970,7 +996,9 @@ the Terraform backend. Terraform manages the private bucket and grants.
 Only authorized workers and the infra guard update the object using GCS
 generation preconditions. A conflict stops the operation. The object holds
 ownership, lease timestamps, retry and drain evidence and the verified mail
-release. A routing reservation temporarily binds the original and approved
+release. An optional `edge_write` records the close or reopen intent, request
+UUID and acknowledged operation name independently of lock ownership.
+A routing reservation temporarily binds the original and approved
 Core states to the lock. Never store credentials, runtime settings or database
 contents here. Uniform bucket IAM, public access prevention, seven-day soft
 deletion, `prevent_destroy` and `force_destroy=false` protect recovery.
@@ -1299,6 +1327,7 @@ share the remaining job budget, reserving three minutes for cleanup in the
 | Incomplete mail-aware deployment or stale sender | Keep maintenance; normal ON may restore infrastructure under maintenance with mail paused. Reconcile abandoned candidate tags through OFF, activate again, and rerun the ordered release. Do not edit the release marker to authorize old images. |
 | Cloud Run UpdateService denies `iam.serviceAccounts.actAs` during OFF | Verify the affected runtime identity in Audit Logs. Reconcile its service-account binding through Terraform while workflows are idle. After IAM propagation, check for scheduled recovery. If still stopping, run ordinary OFF without initialization and require **OFF verified**. |
 | Workflow/runner interruption | Wait for/cancel the previous GitHub attempt and confirm it is terminal; the next workflow verifies that status before taking its lock. Do not manually clear a live lock. |
+| Unresolved browser routing | Follow [deployment window recovery](#recover-a-deployment-window) before ON or changing routes. OFF remains available. |
 | `publish-result` failure | The observed deadline passed before the worker could report ON or an unexpired lease. Check the latest lifecycle outcome because another attempt may have renewed the lease. Verify OFF from a subsequent scheduled reconciliation, or use approved manual OFF on `main` and verify its outcome if shutdown is needed. |
 | Expired lease during deployment | Running deployment keeps the lock; scheduled OFF waits. After completion it shuts down, unless an explicit renewal actually completed first. |
 | Failed candidate left tags | OFF clears them while preserving stable traffic; then ON and deployment can proceed. |

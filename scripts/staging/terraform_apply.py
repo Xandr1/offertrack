@@ -337,6 +337,7 @@ def prerequisites(controller, kind, changes, *, applied=False, before_pause=Fals
     if kind == "iam":
         check_owner(controller)
         return
+    controller.require_settled_edge()
     if kind in {"close", "claim"}:
         expected = "manual" if applied else "deployment" if kind == "claim" else None
         require(controller.edge.read()[1] == expected, "Maintenance does not match the saved plan")
@@ -542,6 +543,7 @@ def recover(controller, owner_id=None, generation=None, prior=None):
     writes = controller.state.get("run_writes", {})
     write = writes.get("core")
     if prior or proof:
+        controller.require_settled_edge()
         require(controller.maintenance_enabled(), "Close maintenance first")
         if write and (write["operation"] or proof):
             controller.run_operation("core", write["operation"])
@@ -568,9 +570,13 @@ def recover(controller, owner_id=None, generation=None, prior=None):
     controller.release(**changes)
 
 
-def guarded(controller, var_file, reserve=None, *, edge_roles=False):
+def guarded(controller, var_file, reserve=None, *, edge_roles=False, recover_edge=False):
     try:
-        if reserve:
+        if recover_edge:
+            acquire(controller)
+            controller.recover_edge()
+            print("staging-apply: pending URL map write reconciled. Maintenance verified on both hosts")
+        elif reserve:
             acquire(controller)
             recover(controller, prior=reserve)
         else:
@@ -590,15 +596,16 @@ def guarded(controller, var_file, reserve=None, *, edge_roles=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    bootstrap = parser.add_mutually_exclusive_group()
-    bootstrap.add_argument("--bootstrap-iam", action="store_true")
-    bootstrap.add_argument("--bootstrap-edge-roles", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bootstrap-iam", action="store_true")
+    mode.add_argument("--bootstrap-edge-roles", action="store_true")
+    mode.add_argument("--recover-edge", action="store_true")
     parser.add_argument("--reserve-recovery", metavar="PRIOR")
     parser.add_argument("--recover", nargs=2, metavar=("OWNER", "GENERATION"))
     parser.add_argument("--var-file", default="runtime.local.tfvars")
     args = parser.parse_args()
-    if (args.bootstrap_iam or args.bootstrap_edge_roles) and (args.recover or args.reserve_recovery is not None):
-        parser.error("Bootstrap cannot be combined with recovery")
+    if (args.bootstrap_iam or args.bootstrap_edge_roles or args.recover_edge) and (args.recover or args.reserve_recovery is not None):
+        parser.error("Bootstrap and edge reconciliation cannot be combined with Core or lock recovery")
     if args.reserve_recovery is not None and not re.fullmatch("offertrack-stg-core-[a-z0-9-]+", args.reserve_recovery):
         parser.error("Supply the previously verified Core revision")
     domain = os.environ.get("STAGING_BASE_DOMAIN", "")
@@ -617,7 +624,8 @@ def main():
             if args.recover:
                 recover(controller, *args.recover, prior=args.reserve_recovery)
             else:
-                guarded(controller, args.var_file, args.reserve_recovery, edge_roles=args.bootstrap_edge_roles)
+                guarded(controller, args.var_file, args.reserve_recovery,
+                        edge_roles=args.bootstrap_edge_roles, recover_edge=args.recover_edge)
     except (Exception, KeyboardInterrupt) as error:
         detail = str(error) if isinstance(error, Failure) else "Interrupted or invalid input/response; inspect lock before retry"
         print(f"staging-apply: {detail}", file=sys.stderr)

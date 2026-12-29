@@ -5,6 +5,9 @@ Routine releases use [automated deployment maintenance](gcp-staging-infrastructu
 Activate staging, deploy, confirm normal traffic, test and turn it OFF or let
 the lease expire. Deployment checks the sender release and Scheduler. Real
 inbox acceptance requires separate authorization.
+After a cancellation or an uncertain URL map update, follow
+[deployment window recovery](gcp-staging-infrastructure.md#recover-a-deployment-window)
+before activating staging or changing a manual window. OFF remains available.
 
 The security cutover below requires a **manual** window and reauthentication. Follow
 [ADR 0002](adr/0002-refresh-token-session-lifecycle.md) and

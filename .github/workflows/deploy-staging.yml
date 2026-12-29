@@ -502,7 +502,7 @@ jobs:
             echo "## Staging deployment failed"
             echo
             echo "The named failed step identifies the component and phase. No database rollback was attempted."
-            echo "Verify both hosts before retrying. A successful redeploy recovers deployment maintenance. Manual windows remain closed."
+            echo "A URL map write may still complete. Follow deployment window recovery before trusting either host. Manual windows remain closed."
             echo "Inspect the mail release fence and schedule state before reconciling staging."
             echo
             echo "- Commit: \`${DEPLOY_SHA:-unavailable}\`"
