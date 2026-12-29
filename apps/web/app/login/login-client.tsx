@@ -47,6 +47,7 @@ export const LoginClient = () => {
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError(null);
+    verification.clearFeedback();
     setUnverifiedEmail(null);
     setIsSubmitting(true);
 

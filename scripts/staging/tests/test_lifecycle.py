@@ -1061,6 +1061,83 @@ class LifecycleTest(unittest.TestCase):
         self.assertIsNone(http.state.get("edge_write"))
         self.assertEqual(3, len(http.resource_writes()))
 
+    def test_unsent_edge_intent_restores_previous_evidence(self):
+        for fault in ("read", "lost-ack", "cancel"):
+            for action in ("close", "reopen", "compensate"):
+                with self.subTest(fault=fault, action=action):
+                    if action == "compensate":
+                        http, deployment = self.pending_reopen("503")
+                        http.finish_edge("edge-change-2")
+                        attempt = deployment.recover_edge
+                    else:
+                        http = FakeHttp(True)
+                        http.maintenance = False
+                        deployment = self.prepare_deploy(http)
+                        attempt = deployment.deploy_maintenance
+                        if action == "reopen":
+                            deployment.deploy_maintenance()
+                            attempt = deployment.deploy_reopen
+                    patches = http.resource_writes()
+                    previous = http.state.get("edge_write")
+                    read, write = deployment.store.read, deployment.store.write
+                    failed = False
+
+                    def ownership():
+                        nonlocal failed
+                        if fault == "read" and not failed and http.state.get("edge_write") != previous:
+                            failed = True
+                            raise cloud.ApiFailure(503)
+                        return read()
+
+                    def persist(snapshot, generation):
+                        saved = write(snapshot, generation)
+                        if fault != "read" and snapshot.get("edge_write") != previous:
+                            if fault == "cancel":
+                                raise KeyboardInterrupt
+                            raise cloud.ApiFailure(503)
+                        return saved
+
+                    with patch.object(deployment.store, "read", ownership), patch.object(
+                            deployment.store, "write", persist), self.assertRaises(
+                                KeyboardInterrupt if fault == "cancel" else lc.Failure):
+                        attempt()
+                    deployment.release()
+                    self.assertIsNone(http.state["lock"])
+                    self.assertEqual(previous, http.state.get("edge_write"))
+                    self.assertEqual(patches, http.resource_writes())
+                    http.defer_edge = False
+                    self.prepare_deploy(http).deploy_maintenance()
+                    self.assertTrue(http.maintenance)
+
+    def test_lost_intent_ack_cannot_overwrite_a_conflicting_snapshot(self):
+        for conflict in ("owner", "intent", "operation", "generation"):
+            with self.subTest(conflict=conflict):
+                http = FakeHttp(True)
+                http.maintenance = False
+                deployment = self.prepare_deploy(http)
+                write = deployment.store.write
+
+                def lost(snapshot, generation):
+                    if not snapshot.get("edge_write"):
+                        if conflict == "generation":
+                            http.generation += 1
+                        return write(snapshot, generation)
+                    write(snapshot, generation)
+                    if conflict == "owner":
+                        http.state["lock"]["attempt"] = "2"
+                    elif conflict == "intent":
+                        http.state["edge_write"]["intent"] = "reopen"
+                    elif conflict == "operation":
+                        http.state["edge_write"]["operation"] = "edge-change-1"
+                    raise cloud.ApiFailure(503)
+
+                with patch.object(deployment.store, "write", lost), self.assertRaises(lc.Failure):
+                    deployment.deploy_maintenance()
+                deployment.cleanup_lock(operation_failed=True)
+                self.assertIsNotNone(http.state.get("edge_write"))
+                self.assertIsNotNone(http.state["lock"])
+                self.assertFalse(http.resource_writes())
+
     def test_edge_write_keeps_last_acknowledged_generation_on_interruption(self):
         for failure in ("intent", "ack", "stale"):
             with self.subTest(failure=failure):

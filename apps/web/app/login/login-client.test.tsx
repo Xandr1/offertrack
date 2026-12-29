@@ -52,10 +52,14 @@ describe("LoginClient session verification", () => {
     await act(async () => { fireEvent.click(button("Sign in")); });
     await act(async () => { fireEvent.click(button("Resend verification email")); });
     expect(screen.getByRole("alert").textContent).toMatch(/Too many requests/);
+    await act(async () => { fireEvent.click(button("Sign in")); });
+    expect(screen.queryByText(/Too many requests/)).toBeNull();
     expect(button("Resend in 00:15").disabled).toBe(true);
     act(() => jest.advanceTimersByTime(15_000));
     await act(async () => { fireEvent.click(button("Resend verification email")); });
     expect(screen.getByRole("status").textContent).toBe("New link requested.");
+    await act(async () => { fireEvent.click(button("Sign in")); });
+    expect(screen.queryByRole("status")).toBeNull();
     expect(button("Resend in 02:00").disabled).toBe(true);
     expect(resend).toHaveBeenCalledTimes(2);
     expect(resend).toHaveBeenCalledWith({ email: "first@example.invalid" });
@@ -63,6 +67,13 @@ describe("LoginClient session verification", () => {
     await act(async () => { fireEvent.click(button("Sign in")); });
     expect(screen.queryByRole("status")).toBeNull();
     expect(button("Resend verification email").disabled).toBe(false);
+
+    resend.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve({ ok: true }), 500)));
+    fireEvent.click(button("Resend verification email"));
+    await act(async () => { fireEvent.click(button("Sign in")); });
+    await act(async () => { jest.advanceTimersByTime(500); });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(button("Resend in 02:00").disabled).toBe(true);
   });
 
   it("does not redirect from stale auth after a fresh unauthorized response", async () => {

@@ -231,13 +231,16 @@ class Lifecycle:
             self.pause(min(interval, remaining))
 
     def save(self, **changes):
-        candidate = {**self.state, **changes, "updated_at": stamp(self.now())}
+        self.persist({**self.state, **changes, "updated_at": stamp(self.now())}, self.generation)
+
+    def persist(self, candidate, generation):
         # Restore the original v1 shape once the edge is reconciled.
         if candidate.get("edge_write") is None:
             candidate.pop("edge_write", None)
         # Cleanup must use the last acknowledged snapshot after an uncertain write.
-        generation = self.store.write(candidate, self.generation)
+        generation = self.store.write(candidate, generation)
         self.state, self.generation, self.verified_expiry = candidate, generation, candidate["expires_at"]
+        return generation
 
     def phase_start(self, phase):
         self.phase = phase
@@ -510,7 +513,7 @@ class Lifecycle:
     def check_edge_owner(self):
         state, generation = self.store.read()
         operation = "terraform" if self.owner.get("identity") == INFRA else "deploy"
-        require(self.locked and generation == self.generation and state["lock"] == dict(self.owner, operation=operation),
+        require(self.locked and generation == self.generation and state["lock"] == self.state["lock"] == dict(self.owner, operation=operation),
                 "URL map lock or generation changed")
 
     def require_settled_edge(self):
@@ -527,14 +530,20 @@ class Lifecycle:
             require(self.state["lock"]["operation"] == "deploy", "Only deployment may reopen traffic")
         self.budget()
         write = dict(intent="close" if enabled else "reopen", request_id=str(uuid.uuid4()), operation=None)
-        self.save(edge_write=write)
-        self.check_edge_owner()
+        candidate = {**self.state, "edge_write": write, "updated_at": stamp(self.now())}
+        acknowledged = None
         try:
+            acknowledged = self.persist(candidate, self.generation)
+            self.check_edge_owner()
             self.budget()
             if not enabled:
                 self.require_active_lease(minutes=5)
-        except Failure:
-            self.save(edge_write=previous)
+        except (Exception, KeyboardInterrupt):
+            # Only this execution knows PATCH hasn't started. A lost GCS
+            # acknowledgement requires proving the entire attempted snapshot.
+            current, generation = self.store.read()
+            if current == candidate and (acknowledged is None or generation == acknowledged):
+                self.persist({**current, "edge_write": previous, "updated_at": stamp(self.now())}, generation)
             raise
         try:
             name = self.edge.submit(edge, enabled, write["request_id"])

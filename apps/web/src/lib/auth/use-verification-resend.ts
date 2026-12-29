@@ -23,7 +23,7 @@ const twoDigits = (n: number) => String(n).padStart(2, "0");
 export function useVerificationResend(email: string) {
   const address = email.trim();
   const key = address.toLowerCase();
-  const pending = useRef(false);
+  const pending = useRef<{ dismissed: boolean } | null>(null);
   const [sending, setSending] = useState(false);
   const [deadlines, setDeadlines] = useState(() => new Map<string, number>());
   const [now, setNow] = useState(Date.now);
@@ -46,20 +46,23 @@ export function useVerificationResend(email: string) {
 
   async function resend() {
     if (!address || pending.current || deadline > Date.now()) return false;
-    pending.current = true;
+    const request = { dismissed: false };
+    pending.current = request;
     setSending(true);
     setFeedback(null);
     let delay = 0;
     try {
       await resendVerificationEmail({ email: address });
       delay = cooldownMs;
-      setFeedback({ key, error: null });
+      if (!request.dismissed) setFeedback({ key, error: null });
       return true;
     } catch (error) {
       if (error instanceof ApiError && error.status === 429) {
         delay = retryDelay(error.retryAfter);
-        setFeedback({ key, error: "Too many requests. Please wait before trying again.", limited: true });
-      } else {
+        if (!request.dismissed) {
+          setFeedback({ key, error: "Too many requests. Please wait before trying again.", limited: true });
+        }
+      } else if (!request.dismissed) {
         setFeedback({ key, error: getRequestErrorMessage(error) });
       }
       return false;
@@ -69,14 +72,17 @@ export function useVerificationResend(email: string) {
         setNow(start);
         setDeadlines(previous => new Map(previous).set(key, start + delay));
       }
-      pending.current = false;
+      pending.current = null;
       setSending(false);
     }
   }
 
   return {
     resend,
-    clearFeedback: () => setFeedback(null),
+    clearFeedback: () => {
+      if (pending.current) pending.current.dismissed = true;
+      setFeedback(null);
+    },
     sending,
     disabled: sending || waiting,
     countdown: waiting ? `Resend in ${twoDigits(Math.floor(remaining / 60))}:${twoDigits(remaining % 60)}` : null,
