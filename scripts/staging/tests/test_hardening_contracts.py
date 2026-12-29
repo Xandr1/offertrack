@@ -11,7 +11,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from test_staging_contracts import read, resource_block
+from contract_helpers import read, resource_block
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PREPARE_IMAGES_SCRIPT = REPO_ROOT / "scripts" / "staging" / "prepare-deployment-images.sh"

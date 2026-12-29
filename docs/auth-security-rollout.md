@@ -187,6 +187,8 @@ token and IP quotas.
    every address. The first resend is available immediately. Each successful
    request starts a two-minute countdown for that address in the mounted form.
    HTTP 429 follows `Retry-After`. Other failures allow immediate retry.
+   Returning to registration or submitting a fresh sign-in dismisses previous
+   resend messages and keeps the address's countdown.
    Server quotas still apply across reloads, tabs and flows.
    Only the matching unexpired registration cookie can associate
    a new mail intent with the pending password. Resending never extends the

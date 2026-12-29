@@ -2,7 +2,7 @@ import ast
 import re
 import unittest
 
-from test_staging_contracts import read, resource_block
+from contract_helpers import read, resource_block
 
 
 class DeployerWifTest(unittest.TestCase):

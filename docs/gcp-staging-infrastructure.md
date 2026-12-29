@@ -678,6 +678,19 @@ them. The Python entry point enforces this protocol locally. Raw `terraform appl
 `git tf-staging apply`, Console and direct API writes bypass it. Restrict infra
 impersonation to approved operators. Never invoke those paths for routine changes.
 
+[Plan validation](../scripts/staging/terraform_plan.py) ties the executor,
+targets and lock requirement to a single mode. Use only one mode per command.
+
+| Mode | Terraform credentials | Targets | Lifecycle lock |
+|---|---|---|---|
+| Normal | Infra impersonation | Full plan | Required for apply |
+| `--bootstrap-iam` | Foundation operator | Operation role, lifecycle and infra grants | Unlocked, workflows idle |
+| `--bootstrap-edge-roles` | Foundation operator | Two edge roles only | Required for apply, via infra |
+
+Recovery commands run separately. If apply, verification or a Core reservation
+write is interrupted, follow [lock recovery](#local-lock-and-stuck-routing-recovery)
+before making another change.
+
 ### One-time access and Git Bash setup
 
 Use trusted merged code, Python 3.11+, Terraform 1.15.8, gcloud and the existing
