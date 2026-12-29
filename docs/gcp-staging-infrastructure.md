@@ -881,14 +881,42 @@ Before enabling the deployment workflow:
 8. Execute `offertrack-stg-migrate` and require success before accepting Core or
    Web as usable. A first environment has no prior application revision to
    preserve; subsequent releases must use the workflow.
-9. In Google OAuth, register the exact callback
-   `https://api.staging.<domain>/login/oauth2/code/google`
-   and the exact staging Web origin where the OAuth client requires it.
+9. [Register the Google callback](#google-oauth-client) on the existing staging client.
 10. Run the workflow or equivalent candidate rollout once, then complete the
     real-browser OAuth/cookie/CSRF acceptance check.
 
 Do not claim a deployment until Terraform apply, role bootstrap, migration job,
 service rollout, and real staging checks have actually run.
+
+## Google OAuth client
+
+For `staging_base_domain` and `STAGING_BASE_DOMAIN` set to `myoffertrack.com`,
+both Google buttons on `https://staging.myoffertrack.com` start at
+`https://api.staging.myoffertrack.com/auth/oauth2/google/start`. Spring sends
+the user to Google and handles the callback on Core. Terraform supplies
+`GOOGLE_REDIRECT_URI=https://api.staging.<domain>/login/oauth2/code/google`.
+Core startup, lifecycle preflight and candidate checks require this exact
+callback for the configured domain.
+
+For `redirect_uri_mismatch`, an authorized operator should:
+
+1. Privately match the **serving Core revision's** `GOOGLE_CLIENT_ID` to
+   Terraform's `google_oauth_client_id`. Verify its callback value too. Resolve
+   any drift through the guarded configuration workflow. Never dump environment
+   variables, authorization URLs, cookies, client secrets, codes, state or tokens.
+2. Select the project that owns that ID in Google Cloud Console. Open
+   [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients)
+   and select the existing **Web application** with the exact client ID.
+   The display name alone is insufficient.
+3. Under **Authorized redirect URIs**, choose **Add URI**, enter
+   `https://api.staging.myoffertrack.com/login/oauth2/code/google` and **Save**.
+   [Google requires an exact match](https://developers.google.com/identity/protocols/oauth2/web-server),
+   including scheme, case, path and absence of a trailing slash. The entry
+   point, Web origin and Authorized JavaScript origins cannot substitute for
+   the callback. Preserve other approved URIs and existing credentials.
+4. After propagation and reopening, use [authorized browser acceptance](auth-security-rollout.md#real-browser-acceptance)
+   to check both buttons, eligible new and returning accounts, `/dashboard`
+   and the safe `/login?oauthError=google` failure path. Record outcomes only.
 
 ## On-demand lifecycle
 

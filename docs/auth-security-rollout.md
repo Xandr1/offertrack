@@ -42,9 +42,8 @@ The security cutover below requires a **manual** window and reauthentication. Fo
 - Provision the shared HTTPS edge. Point both DNS A records at
   `browser_ipv4_address`, remove conflicting records, check CAA, and wait for
   the managed certificate covering both hosts to become ACTIVE.
-- Register `https://api.staging.<domain>/login/oauth2/code/google` on the Google
-  OAuth client and the Web origin where required. Keep the old callback only
-  until cutover verification completes.
+- Follow the [Google OAuth client procedure](gcp-staging-infrastructure.md#google-oauth-client)
+  for the exact Core callback. Keep the old callback only until cutover verification completes.
 - Verify pinned secrets, database roles, and the narrow Google-callback log
   exclusion for every relevant Cloud Run/LB log destination. Keep ordinary
   request logs and useful PostgreSQL error diagnostics.

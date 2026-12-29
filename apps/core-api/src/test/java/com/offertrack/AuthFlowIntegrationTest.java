@@ -8,7 +8,6 @@ import static com.offertrack.jooq.generated.tables.Users.USERS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.hasItem;
-import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
@@ -38,6 +37,8 @@ import com.offertrack.ratelimit.RateLimitServiceUnavailableException;
 import com.offertrack.users.User;
 import com.offertrack.users.UserRepository;
 import jakarta.servlet.http.Cookie;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -70,7 +71,11 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import tools.jackson.databind.json.JsonMapper;
 
-@SpringBootTest(properties = "management.health.mail.enabled=false")
+@SpringBootTest(
+    properties = {
+      "management.health.mail.enabled=false",
+      "GOOGLE_REDIRECT_URI=https://api.staging.myoffertrack.com/login/oauth2/code/google"
+    })
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(TestcontainersConfiguration.class)
 class AuthFlowIntegrationTest {
@@ -111,15 +116,28 @@ class AuthFlowIntegrationTest {
   }
 
   @Test
-  void googleOAuthAuthorizationEndpointRedirectsUnauthenticatedRequestsToGoogle() throws Exception {
-    mockMvc
-        .perform(get("/oauth2/authorization/google"))
-        .andExpect(status().is3xxRedirection())
-        .andExpect(
-            header()
-                .string(
-                    HttpHeaders.LOCATION,
-                    startsWith("https://accounts.google.com/o/oauth2/v2/auth")));
+  void googleAuthorizationUsesConfiguredCoreCallbackInsteadOfRequestHost() throws Exception {
+    String location =
+        mockMvc
+            .perform(get("/oauth2/authorization/google"))
+            .andExpect(status().is3xxRedirection())
+            .andReturn()
+            .getResponse()
+            .getRedirectedUrl();
+
+    // Keep the full authorization URL, client ID and state out of assertion failures.
+    assertThat(
+            location != null
+                && location.startsWith("https://accounts.google.com/o/oauth2/v2/auth?"))
+        .isTrue();
+    var callbacks =
+        Pattern.compile("[?&]redirect_uri=([^&]*)")
+            .matcher(location)
+            .results()
+            .map(match -> URLDecoder.decode(match.group(1), StandardCharsets.UTF_8))
+            .toList();
+    assertThat(callbacks)
+        .containsExactly("https://api.staging.myoffertrack.com/login/oauth2/code/google");
   }
 
   @Test
