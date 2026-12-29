@@ -16,7 +16,7 @@ import java.lang.annotation.Target;
 @Retention(RUNTIME)
 @Constraint(validatedBy = PasswordByteLengthValidator.class)
 public @interface PasswordByteLength {
-  String message() default "Password must be at most 72 UTF-8 bytes";
+  String message() default "Password is too long";
 
   Class<?>[] groups() default {};
 

@@ -110,7 +110,7 @@ class AuthSessionIntegrationTest {
     assertThatThrownBy(
             () ->
                 auth.verifyEmail(
-                    new VerifyEmailRequest(oldVerification, "new synthetic passphrase one", null)))
+                    new VerifyEmailRequest(oldVerification, "new synthetic passphrase 1", null)))
         .isInstanceOf(InvalidAuthTokenException.class);
     assertThat(users.findById(victim.id()).orElseThrow().name()).isEqualTo("User");
     mvc.perform(get("/api/me").cookie(access(login.tokens()))).andExpect(status().isOk());
@@ -122,12 +122,12 @@ class AuthSessionIntegrationTest {
     var first =
         new VerifyEmailRequest(
             recovery.createEmailVerificationToken(pending.id()),
-            "new synthetic passphrase one",
+            "new synthetic passphrase 1",
             "First");
     var second =
         new VerifyEmailRequest(
             recovery.createEmailVerificationToken(pending.id()),
-            "new synthetic passphrase two",
+            "new synthetic passphrase 2",
             "Second");
     var beforeUserLock = new CyclicBarrier(2);
     doAnswer(
@@ -163,7 +163,7 @@ class AuthSessionIntegrationTest {
     var verification =
         new VerifyEmailRequest(
             recovery.createEmailVerificationToken(pending.id()),
-            "new synthetic passphrase one",
+            "new synthetic passphrase 1",
             "Verified name");
     recovery.createPasswordResetToken(pending.id());
     Callable<Boolean> complete = () -> tryVerification(verification);
@@ -204,11 +204,11 @@ class AuthSessionIntegrationTest {
     var verification =
         new VerifyEmailRequest(
             recovery.createEmailVerificationToken(pending.id()),
-            "new synthetic passphrase one",
+            "new synthetic passphrase 1",
             null);
     Callable<Boolean> complete = () -> tryVerification(verification);
     Callable<GenericSuccessResponse> resend =
-        () -> auth.resendVerificationEmail(new ResendVerificationRequest(pending.email()));
+        () -> auth.resendVerificationEmail(new ResendVerificationRequest(pending.email()), null);
     if (verificationFirst) {
       var results = raceInUserLockOrder(pending, complete, resend);
       assertThat(results.first()).isTrue();
@@ -243,7 +243,7 @@ class AuthSessionIntegrationTest {
     var verification =
         new VerifyEmailRequest(
             recovery.createEmailVerificationToken(pending.id()),
-            "new synthetic passphrase one",
+            "new synthetic passphrase 1",
             "New name");
     String staleToken = recovery.createPasswordResetToken(pending.id());
     Callable<Boolean> complete = () -> tryVerification(verification);
@@ -338,7 +338,7 @@ class AuthSessionIntegrationTest {
     return post("/auth/email/verify")
         .with(csrf())
         .contentType("application/json")
-        .content("{\"token\":\"" + token + "\",\"newPassword\":\"new synthetic passphrase one\"}");
+        .content("{\"token\":\"" + token + "\",\"newPassword\":\"new synthetic passphrase 1\"}");
   }
 
   private int unconsumedRecoveryLinks(UUID userId) {
@@ -651,7 +651,7 @@ class AuthSessionIntegrationTest {
         .isInstanceOfSatisfying(
             ResponseStatusException.class,
             rejection -> assertThat(rejection.getStatusCode().value()).isEqualTo(401));
-    var newLogin = auth.login(new LoginRequest(user.email(), "new synthetic passphrase one"));
+    var newLogin = auth.login(new LoginRequest(user.email(), "new synthetic passphrase 1"));
     mvc.perform(get("/api/me").cookie(access(newLogin.tokens()))).andExpect(status().isOk());
     var linkedLogin = auth.loginWithGoogle(new GoogleIdentity("subject", null, null, false, null));
     assertThat(linkedLogin.response().user().id().equals(user.id()))
@@ -702,7 +702,7 @@ class AuthSessionIntegrationTest {
 
     try (var pool = Executors.newFixedThreadPool(2)) {
       var attempts =
-          Stream.of("new synthetic passphrase one", "new synthetic passphrase two")
+          Stream.of("new synthetic passphrase 1", "new synthetic passphrase 2")
               .map(
                   replacement ->
                       pool.submit(
@@ -719,8 +719,8 @@ class AuthSessionIntegrationTest {
       boolean secondWon = attempts.get(1).get(15, TimeUnit.SECONDS);
       assertThat(firstWon).isNotEqualTo(secondWon);
       String hash = users.findById(user.id()).orElseThrow().passwordHash();
-      assertThat(passwords.matches("new synthetic passphrase one", hash)).isEqualTo(firstWon);
-      assertThat(passwords.matches("new synthetic passphrase two", hash)).isEqualTo(secondWon);
+      assertThat(passwords.matches("new synthetic passphrase 1", hash)).isEqualTo(firstWon);
+      assertThat(passwords.matches("new synthetic passphrase 2", hash)).isEqualTo(secondWon);
     }
   }
 
@@ -764,7 +764,7 @@ class AuthSessionIntegrationTest {
     return post("/auth/password/reset")
         .with(csrf())
         .contentType("application/json")
-        .content("{\"token\":\"" + token + "\",\"newPassword\":\"new synthetic passphrase one\"}");
+        .content("{\"token\":\"" + token + "\",\"newPassword\":\"new synthetic passphrase 1\"}");
   }
 
   @Test

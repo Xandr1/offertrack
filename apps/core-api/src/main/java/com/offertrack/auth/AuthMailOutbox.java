@@ -26,8 +26,8 @@ public class AuthMailOutbox {
     this.clock = clock;
   }
 
-  /** Caller holds the user lock and commits this intent together with the business event. */
-  public void enqueue(User user, AuthMailPurpose purpose) {
+  /** Caller holds the user lock. Only a new intent returns an ID, never a coalesced one. */
+  public UUID enqueue(User user, AuthMailPurpose purpose) {
     Condition work =
         active()
             .and(AUTH_MAIL_OUTBOX.USER_ID.eq(user.id()))
@@ -40,11 +40,12 @@ public class AuthMailOutbox {
     String binding = binding(user, purpose);
     if (existing != null) {
       if (existing.getExpiresAt().isAfter(now) && binding.equals(existing.getAddressBinding()))
-        return;
+        return null;
       finish(work, "CANCELLED", "obsolete_or_expired", now);
     }
+    UUID id = UUID.randomUUID();
     dsl.insertInto(AUTH_MAIL_OUTBOX)
-        .set(AUTH_MAIL_OUTBOX.ID, UUID.randomUUID())
+        .set(AUTH_MAIL_OUTBOX.ID, id)
         .set(AUTH_MAIL_OUTBOX.USER_ID, user.id())
         .set(AUTH_MAIL_OUTBOX.PURPOSE, purpose.name())
         .set(AUTH_MAIL_OUTBOX.ADDRESS_BINDING, binding)
@@ -53,6 +54,7 @@ public class AuthMailOutbox {
         .set(AUTH_MAIL_OUTBOX.DUE_AT, now)
         .set(AUTH_MAIL_OUTBOX.STATE, "PENDING")
         .execute();
+    return id;
   }
 
   public void cancelLinks(UUID userId) {

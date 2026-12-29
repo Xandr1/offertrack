@@ -1,11 +1,14 @@
 package com.offertrack;
 
+import static com.offertrack.jooq.generated.tables.PendingRegistrations.PENDING_REGISTRATIONS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.offertrack.auth.AuthService;
 import com.offertrack.auth.AuthTokenCleanup;
+import com.offertrack.auth.dto.RegisterRequest;
 import com.offertrack.ratelimit.RateLimitGuard;
 import com.offertrack.users.UserRepository;
 import java.time.Clock;
@@ -39,6 +42,7 @@ class AuthTokenCleanupIntegrationTest {
   private static final OffsetDateTime NOW = OffsetDateTime.parse("2026-09-22T12:00:00Z");
   @Autowired DSLContext dsl;
   @Autowired UserRepository users;
+  @Autowired AuthService auth;
   @Autowired PlatformTransactionManager manager;
   @Autowired MockMvc mvc;
   @MockitoBean RateLimitGuard rateLimitGuard;
@@ -75,6 +79,31 @@ class AuthTokenCleanupIntegrationTest {
 
   private java.util.List<UUID> remaining() {
     return dsl.fetch("select id from user_auth_tokens order by id").getValues("id", UUID.class);
+  }
+
+  private UUID registration(OffsetDateTime expiresAt) {
+    String address = UUID.randomUUID() + "@example.test";
+    auth.register(new RegisterRequest(address, "Cleanup fixture 1"), UUID.randomUUID().toString());
+    UUID id = users.findByEmail(address).orElseThrow().id();
+    dsl.update(PENDING_REGISTRATIONS)
+        .set(PENDING_REGISTRATIONS.EXPIRES_AT, expiresAt)
+        .where(PENDING_REGISTRATIONS.USER_ID.eq(id))
+        .execute();
+    return id;
+  }
+
+  @Test
+  void removesOnlyPendingRegistrationsAtOrPastTheirDeadline() {
+    UUID expired = registration(NOW.minusSeconds(1));
+    UUID boundary = registration(NOW);
+    UUID active = registration(NOW.plusSeconds(1));
+    cleanup(clock()).afterAuthOperation();
+    assertThat(
+            dsl.select(PENDING_REGISTRATIONS.USER_ID)
+                .from(PENDING_REGISTRATIONS)
+                .where(PENDING_REGISTRATIONS.USER_ID.in(expired, boundary, active))
+                .fetch(PENDING_REGISTRATIONS.USER_ID))
+        .containsExactly(active);
   }
 
   @Test

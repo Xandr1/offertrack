@@ -68,19 +68,6 @@ export const hasApiErrorCode = (error: unknown, code: string): boolean => {
   return getApiErrorCode(error) === code;
 };
 
-const validationMessages = (
-  fields: { field: string; message: string }[],
-): string => [...new Set(fields.map(({ message }) => message))].join(" ");
-
-/** Formats server validation feedback without changing which passwords are accepted. */
-export const getPasswordValidationMessage = (error: unknown): string | null => {
-  if (!(error instanceof ApiError) || error.status !== 400) return null;
-  const response = parseApiError(error);
-  return response?.code === "VALIDATION_ERROR" && response.fieldErrors?.length
-    ? validationMessages(response.fieldErrors)
-    : null;
-};
-
 export const getErrorMessage = (error: unknown): string => {
   if (error instanceof NetworkError) {
     return "Cannot connect to the server";
@@ -108,7 +95,7 @@ export const getErrorMessage = (error: unknown): string => {
 
     if (error.status === 400) {
       if (code === "VALIDATION_ERROR" && response?.fieldErrors?.length) {
-        return validationMessages(response.fieldErrors);
+        return [...new Set(response.fieldErrors.map(({ message }) => message))].join(" ");
       }
       return "Please check the form fields.";
     }

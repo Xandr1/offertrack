@@ -73,6 +73,12 @@ export const logoutAll = async (expectedUserId: string): Promise<void> => {
   });
 };
 
+export const confirmEmail = (token: string): Promise<VerifyEmailResponse> =>
+  request("/auth/email/confirm", verifyEmailResponseSchema, {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+
 export const verifyEmail = (
   payload: VerifyEmailRequest,
 ): Promise<VerifyEmailResponse> => {

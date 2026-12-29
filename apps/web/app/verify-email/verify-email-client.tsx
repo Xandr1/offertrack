@@ -1,89 +1,95 @@
 "use client";
 
-import { FormEvent, useRef, useState } from "react";
+import { FormEvent, useState } from "react";
+import { NewPasswordField } from "@/components/auth/new-password-field";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { getPasswordValidationMessage, verifyEmail } from "@/lib/api";
-import { useRecoveryToken } from "@/lib/auth/use-recovery-token";
+import { confirmEmail, verifyEmail } from "@/lib/api";
+import { newPasswordError } from "@/lib/auth/new-password";
+import { type RecoveryFormProps, useRecoveryToken } from "@/lib/auth/use-recovery-token";
 import { getRequestErrorMessage } from "@/lib/request-errors";
 import { buttonStyles, formStyles, pageStyles, textStyles } from "@/lib/styles";
 
 export const VerifyEmailClient = () => {
-  const { link, isCurrent } = useRecoveryToken();
+  const { link, submit } = useRecoveryToken();
 
   return (
     <main className={pageStyles.centered}>
       {!link ? (
         <VerifyEmailStatus status="loading" />
       ) : link.token ? (
-        <VerifyEmailForm key={link.revision} token={link.token} isCurrent={isCurrent} />
+        <VerifyEmailForm key={link.revision} isSubmitting={link.status === "pending"} submit={submit} />
+      ) : link.status === "pending" ? (
+        <p role="status">Verifying email...</p>
       ) : (
-        <VerifyEmailStatus status="missing-token" />
+        <VerifyEmailStatus status={link.status === "success" ? "success" : "missing-token"} />
       )}
     </main>
   );
 };
 
-function VerifyEmailForm({ token, isCurrent }: { token: string; isCurrent: () => boolean }) {
-  const pending = useRef(false);
+function VerifyEmailForm({ isSubmitting, submit }: RecoveryFormProps) {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [verified, setVerified] = useState(false);
+  const [step, setStep] = useState<"confirm" | "password">("confirm");
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending.current || !isCurrent()) return;
-    if (!newPassword || newPassword !== confirmPassword) {
-      setError("Passwords must match.");
-      return;
+    if (step === "password") {
+      const message = newPasswordError(newPassword);
+      if (message || newPassword !== confirmPassword) {
+        setError(message ?? "Passwords must match.");
+        return;
+      }
     }
 
-    pending.current = true;
-    setIsSubmitting(true);
     setError(null);
     try {
-      await verifyEmail({ token, newPassword, name: name.trim() || undefined });
-      if (isCurrent()) {
-        setNewPassword("");
-        setConfirmPassword("");
-        setName("");
-        setVerified(true);
-      }
+      await submit(async token => {
+        const result = step === "confirm"
+          ? await confirmEmail(token)
+          : await verifyEmail({ token, newPassword, name: name.trim() || undefined });
+        if (!result.verified) setStep("password");
+        return result.verified;
+      });
     } catch (requestError) {
-      if (!isCurrent()) return;
-      setError(getPasswordValidationMessage(requestError) ?? getRequestErrorMessage(requestError));
-      setIsSubmitting(false);
-      pending.current = false;
+      setError(getRequestErrorMessage(requestError));
     }
   }
 
-  if (verified) return <VerifyEmailStatus status="success" />;
+  if (step === "confirm") {
+    return (
+      <Card variant="auth">
+        <h1 className={textStyles.pageTitle}>Confirm your email</h1>
+        <p className={textStyles.description}>
+          Only confirm if you signed up for OfferTrack and chose the password in this browser.
+        </p>
+        <form className={pageStyles.authForm} onSubmit={handleSubmit}>
+          {error && <div className={formStyles.error} role="alert">{error}</div>}
+          <Button type="submit" variant="primary" disabled={isSubmitting}>
+            {isSubmitting ? "Confirming..." : "Confirm email"}
+          </Button>
+          <Button type="button" variant="secondary" disabled={isSubmitting} onClick={() => {
+            setError(null);
+            setStep("password");
+          }}>
+            Set a different password
+          </Button>
+        </form>
+        <VerificationLinkFooter />
+      </Card>
+    );
+  }
 
   return (
     <Card variant="auth">
       <h1 className={textStyles.pageTitle}>Set your password</h1>
       <p className={textStyles.description}>Set a password to verify your email and finish creating your account.</p>
       <form className={pageStyles.authForm} onSubmit={handleSubmit}>
-        <div>
-          <label className={textStyles.label} htmlFor="verify-email-password">New password</label>
-          <Input
-            id="verify-email-password"
-            autoComplete="new-password"
-            aria-describedby="verify-email-password-help"
-            value={newPassword}
-            onChange={(event) => setNewPassword(event.target.value)}
-            type="password"
-            variant="auth"
-            required
-          />
-          <p className={textStyles.helper} id="verify-email-password-help">
-            Use 15–64 characters and at most 72 UTF-8 bytes. Choose a unique password or passphrase.
-          </p>
-        </div>
+        <NewPasswordField id="verify-email-password" value={newPassword} onChange={setNewPassword} />
         <div>
           <label className={textStyles.label} htmlFor="verify-email-confirm">Confirm password</label>
           <Input
@@ -121,7 +127,7 @@ function VerifyEmailForm({ token, isCurrent }: { token: string; isCurrent: () =>
 function VerificationLinkFooter() {
   return (
     <p className={pageStyles.authFooter}>
-      <a className={buttonStyles.link} href="/register">Request a new verification link</a>
+      <a className={buttonStyles.link} href="/register?resend=1">Request a new verification link</a>
     </p>
   );
 }

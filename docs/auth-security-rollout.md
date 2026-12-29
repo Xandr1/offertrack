@@ -60,7 +60,7 @@ The cutover requires a maintenance window and reauthentication. Follow
 3. After the guard unlocks, check aggregate outbox backlog and the approved
    delivery window. Run [Deploy staging](gcp-staging-infrastructure.md#deployment-workflow-and-rollback)
    for the CI-approved commit under maintenance. Require the three image scans,
-   mail drain, Flyway through V14, candidate checks, smoke and verified sender
+   mail drain, Flyway through V15, candidate checks, smoke and verified sender
    release in workflow order. Never run a parallel migration or apply.
 4. For Core, verify candidate readiness and authenticated dependency health
    using its pinned health key, plus the workflow's runtime URL/session checks.
@@ -116,14 +116,14 @@ under `/auth` to include the narrow refresh cookie. Manually verify the real
 Google redirect/callback and account claim, including removal of the old
 unverified password. Verify fragment-only recovery links.
 
-Each staged browser project submits five policy-rejected passwords to each
+Each staged browser project tries seven policy-rejected passwords on each
 verification and reset form. Request validation precedes both token and IP
 quotas, so these submissions consume zero of the ten token and twenty IP
 attempts per policy per hour. The five policy-valid
 submissions per form run only against the isolated local stack, where verification uses the default ten token and twenty IP attempts per hour.
 The reset-token and reset-IP limits in `application-e2e.yml` are both 10000
 per hour for the synthetic suite. The same-tab and Mailpit scenarios also remain local,
-adding one admitted verification attempt each using their own links.
+adding one same-tab verification attempt and two Mailpit confirmations using their own links.
 The normal staged session flow budgets one cross-tab rotation and up to two
 rejected refresh attempts after logout-all and credential removal per project.
 The missing-CSRF request is rejected before the refresh guard, and the
@@ -150,41 +150,71 @@ PostgreSQL negative-path diagnostics for prohibited values. Static tests cannot
 prove deployed forwarding, TLS, Google configuration, or browser cookie policy.
 Record live results separately from local and CI evidence.
 
-## Email-first registration cutover
+## Registration and email verification cutover
 
-Deploy Core and Web together under maintenance. Keep both versions of the
-registration and verification endpoints behind maintenance until the matching
-Web and session-aware Core revisions are serving. Verify the matched revisions
-before reopening traffic. Clients with an old registration form can still
-submit an email, and Core discards their password and name. An old verification
-client that posts only a token gets HTTP 400 and leaves the link usable. Direct
-users to reload the current Web and reopen the original email link. An expired
-link can be replaced via **Resend verification link** on the registration page.
+Deploy matching Web, session-aware Core and auth-mail images under maintenance.
+Drain the sender and migrate through V15 before starting the new Core and sender.
+Verify runtime DML access to `pending_registrations`. Keep the additive schema
+on rollback. An older email-only client must reload before signing up.
 
-Existing pending rows enter the same completion flow. Each unexpired fragment
-link remains usable until the first successful completion or a Google claim.
-Completion replaces any pending password and name with the submitted values,
-clears the name if omitted, and invalidates outstanding verification and reset
-links. Google claims discard pending credentials and use Google's display name
-when supplied. Established accounts retain their sign-in methods.
+### Browser and API contract
 
-Registration returns the same HTTP 200 response for new, pending, verified,
-and Google-linked addresses. Registration and resend commit an auth-mail intent
-for eligible pending users in the account transaction. The response is independent
-of SMTP. If the intent cannot commit, the account change rolls back and the API
-returns a sanitized 503. SMTP failure after commit leaves earlier links usable.
+All requests below require the existing masked CSRF header. Registration and
+resend retain their respective quotas. Confirm and verify share the verification
+token and IP quotas.
 
-During acceptance, confirm that opening or reloading a verification link sends
-no verification request, a valid submission sets the initial password, and a
-separate sign-in succeeds. Include a pre-cutover pending row in the test. Check
-that a verified account continues to sign in and receives no registration
-email when its address is submitted again.
+1. `POST /auth/register` accepts `{email, password}`. For all valid requests,
+   including verified and Google-only addresses, Core hashes the password and
+   returns HTTP 200 with `{"emailVerificationRequired":true}` and a fresh opaque
+   HttpOnly registration cookie. No session is created. Only a pending account
+   with a new mail intent gets a separate bcrypt hash and a digest of the random
+   browser proof. The user row, pending data and credential-free intent commit
+   together. A failed commit returns a sanitized 503.
+2. **Check your email** and the email-only form at `/register?resend=1` use
+   `POST /auth/email/verification/resend` with `{email}`. Missing and expired
+   links offer this form. A successful request shows the same feedback for
+   every address. Only the matching unexpired registration cookie can associate
+   a new mail intent with the pending password. Resending never extends the
+   30-minute deadline or changes an already queued or in-flight intent.
+   For a matching resend, the original shortcut stays active until SMTP
+   accepts the replacement and the worker commits its activation. Then only
+   the resent link can use the shortcut. Earlier links still work for setting
+   a fresh password.
+   A new registration with a new intent replaces the pending proof and clears
+   the previous token binding. No earlier link can adopt a later password.
+3. Opening `/verify-email#token=…` removes the fragment without submitting it.
+   **Confirm email** posts `{token}` to `/auth/email/confirm`. A valid link and
+   its matching browser proof within 30 minutes of registration activate the
+   pending password once and return `{"verified":true}`. Reloading the scrubbed
+   URL requires reopening the original email.
+4. For a valid link without matching unexpired proof, including another device
+   or a pre-V15 registration, `{"verified":false}` leaves the link usable.
+   **Set a different password** also opens this form directly. The existing
+   `POST /auth/email/verify` requires `{token, newPassword}` with optional
+   `name`. It always uses the newly submitted password. Both paths reject
+   invalid, expired or reused links with `400 INVALID_AUTH_TOKEN`.
 
-If acceptance fails, re-enable maintenance. Roll forward with a matched Core
-and Web pair or use a previously tested session-aware pair that preserves the
-email-first contract and rejects activation with legacy pending credentials.
-The pre-cutover token-only verification endpoint is incompatible with this
-contract. Preserve consumed credentials, revocations, and cleared passwords.
+Under the user lock, successful verification clears any legacy name if omitted,
+discards the pending record, consumes all recovery links and cancels outstanding
+link mail. Google claims also discard pending credentials. Established accounts
+keep their existing sign-in methods. Expired proofs stop working immediately.
+Opportunistic token cleanup removes up to 100 expired records per batch.
+
+Test the resent link in the original browser and in a separate browser.
+Check the password fallback after an email-only resend, legacy pending accounts,
+repeated submissions and Google claims. Verify no login before confirmation,
+no password change on established accounts and manual sign-in after verification
+and reset. With an authenticated tab open, reset in a second tab. The first
+tab must lose access and the second must keep its success message and **Sign in**
+link after sign-out propagates. On both recovery pages, signing in or out clears
+unfinished forms and their in-memory links. An in-flight request can still show
+success. If it fails or needs a new password after the account changes, reopen
+the email link. A new fragment starts a fresh attempt and ignores late replies.
+
+On failure, restore maintenance. Roll forward or use a previously tested
+session-aware release with a matching sender and secure password-setting flow.
+Never restore a verifier that activates stored credentials from a link alone.
+Preserve consumed credentials, revocations and cleared passwords.
 
 ### Abandoned registration cleanup proposal
 
@@ -284,7 +314,7 @@ enabled, enough remaining lease time and no concurrent deployment or Terraform.
 Use the real schedule without manual job execution or Web traffic.
 
 1. Use the approved [private DB administration procedure](gcp-staging-infrastructure.md#database-roles-and-migrations)
-   to confirm V14, release pins and aggregate backlog (pending, claimed,
+   to confirm V15, release pins and aggregate backlog (pending, claimed,
    failures, oldest due age).
 2. With separately approved DB and recipient authority, use one eligible
    synthetic unverified account at an operator-controlled address. If needed,
@@ -349,13 +379,16 @@ clear the OAuth request cookie. Local synthetic OIDC tests do not establish
 live provider acceptance.
 
 Password login retains the existing bcrypt format and accepts legacy passwords
-within its 72-byte limit. New passwords in email verification and password
-reset require 15–64 Unicode code points and at most 72 UTF-8 bytes. Embedded
-carriage returns and line feeds are rejected because browser password inputs
-strip them. Core checks the whole candidate, case-insensitively, against a
-small local blocklist.
-The list is independently curated from commonplace strings and predictable
-patterns, including well-known compromised examples published by the
+within its 72-byte limit. Registration, verification and reset require 8–64
+Unicode code points, at most 72 UTF-8 bytes, at least one Unicode letter and
+one decimal digit. Spaces and special characters are preserved. Both upper
+limits report “Password is too long” without truncation. Uniqueness is guidance.
+Browser password inputs strip carriage returns and line feeds, so Core rejects
+them. Core checks the whole candidate, case-insensitively, against a small
+local blocklist of common letter and digit combinations, keyboard sequences
+and predictable OfferTrack passwords. Only new passwords are checked.
+The list is independently curated from commonplace patterns, including
+well-known compromised examples published by the
 [UK NCSC](https://www.ncsc.gov.uk/news/most-hacked-passwords-revealed-as-uk-cyber-survey-exposes-gaps-in-online-security),
 length-valid examples reported in [published password guessability research](https://www.usenix.org/conference/usenixsecurity15/technical-sessions/presentation/ur),
 and original OfferTrack-specific examples. Individual commonplace strings and
@@ -364,11 +397,11 @@ OfferTrack source code. No third-party compilation or breach corpus is imported.
 The list is intentionally limited and cannot establish that a password has
 never appeared in a breach. No network lookups occur.
 
-Check both current password forms, including Unicode, spaces, and a rejected
+Check all three password forms, including Unicode, spaces, and a rejected
 predictable password followed by successful submission of the same link.
 Existing passwords need no migration or forced reset. On failure, restore
 maintenance and roll forward or use a previously verified session-aware
-Core/Web pair with compatible ownership, recovery and email-first contracts.
+Core/Web pair with compatible ownership, recovery and verification contracts.
 Preserve Google identities, cleared credentials, revoked sessions and
 consumed tokens during rollback.
 

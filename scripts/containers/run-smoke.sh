@@ -428,7 +428,7 @@ capture_migration_state() {
     --tuples-only --no-align \
     --field-separator '|' \
     --command \
-      "select table_name, 'table' from information_schema.tables where table_schema = 'public' and table_name in ('users', 'job_applications', 'application_interviews', 'user_identities', 'auth_sessions', 'auth_refresh_tokens') order by table_name;" \
+      "select table_name, 'table' from information_schema.tables where table_schema = 'public' and table_name in ('users', 'job_applications', 'application_interviews', 'user_identities', 'auth_sessions', 'auth_refresh_tokens', 'pending_registrations') order by table_name;" \
     | tr -d '\r' >"$schema_file"
 }
 
@@ -452,7 +452,7 @@ MIGRATION_ROW_COUNT="${BASH_REMATCH[1]}"
 if (( MIGRATION_ROW_COUNT < 1 )); then
   fail "First migration run did not produce successful immutable Flyway state"
 fi
-for representative_table in users job_applications application_interviews user_identities auth_sessions auth_refresh_tokens; do
+for representative_table in users job_applications application_interviews user_identities auth_sessions auth_refresh_tokens pending_registrations; do
   grep -Fxq "${representative_table}|table" "$FIRST_SCHEMA" \
     || fail "First migration run did not create representative table $representative_table"
 done
@@ -485,8 +485,11 @@ verify_auth_mail() {
   local worker_log="$RUNTIME_DIR/core-api-auth-mail.raw.log"
   local mail_user="00000000-0000-0000-0000-000000000003"
   local recipient="mail-worker@e2e.invalid"
-  [[ "$(postgres_psql -Atc "select count(*) from flyway_schema_history where version='14' and success;" | tr -d '\r')" == 1 ]] \
-    || fail "V14 has not been successfully migrated"
+  local version
+  for version in 14 15; do
+    [[ "$(postgres_psql -Atc "select count(*) from flyway_schema_history where version='$version' and success;" | tr -d '\r')" == 1 ]] \
+      || fail "V$version has not been successfully migrated"
+  done
   compose --profile mail up --detach mailpit
   inbox_address="$(compose --profile mail port mailpit 8025 | tr -d '\r')"
   [[ "$inbox_address" =~ ^127\.0\.0\.1:[0-9]+$ ]] || fail "Unexpected Mailpit listener"

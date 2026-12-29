@@ -1,6 +1,7 @@
 "use client";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { usePathname } from "next/navigation";
 import { Fragment, ReactNode, useEffect, useState } from "react";
 import { authState, subscribeAuthEvents } from "@/lib/auth-coordinator";
 import { clearAuthSessionQueries } from "@/lib/auth-session-cache";
@@ -25,6 +26,9 @@ const createQueryClient = () =>
   });
 
 export function Providers({ children }: ProvidersProps) {
+  const pathname = usePathname();
+  // Keep only the recovery page mounted. useRecoveryToken clears its form on identity changes.
+  const recovery = pathname === "/reset-password" || pathname === "/verify-email";
   const [queryClient, setQueryClient] = useState(createQueryClient);
   const [authGeneration, setAuthGeneration] = useState(0);
   useEffect(() => subscribeAuthEvents(event => {
@@ -39,7 +43,7 @@ export function Providers({ children }: ProvidersProps) {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <Fragment key={authGeneration}>{children}</Fragment>
+      <Fragment key={recovery ? pathname : authGeneration}>{children}</Fragment>
     </QueryClientProvider>
   );
 }

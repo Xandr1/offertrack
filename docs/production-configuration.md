@@ -129,7 +129,9 @@ successful auth operations, in an independent short transaction, at most once pe
 five minutes per instance. Each attempt deletes at most 100 rows terminal for over
 30 days, ordered by `LEAST(consumed_at, expires_at), id`, skipping locked rows.
 PostgreSQL ignores null arguments to `LEAST`, so unconsumed tokens use their expiration.
-Failures retain rows and emit only sanitized diagnostics; auth responses are unaffected.
+The same batch removes up to 100 expired pending registration proofs and password
+hashes, independently of the 30-day recovery-token retention period.
+Failures retain rows and emit only sanitized diagnostics. Auth responses are unaffected.
 V13 adds only the cleanup index and can be reversed operationally with
 `DROP INDEX IF EXISTS user_auth_tokens_cleanup_idx`; Flyway Community has no undo workflow here.
 
@@ -149,7 +151,7 @@ database runtime credentials, `SMTP_HOST`, `SMTP_PORT`, paired optional SMTP
 credentials, `MAIL_FROM`, `APP_WEB_URL`, `RATE_LIMIT_KEY_SECRET` (the same
 value as Core), and protected STARTTLS properties. It initializes only mail
 and PostgreSQL dependencies. HTTP and automatic migration are disabled in this mode.
-Use the runtime DML role after V14 has been migrated. Empty queue and durable
+Use the runtime DML role after V15 has been migrated. Empty queue and durable
 message outcomes exit zero. Configuration, database and fatal failures exit
 nonzero. See the [auth rollout runbook](auth-security-rollout.md#auth-mail-delivery-and-rollout-gate)
 for scheduling prerequisites. Rotating the HMAC key invalidates queued address
