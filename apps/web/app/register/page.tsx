@@ -150,6 +150,7 @@ function RegistrationForm() {
           {sent && (
             <Button type="button" variant="ghost" disabled={verification.sending} onClick={() => {
               setError(null);
+              verification.clearFeedback();
               setSent(false);
             }}>
               {resendOnly ? "Use a different email" : "Back to registration"}

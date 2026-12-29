@@ -76,6 +76,7 @@ export function useVerificationResend(email: string) {
 
   return {
     resend,
+    clearFeedback: () => setFeedback(null),
     sending,
     disabled: sending || waiting,
     countdown: waiting ? `Resend in ${twoDigits(Math.floor(remaining / 60))}:${twoDigits(remaining % 60)}` : null,

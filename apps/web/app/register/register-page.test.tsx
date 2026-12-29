@@ -97,6 +97,26 @@ it("offers the existing Google flow and one email/password form, with resend onl
   expect(start).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  ["success", null, "Resend in 02:00"],
+  ["rate limit", new ApiError(429, "", "61"), "Resend in 01:01"],
+  ["network failure", new NetworkError(), "Resend verification link"],
+] as const)("clears resend feedback after %s when registering again, keeping any cooldown", async (_, error, label) => {
+  if (error) resend.mockRejectedValueOnce(error);
+  render(<RegisterPage />);
+  await act(async () => { signUp(password); });
+  await act(async () => { fireEvent.click(resendButton()); });
+  expect(screen.getByRole(error ? "alert" : "status")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Back to registration" }));
+  await act(async () => { signUp(password); });
+  expectConfirmation();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(resendButton(label).disabled).toBe(label.startsWith("Resend in "));
+  expect(resend).toHaveBeenCalledTimes(1);
+});
+
 it("requests a replacement link with email alone and gives generic feedback", async () => {
   history.replaceState(null, "", "/register?resend=1");
   render(<RegisterPage />);
