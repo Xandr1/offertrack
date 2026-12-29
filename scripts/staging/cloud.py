@@ -12,6 +12,11 @@ class Failure(Exception):
     pass
 
 
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
 class ApiFailure(Failure):
     def __init__(self, status: int):
         self.status = status
@@ -51,7 +56,7 @@ class Http:
         if len(raw) > 2_000_000:
             raise Failure("API response exceeded the size limit")
         if not json_response:
-            return None
+            return response.status
         try:
             result = json.loads(raw)
         except (ValueError, UnicodeError):

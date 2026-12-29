@@ -1,7 +1,12 @@
 # Staging auth-security rollout
 
 This runbook applies only to `offertrack-staging` in `europe-central2`.
-The cutover requires a maintenance window and reauthentication. Follow
+Routine releases use [automated deployment maintenance](gcp-staging-infrastructure.md#deployment-workflow-and-rollback).
+Activate staging, deploy, confirm normal traffic, test and turn it OFF or let
+the lease expire. Deployment checks the sender release and Scheduler. Real
+inbox acceptance requires separate authorization.
+
+The security cutover below requires a **manual** window and reauthentication. Follow
 [ADR 0002](adr/0002-refresh-token-session-lifecycle.md) and
 [ADR 0003](adr/0003-same-site-browser-auth.md); do not restore stateless auth.
 
@@ -45,6 +50,9 @@ The cutover requires a maintenance window and reauthentication. Follow
   request logs and useful PostgreSQL error diagnostics.
 
 ## Maintenance-window sequence
+
+Use this sequence for a security cutover or any release that must stay closed
+after deployment. The automation verifies the operator's gates and leaves them in place.
 
 1. Notify staging users and use the [staging guard](gcp-staging-infrastructure.md#guarded-staging-applies)
    for a separate `auth_maintenance_enabled=true` apply before
@@ -406,6 +414,10 @@ Preserve Google identities, cleared credentials, revoked sessions and
 consumed tokens during rollback.
 
 ## Staging recovery
+
+For an interrupted routine deployment follow [deployment window recovery](gcp-staging-infrastructure.md#recover-a-deployment-window).
+Only a fully successful redeployment reopens its own gates. For a manually
+controlled cutover, retain the window through the acceptance steps above.
 
 On failed rollout or acceptance, keep or restore maintenance. Preserve additive
 tables, consumed refresh tokens, session revocations, and cleared passwords.

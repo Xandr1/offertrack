@@ -19,7 +19,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
-from cloud import ApiFailure, Failure, Http, access_token
+from cloud import ApiFailure, Failure, Http, access_token, require
+from maintenance import BrowserEdge
 
 PROJECT = "offertrack-staging"
 NUMBER = "765846644391"
@@ -49,7 +50,7 @@ STATES = {"off", "on", "activating", "stopping"}
 PHASES = {"validate", "lease", "sql-start", "enable-ai", "enable-core", "enable-web",
           "health", "disable-web", "disable-core", "disable-ai", "drain", "sql-stop",
           "verify-off", "ready", "deploy", "mail-pause", "mail-ready",
-          "deploy-mail-paused", "deploy-mail-ready"}
+          "deploy-mail-paused", "deploy-mail-ready", "deploy-maintenance", "deploy-reopen"}
 LOCK_RELEASE_WARNING = "Could not release lifecycle lock. Check the owning attempt before retrying."
 
 
@@ -68,11 +69,6 @@ def instant(value):
         return datetime.fromisoformat(value)
     except ValueError:
         raise Failure("Lifecycle timestamp is invalid") from None
-
-
-def require(condition, message):
-    if not condition:
-        raise Failure(message)
 
 
 class MissingState(Failure):
@@ -193,6 +189,8 @@ class Lifecycle:
         self.http, self.token, self.domain, self.owner = http, token, domain, owner
         self.now, self.monotonic, self.pause = now, monotonic, pause
         self.store = Store(http, token, now=now)
+        self.edge = BrowserEdge(self, PROJECT, "offertrack-stg",
+                                {"web": f"staging.{domain}", "core": f"api.staging.{domain}"})
         self.state, self.generation = None, None
         self.locked = False
         self.phase = "validate"
@@ -488,6 +486,7 @@ class Lifecycle:
             verified = self.mail_release_matches(core, self.mail_job(retry_read=True))
             require((schedule["state"] == "ENABLED") == verified, "Mail schedule differs from the verified release; run Staging ON to reconcile")
             self.mail_status = "release verified; schedule enabled (inbox delivery unverified)" if verified else "paused; successful mail-aware deployment required"
+            return verified
         except MailStatusUnavailable:
             self.mail_status = "status unavailable (schedule unchanged)"
             raise
@@ -495,8 +494,30 @@ class Lifecycle:
             self.pause_mail_after_failure()
             raise
 
+    def check_deploy_owner(self):
+        state, generation = self.store.read()
+        require(self.locked and generation == self.generation and state["lock"] == dict(self.owner, operation="deploy"),
+                "Deployment lock or generation changed")
+
+    def deploy_maintenance(self):
+        self.phase = "deploy-maintenance"
+        require(self.state["phase"] == "deploy", "Deployment preparation is incomplete")
+        self.require_active_lease(minutes=20)
+        self.budget(180)
+        edge, owner = self.edge.read()
+        self.check_deploy_owner()
+        if owner is None:
+            self.edge.update(edge, True)
+            owner = "deployment"
+        self.edge.verify(owner)
+        self.require_active_lease(minutes=20)
+        self.phase_start("deploy-maintenance")
+        print(f"staging-lifecycle: verified {owner} maintenance")
+
     def deploy_check(self):
         self.active(minutes=20)
+        require(self.state["phase"] == "deploy-maintenance" and self.maintenance_enabled(),
+                "Verified maintenance required before migration")
         self.no_migrations()
         self.phase = "mail-pause"
         self.pause_and_drain()
@@ -578,6 +599,7 @@ class Lifecycle:
 
         job = self.poll(updated, 180, "mail job reconciliation")
         self.verify_mail_job(job, self.revision("core", core), image)
+        self.phase = "deploy-mail-ready"
         # Once the release has passed its gates, commit the proof before enabling
         # the trigger. A failed resume is recoverable with an ordinary ON.
         self.save(mail_release={"core": core, "job_uid": job.get("uid"), "job_generation": str(job.get("generation"))},
@@ -587,6 +609,47 @@ class Lifecycle:
         except (Exception, KeyboardInterrupt):
             self.pause_mail_after_failure()
             raise
+        require(self.verify_mail_active(self.service("core")), "Active mail release required before reopening")
+        return self.deploy_reopen()
+
+    def deploy_reopen(self):
+        self.phase = "deploy-reopen"
+        edge, owner = self.edge.read()
+        require(owner, "Maintenance missing before reopening")
+        self.check_deploy_owner()
+        self.require_active_lease()
+        if owner == "manual":
+            self.edge.verify(owner)
+            self.check_deploy_owner()
+            self.require_active_lease()
+            return "manual maintenance remains enabled"
+
+        # Reserve time inside the rollout budget to close again on a failed
+        # verification. Lock cleanup runs independently and never opens traffic.
+        self.budget(120)
+        self.require_active_lease(minutes=5)
+        deadline = self.deadline
+        self.deadline -= 120
+        try:
+            self.edge.update(edge, False)
+            self.edge.verify(None)
+            self.check_deploy_owner()
+            self.require_active_lease()
+        except (Exception, KeyboardInterrupt):
+            self.deadline = deadline
+            try:
+                current, observed = self.edge.read()
+                self.check_deploy_owner()
+                if observed is None:
+                    self.edge.update(current, True)
+                    observed = "deployment"
+                self.edge.verify(observed)
+            except (Exception, KeyboardInterrupt):
+                print("staging-lifecycle: closure unconfirmed; inspect both hosts before recovery", file=sys.stderr)
+            raise
+        finally:
+            self.deadline = deadline
+        return "verified normal Web and Core traffic"
 
     def sql_idle(self):
         return all(operation.get("status") == "DONE" for operation in self.pages(
@@ -946,36 +1009,7 @@ class Lifecycle:
         return core
 
     def maintenance_enabled(self):
-        edge = self.api("GET", f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/global/urlMaps/offertrack-stg-browser")
-        matchers = edge.get("pathMatchers", [])
-        hosts = {"core": [f"api.staging.{self.domain}"], "web": [f"staging.{self.domain}"]}
-        require(edge.get("name") == "offertrack-stg-browser" and len(matchers) == 2
-                and len(edge.get("hostRules", [])) == 2
-                and {rule["pathMatcher"]: rule["hosts"] for rule in edge["hostRules"]} == hosts
-                and {matcher.get("name") for matcher in matchers} == {"core", "web"},
-                "Browser edge differs from Terraform maintenance contract")
-        maintenance_flags = []
-        for matcher in matchers:
-            rules = [rule for rule in matcher.get("routeRules", []) if rule.get("priority") == 1000]
-            if rules:
-                probes = {"/login"} if matcher["name"] == "web" else {
-                    "/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness", "/actuator/health/dependencies"}
-                for rule in matcher["routeRules"]:
-                    if rule["priority"] < 1000:
-                        require(rule.get("matchRules") and all(
-                            match.get("fullPathMatch") in probes and any(
-                                header.get("headerName") == ":method" and header.get("exactMatch") == "GET"
-                                and not header.get("invertMatch") for header in match.get("headerMatches", []))
-                            for match in rule["matchRules"]), "Unexpected maintenance bypass")
-                abort = rules[0].get("routeAction", {}).get("faultInjectionPolicy", {}).get("abort", {})
-                matches = rules[0].get("matchRules", [])
-                require(len(rules) == len(matches) == 1 and matches[0].get("prefixMatch") == "/"
-                        and not any(v for k, v in matches[0].items() if k != "prefixMatch")
-                        and abort.get("httpStatus") == 503 and abort.get("percentage") == 100,
-                        "Browser edge maintenance rule is inconsistent")
-            maintenance_flags.append(bool(rules))
-        require(len(set(maintenance_flags)) == 1, "Browser services disagree on maintenance; reconcile through Terraform")
-        return maintenance_flags[0]
+        return self.edge.read()[1] is not None
 
     def dependency_health(self, key):
         # Keep custom header support at the same HTTP boundary as every other check.
@@ -1202,7 +1236,7 @@ def write_summary(operation, result=None, lifecycle=None, *, failed=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("on", "off", "expire", "deploy-acquire", "deploy-check",
+    parser.add_argument("operation", choices=("on", "off", "expire", "deploy-acquire", "deploy-maintenance", "deploy-check",
                                               "deploy-complete", "deploy-release"))
     parser.add_argument("--hours", type=int, default=8)
     parser.add_argument("--renew", action="store_true")
@@ -1230,15 +1264,21 @@ def main():
             except BaseException:
                 lifecycle.cleanup_lock(operation_failed=True)
                 raise
-        elif args.operation in {"deploy-release", "deploy-check", "deploy-complete"}:
+        elif args.operation in {"deploy-release", "deploy-maintenance", "deploy-check", "deploy-complete"}:
             lifecycle.state, lifecycle.generation = lifecycle.store.read()
             require(lifecycle.state["lock"] == dict(owner, operation="deploy"), "Deployment does not own the lifecycle lock")
             lifecycle.phase = lifecycle.state["phase"]
             lifecycle.locked = True
             if args.operation == "deploy-release":
                 lifecycle.cleanup_lock(operation_failed=False)
+            elif args.operation == "deploy-maintenance":
+                lifecycle.deploy_maintenance()
             elif args.operation == "deploy-complete":
-                lifecycle.deploy_complete(os.environ)
+                traffic = lifecycle.deploy_complete(os.environ)
+                print(f"staging-lifecycle: {traffic}")
+                if os.environ.get("GITHUB_OUTPUT"):
+                    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                        print(f"browser_traffic={traffic}", file=output)
             else:
                 lifecycle.deploy_check()
         else:

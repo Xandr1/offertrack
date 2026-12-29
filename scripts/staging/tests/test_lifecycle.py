@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cloud
 import lifecycle as lc
+from maintenance import DEPLOYMENT_GATE
 from test_staging_contracts import read, resource_block
 
 NOW = datetime(2026, 11, 16, 12, tzinfo=UTC)
@@ -49,6 +50,24 @@ def state(active=False):
             "activated_at": lc.stamp(NOW) if active else None,
             "expires_at": lc.stamp(NOW + timedelta(hours=8)) if active else None,
             "updated_at": lc.stamp(NOW)}
+
+
+def browser_map():
+    backend = f"https://www.googleapis.com/compute/v1/projects/{lc.PROJECT}/global/backendServices/offertrack-stg-"
+    matchers = []
+    for name, paths in (("web", ["/login"]), ("core", ["/actuator/health" + suffix for suffix in
+                                                       ("", "/liveness", "/readiness", "/dependencies")])):
+        rules = []
+        for priority, track in ((10, "candidate"), (20, "stable")):
+            headers = [{"headerName": ":method", "exactMatch": "GET"}]
+            if priority == 10:
+                headers.append({"headerName": "X-OfferTrack-Route", "exactMatch": "candidate"})
+            rules.append({"priority": priority, "service": backend + name + "-" + track,
+                          "matchRules": [{"fullPathMatch": path, "headerMatches": headers} for path in paths]})
+        matchers.append({"name": name, "defaultService": backend + name + "-stable", "routeRules": rules})
+    return {"name": "offertrack-stg-browser", "fingerprint": "1", "headerAction": {"requestHeadersToRemove": ["Forwarded"]},
+            "hostRules": [{"pathMatcher": "core", "hosts": [f"api.staging.{DOMAIN}"]},
+                          {"pathMatcher": "web", "hosts": [f"staging.{DOMAIN}"]}], "pathMatchers": matchers}
 
 
 def service(name, active):
@@ -137,6 +156,7 @@ class FakeHttp(cloud.Http):
         self.pending_operations = 0
         self.active_owner = False
         self.conflict = False
+        self.edge = browser_map()
         self.maintenance = True
         self.busy = 0
         self.stale_tags = False
@@ -145,6 +165,20 @@ class FakeHttp(cloud.Http):
         self.run_patch_failed = False
         self.operations = {}
         self.sql_polls = 0
+
+    @property
+    def maintenance(self):
+        return any(r["priority"] in (1000, 1001) for r in self.edge["pathMatchers"][0]["routeRules"])
+
+    @maintenance.setter
+    def maintenance(self, enabled):
+        self.edge = browser_map()
+        if enabled:
+            for matcher in self.edge["pathMatchers"]:
+                matcher["routeRules"].append({
+                    "priority": 1000, "service": self.edge["pathMatchers"][1]["defaultService"],
+                    "matchRules": [{"prefixMatch": "/"}],
+                    "routeAction": {"faultInjectionPolicy": {"abort": {"httpStatus": 503, "percentage": 100}}}})
 
     def request(self, method, url, *, token=None, body=None, headers=None, json_response=True):
         self.calls.append((method, url, copy.deepcopy(body)))
@@ -252,14 +286,22 @@ class FakeHttp(cloud.Http):
         if parts.netloc == "secretmanager.googleapis.com":
             return {"payload": {"data": base64.b64encode(SENTINEL.encode()).decode()}}
         if parts.netloc == "compute.googleapis.com":
-            return {"name": "offertrack-stg-browser",
-                    "hostRules": [{"pathMatcher": "core", "hosts": [f"api.staging.{DOMAIN}"]},
-                                  {"pathMatcher": "web", "hosts": [f"staging.{DOMAIN}"]}],
-                    "pathMatchers": [
-                {"name": name, "routeRules": [{"priority": 1000, "matchRules": [{"prefixMatch": "/"}],
-                                               "routeAction": {"faultInjectionPolicy": {
-                    "abort": {"httpStatus": 503, "percentage": 100}}}}] if self.maintenance else []}
-                for name in ("core", "web")]}
+            target = f"/compute/v1/projects/{lc.PROJECT}/global/urlMaps/offertrack-stg-browser"
+            if parts.path.endswith("/operations/edge-change"):
+                return {"name": "edge-change", "targetLink": "https://www.googleapis.com" + target, "status": "DONE"}
+            assert parts.path == target
+            if method == "PATCH":
+                assert set(body) == {"fingerprint", "pathMatchers"} and self.state["lock"]["operation"] == "deploy"
+                if body["fingerprint"] != self.edge["fingerprint"]:
+                    raise cloud.ApiFailure(412)
+                self.edge.update(pathMatchers=copy.deepcopy(body["pathMatchers"]), fingerprint=str(int(body["fingerprint"]) + 1))
+                return {"name": "edge-change"}
+            return copy.deepcopy(self.edge)
+        if parts.path in {"/register", "/auth/csrf"}:
+            assert token is None and not json_response
+            if self.maintenance:
+                raise cloud.ApiFailure(503)
+            return 200
         if parts.path == "/actuator/health/dependencies":
             assert headers == {"X-Dependency-Health-Key": SENTINEL}
         return {"status": "ok" if parts.path == "/health" else "UP"}
@@ -742,6 +784,183 @@ class LifecycleTest(unittest.TestCase):
                 self.assertEqual("PAUSED", http.schedule["state"])
                 self.assertEqual("ALWAYS", http.sql["settings"]["activationPolicy"])
 
+    def prepare_deploy(self, http):
+        result, _, error = self.run_controller("deploy-acquire", self.controller(http))
+        self.assertEqual(0, result, error)
+        controller = self.controller(http)
+        controller.state, controller.generation = controller.store.read()
+        controller.locked = True
+        return controller
+
+    def test_deploy_closes_only_for_rollout_and_reopens_only_after_verified_mail(self):
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                http = FakeHttp(True)
+                http.maintenance = manual
+                before = copy.deepcopy(http.edge)
+                deployment = self.prepare_deploy(http)
+                self.assertEqual(before, http.edge)
+                deployment.deploy_maintenance()
+                self.assertTrue(http.maintenance)
+                deployment.deploy_check()
+                self.assertTrue(http.maintenance)
+                result = deployment.deploy_complete(http.release_expected())
+                self.assertEqual(manual, http.maintenance)
+                self.assertIn("manual" if manual else "verified normal", result)
+                self.assertEqual(before, dict(http.edge, fingerprint=before["fingerprint"]))
+                self.assertEqual("ENABLED", http.schedule["state"])
+                self.assertEqual(http.release_marker(), http.state["mail_release"])
+                if manual:
+                    self.assertFalse(http.resource_writes())
+                else:
+                    first, last = http.resource_writes()
+                    self.assertEqual(["1", "2"], [item[2]["fingerprint"] for item in (first, last)])
+                    resume = http.calls.index(("POST", lc.SCHEDULE_URL + ":resume", None))
+                    self.assertLess(resume, http.calls.index(last))
+                    self.assertIn(("GET", lc.SCHEDULE_URL, None), http.calls[resume + 1:http.calls.index(last)])
+                deployment.release()
+
+    def test_redeploy_recovers_interrupted_closure_but_cleanup_never_reopens(self):
+        for failure in ("prepare", "lost reply", "migration", "resume"):
+            with self.subTest(failure=failure):
+                http = FakeHttp(True)
+                http.maintenance = False
+                deployment = self.prepare_deploy(http)
+                if failure == "lost reply":
+                    original = http.request
+
+                    def interrupt(method, url, **kwargs):
+                        response = original(method, url, **kwargs)
+                        if method == "PATCH":
+                            raise KeyboardInterrupt
+                        return response
+
+                    with patch.object(http, "request", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                        deployment.deploy_maintenance()
+                    # A killed attempt did not run cleanup. Only a terminal owner is reclaimable.
+                    http.state["lock"]["attempt"] = "2"
+                else:
+                    if failure != "prepare":
+                        deployment.deploy_maintenance()
+                        deployment.deploy_check()
+                    if failure == "resume":
+                        http.failure = ("POST", ":resume", 403)
+                        with self.assertRaises(lc.Failure):
+                            deployment.deploy_complete(http.release_expected())
+                        http.failure = None
+                    self.assertEqual(0, self.run_controller("deploy-release", self.controller(http))[0])
+                    self.assertIsNone(http.state["lock"])
+                self.assertEqual(failure != "prepare", http.maintenance)
+                retry = self.prepare_deploy(http)
+                retry.deploy_maintenance()
+                retry.deploy_check()
+                retry.deploy_complete(http.release_expected())
+                self.assertFalse(http.maintenance)
+                self.assertEqual(2, len(http.resource_writes()))
+
+    def test_deploy_refuses_partial_or_ambiguous_gates_and_changed_probes(self):
+        for fault in ("partial", "owners", "unknown", "abort", "post", "path", "candidate", "backend", "fingerprint"):
+            with self.subTest(fault=fault):
+                http = FakeHttp(True)
+                matcher = http.edge["pathMatchers"][0]
+                probe, stable, gate = matcher["routeRules"]
+                if fault == "partial":
+                    matcher["routeRules"].pop()
+                elif fault == "owners":
+                    gate["priority"] = DEPLOYMENT_GATE
+                elif fault == "unknown":
+                    gate["priority"] = 1002
+                elif fault == "abort":
+                    gate["routeAction"]["faultInjectionPolicy"]["abort"]["percentage"] = 99
+                elif fault == "post":
+                    stable["matchRules"][0]["headerMatches"][0]["exactMatch"] = "POST"
+                elif fault == "path":
+                    stable["matchRules"][0]["fullPathMatch"] = "/register"
+                elif fault == "candidate":
+                    probe["matchRules"][0]["headerMatches"].pop()
+                elif fault == "backend":
+                    matcher["defaultService"] = "unrelated"
+                else:
+                    http.edge.pop("fingerprint")
+                deployment = self.prepare_deploy(http)
+                with self.assertRaises(lc.Failure):
+                    deployment.deploy_maintenance()
+                self.assertFalse(http.resource_writes())
+
+    def test_deploy_requires_operation_success_and_effective_routing_on_both_hosts(self):
+        for fault in ("propagating", "stuck", "probe", "head", "error", "conflict"):
+            with self.subTest(fault=fault):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.maintenance = False
+                deployment = self.prepare_deploy(http)
+                original = http.request
+
+                def request(method, url, **kwargs):
+                    if fault == "conflict" and method == "PATCH":
+                        http.edge["fingerprint"] = "2"
+                    if url.endswith("/auth/csrf") and kwargs["headers"]:
+                        if fault == "stuck" or (fault == "propagating" and self.clock.seconds < 10):
+                            return 200
+                    if url.endswith("/login") and fault == "probe":
+                        raise cloud.ApiFailure(503)
+                    result = original(method, url, **kwargs)
+                    if url.endswith("/operations/edge-change"):
+                        if fault == "error":
+                            result["error"] = {"message": SENTINEL}
+                        elif fault == "head":
+                            result["targetLink"] += "-other"
+                    return result
+
+                with patch.object(http, "request", side_effect=request):
+                    if fault == "propagating":
+                        deployment.deploy_maintenance()
+                        self.assertEqual(10, self.clock.seconds)
+                    else:
+                        with self.assertRaises(lc.Failure) as failure:
+                            deployment.deploy_maintenance()
+                        self.assertNotIn(SENTINEL, str(failure.exception))
+                        self.assertEqual("deploy", http.state["phase"])
+                self.assertLessEqual(self.clock.seconds, 180)
+                self.assertEqual(1, len(http.resource_writes()))
+
+    def test_reopening_rechecks_ownership_lease_budget_and_restores_failed_routes(self):
+        for fault in ("expired", "budget", "generation", "ownership", "schedule", "propagation", "cancel"):
+            with self.subTest(fault=fault):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.maintenance = False
+                deployment = self.prepare_deploy(http)
+                deployment.deploy_maintenance()
+                deployment.deploy_check()
+                original = http.request
+
+                def request(method, url, **kwargs):
+                    response = original(method, url, **kwargs)
+                    if method == "GET" and url.endswith("/auth/csrf") and not http.maintenance:
+                        if fault == "propagation":
+                            return 500
+                        if fault == "cancel":
+                            raise KeyboardInterrupt
+                    if url.endswith(":resume"):
+                        if fault == "expired":
+                            self.clock.pause(8 * 3600)
+                        elif fault == "budget":
+                            deployment.deadline = self.clock.seconds + 60
+                        elif fault == "generation":
+                            http.generation += 1
+                        elif fault == "ownership":
+                            http.edge["pathMatchers"][0]["routeRules"][-1]["priority"] = 1000
+                        elif fault == "schedule":
+                            http.schedule["state"] = "PAUSED"
+                    return response
+
+                with patch.object(http, "request", side_effect=request), self.assertRaises(
+                        KeyboardInterrupt if fault == "cancel" else lc.Failure):
+                    deployment.deploy_complete(http.release_expected())
+                self.assertTrue(http.maintenance)
+                self.assertEqual(3 if fault in ("propagation", "cancel") else 1, len(http.resource_writes()))
+
     def test_only_a_rollout_that_prepares_migration_fences_the_previous_release(self):
         for failure in ("preparation", "drain", "migration"):
             with self.subTest(failure=failure):
@@ -753,6 +972,7 @@ class LifecycleTest(unittest.TestCase):
                 code, _, error = self.run_controller("deploy-acquire", self.controller(http))
                 self.assertEqual(0, code, error)
                 if failure != "preparation":
+                    self.assertEqual(0, self.run_controller("deploy-maintenance", self.controller(http))[0])
                     if failure == "drain":
                         http.failure = ("GET", lc.MAIL_JOB + "/executions", 403)
                     code, _, error = self.run_controller("deploy-check", self.controller(http))
@@ -774,6 +994,8 @@ class LifecycleTest(unittest.TestCase):
                 deployment = self.controller(http)
                 deployment.acquire("deploy")
                 if scenario != "missing fence":
+                    deployment.phase_start("deploy")
+                    deployment.deploy_maintenance()
                     deployment.deploy_check()
                 if scenario == "migration failed":
                     http.migration_job["latestCreatedExecution"]["completionStatus"] = "EXECUTION_FAILED"
@@ -807,6 +1029,8 @@ class LifecycleTest(unittest.TestCase):
                 http = FakeHttp(True)
                 deployment = self.controller(http)
                 deployment.acquire("deploy")
+                deployment.phase_start("deploy")
+                deployment.deploy_maintenance()
                 deployment.deploy_check()
                 original = http.request
 

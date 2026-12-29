@@ -15,9 +15,10 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from cloud import Failure, Http
+from cloud import Failure, Http, require
 from lifecycle import (BUCKET, INFRA, JOB, MAIL_JOB, NUMBER, OBJECT, PROJECT, REGION,
-                       SERVICES, Lifecycle, require)
+                       SERVICES, Lifecycle)
+from maintenance import DEPLOYMENT_GATE, GATE_OWNERS, MANUAL_GATE
 
 ROOT = Path(__file__).resolve().parents[2] / "infra/terraform/staging"
 EDGE = "google_compute_url_map.browser[0]"
@@ -105,6 +106,17 @@ def iam_summary(resource, value):
                 "Unsupported IAM permissions")
         return dict(scope, stage=stage, permissions=sorted(permissions))
     member, role = value.get("member") or "", value.get("role") or ""
+    if role == f"projects/{PROJECT}/roles/offertrackStgDeploymentEdge":
+        require(len(value.get("condition") or []) == 1, "Missing deployment edge condition")
+        condition, = value["condition"]
+        expression = condition["expression"]
+        require(resource == "google_project_iam_member"
+                and member == f"serviceAccount:offertrack-stg-deployer@{PROJECT}.iam.gserviceaccount.com"
+                and condition["title"] == "OnlyStagingBrowserResource"
+                and re.fullmatch(rf"resource\.name == 'projects/{PROJECT}/global/"
+                                 r"(urlMaps/offertrack-stg-browser|backendServices/offertrack-stg-(web|core)-(candidate|stable))'",
+                                 expression), "Unsupported deployment edge grant")
+        return dict(scope, member=member, role=role, condition=expression)
     require(not value.get("condition") and re.fullmatch(rf"(projects/{PROJECT}/)?roles/[a-zA-Z0-9_.]+", role)
             and re.fullmatch(rf"serviceAccount:{ACCOUNT}"
                              rf"|principalSet://iam\.googleapis\.com/projects/{NUMBER}/locations/global/"
@@ -113,15 +125,16 @@ def iam_summary(resource, value):
     return dict(scope, member=member, role=role)
 
 
-def maintenance_shape(edge, enabled):
+def maintenance_shape(edge, priority, *, keep_gates=False):
     """Remove only the exact maintenance rules. All other routing must compare equal."""
     result = {k: v for k, v in edge.items() if k not in {"path_matcher", "fingerprint"}}
     matchers = edge["path_matcher"]
     require(len(matchers) == 2 and {m["name"] for m in matchers} == {"web", "core"}, "Unexpected edge matchers")
     for matcher in matchers:
         rules = matcher["route_rules"]
-        gates = [rule for rule in rules if rule["priority"] == 1000]
-        require(len(gates) == int(enabled), "Maintenance must change on both browser matchers")
+        gates = [rule for rule in rules if rule["priority"] in GATE_OWNERS]
+        require([r["priority"] for r in gates] == ([] if priority is None else [priority]),
+                "Unexpected maintenance ownership; redeploy or take over both matchers first")
         if gates:
             gate, = gates
             match, = gate["match_rules"]
@@ -132,6 +145,8 @@ def maintenance_shape(edge, enabled):
                     and abort["http_status"] == 503 and abort["percentage"] == 100,
                     "Unexpected maintenance rule")
         result[matcher["name"]] = dict(matcher, route_rules=[r for r in rules if r not in gates])
+        if keep_gates and gates:
+            result[matcher["name"]]["gate"] = dict(gate, priority=MANUAL_GATE)
     return result
 
 
@@ -143,7 +158,7 @@ def check_maintenance_inputs(change, enabled):
         for i, matcher in enumerate(change["after"].get("path_matcher", [])):
             for j, rule in enumerate(matcher.get("route_rules", [])):
                 actions = rule.get("route_action", [])
-                if (rule.get("priority") == 1000 and len(actions) == 1
+                if (rule.get("priority") == MANUAL_GATE and len(actions) == 1
                         and actions[0].get("max_stream_duration") in (None, [])):
                     allowed.add(("path_matcher", i, "route_rules", j, "route_action", 0, "max_stream_duration"))
     require(all(flag is True and path in allowed for path, flag in unknown_paths(change["after_unknown"])),
@@ -227,11 +242,15 @@ def classify(plan, domain, bootstrap=False):
                 "Only in-place staging updates are supported")
         if address == EDGE:
             enabled = variables["auth_maintenance_enabled"]["value"]
-            check_maintenance_inputs(change, enabled)
+            claim = enabled and any(r["priority"] == DEPLOYMENT_GATE
+                                    for m in before["path_matcher"] for r in m["route_rules"])
+            check_maintenance_inputs(change, enabled and not claim)
+            previous = DEPLOYMENT_GATE if claim else None if enabled else MANUAL_GATE
             require(type(enabled) is bool and before["name"] == after["name"] == "offertrack-stg-browser"
-                    and maintenance_shape(before, not enabled) == maintenance_shape(after, enabled),
+                    and maintenance_shape(before, previous, keep_gates=claim)
+                    == maintenance_shape(after, MANUAL_GATE if enabled else None, keep_gates=claim),
                     "Only an isolated maintenance toggle is supported")
-            kinds.add("close" if enabled else "open")
+            kinds.add("claim" if claim else "close" if enabled else "open")
             continue
         require(not unknown(change["after_unknown"], OUTPUTS),
                 "Unknown runtime input; resolve it and replan")
@@ -288,8 +307,9 @@ def prerequisites(controller, kind, changes, *, applied=False, before_pause=Fals
     if kind == "iam":
         check_owner(controller)
         return
-    if kind == "close":
-        require(controller.maintenance_enabled() == applied, "Maintenance does not match the saved plan")
+    if kind in {"close", "claim"}:
+        expected = "manual" if applied else "deployment" if kind == "claim" else None
+        require(controller.edge.read()[1] == expected, "Maintenance does not match the saved plan")
         controller.no_migrations()
         check_owner(controller)
         return
@@ -336,7 +356,8 @@ def prerequisites(controller, kind, changes, *, applied=False, before_pause=Fals
                 "Runtime identity or digest changed; discard plan")
         generation, previous = int(value["generation"]), int(before["generation"])
         require(generation > previous if applied else generation == previous, "Stale plan or unobserved runtime update")
-    require(controller.maintenance_enabled() == (kind == "runtime" or not applied), "Maintenance does not match the saved plan")
+    expected = "manual" if kind == "runtime" or not applied else None
+    require(controller.edge.read()[1] == expected, "Maintenance does not match the saved plan")
     require(controller.sql_idle(), "Pending SQL operation; reconcile ON first")
     controller.require_active_lease(minutes)
     check_owner(controller)

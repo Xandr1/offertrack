@@ -224,6 +224,9 @@ jobs:
             --scan core-api "${{ steps.deployment_images.outputs.core_image }}" "$OFFERTRACK_CONTAINER_TEMP_ROOT/trivy-staging-core.json" "${{ steps.trivy_core.outcome }}" \
             --scan ai-service "${{ steps.deployment_images.outputs.ai_image }}" "$OFFERTRACK_CONTAINER_TEMP_ROOT/trivy-staging-ai.json" "${{ steps.trivy_ai.outcome }}"
 
+      - name: Enable and verify browser maintenance
+        run: python scripts/staging/lifecycle.py deploy-maintenance
+
       - name: Deploy the AI candidate revision
         shell: bash
         run: |
@@ -458,6 +461,7 @@ jobs:
             --web-revision "$WEB_REVISION"
 
       - name: Update and activate the verified auth-mail worker
+        id: release
         shell: bash
         run: |
           set -euo pipefail
@@ -472,11 +476,14 @@ jobs:
       - name: Report immutable deployment identifiers
         if: success()
         shell: bash
+        env:
+          BROWSER_TRAFFIC: ${{ steps.release.outputs.browser_traffic }}
         run: |
           {
             echo "## Staging deployment"
             echo
             echo "- Auth mail: verified matching image and enabled schedule. Inbox delivery requires separate acceptance."
+            echo "- Browser traffic: $BROWSER_TRAFFIC"
             echo "- Commit: \`$DEPLOY_SHA\`"
             echo "- AI revision: \`$AI_REVISION\`"
             echo "- Core revision: \`$CORE_REVISION\`"
@@ -488,13 +495,14 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report a failed rollout safely
-        if: failure()
+        if: failure() || cancelled()
         shell: bash
         run: |
           {
             echo "## Staging deployment failed"
             echo
             echo "The named failed step identifies the component and phase. No database rollback was attempted."
+            echo "Verify both hosts before retrying. A successful redeploy recovers deployment maintenance. Manual windows remain closed."
             echo "Inspect the mail release fence and schedule state before reconciling staging."
             echo
             echo "- Commit: \`${DEPLOY_SHA:-unavailable}\`"

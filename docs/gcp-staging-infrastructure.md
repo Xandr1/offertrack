@@ -161,7 +161,9 @@ Terraform owns:
 - service, job, repository, secret, and service-account IAM; and
 - the initial image digest used to create each resource.
 
-The deployment workflow owns only application revisions:
+The deployment workflow temporarily closes the existing browser routes during
+rollout. Terraform still detects changes to the entire URL map and owns manual
+maintenance. For application revisions the deployment workflow:
 
 - it updates the three service images and both job images by digest;
 - it temporarily creates a zero-traffic `candidate` tag;
@@ -499,6 +501,21 @@ deployment traceable.
 
 ## Deployment workflow and rollback
 
+For routine releases, use **Staging ON or OFF** to activate staging, run
+**Deploy staging**, test the application, then run OFF or let the lease expire.
+Leave `auth_maintenance_enabled=false` in the normal Terraform inputs.
+No Terraform apply is part of a routine deployment.
+
+**One-time upgrade.** Before the first automated rollout, review the IAM-only
+plan with the [existing guard](#guarded-staging-applies) against the current
+manual setting. The deployer needs [URL map get/update and backend use](https://cloud.google.com/compute/docs/reference/rest/v1/urlMaps/patch)
+conditioned on the browser map and its four backends, plus project-level
+[`compute.globalOperations.get`](https://cloud.google.com/compute/docs/reference/rest/v1/globalOperations/get)
+to poll the exact operation. Verify those grants during authorized acceptance.
+The lifecycle identity keeps read-only edge access. An existing or default
+manual window stays closed until an operator completes the
+[ordered change window](#ordered-change-window).
+
 `.github/workflows/deploy-staging.yml` is manual-only through
 `workflow_dispatch`. The deploy job accepts only `refs/heads/main` and requires
 the `STAGING_DEPLOY_ENABLED=true` repository-variable kill switch. Before cloud
@@ -526,7 +543,13 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
 2. reuse immutable tags, building/publishing only missing Core/AI and staging Web variants
    using [image preparation](../scripts/staging/prepare-deployment-images.sh) and
    the canonical Core URL before any candidate or migration;
-3. resolve all three digests, scan each exact registry reference, and pass the aggregate gate;
+3. resolve all three digests, scan each exact registry reference, and pass the
+   aggregate gate with existing availability unchanged. Immediately before AI,
+   verify the exact host and GET probe rules and close both matchers in one
+   fingerprint-checked PATCH unless already closed. Wait for the operation
+   and bounded routing probes. Web `/register` and Core `/auth/csrf` must
+   return 503 with and without the candidate selector. Web `/login` and Core
+   readiness must still work;
 4. create AI at zero traffic, call its IAM-authenticated health endpoint, then
    promote it and check health at its deterministic URL;
 5. at the pre-migration lease check, pause the schedule, allow 120 seconds
@@ -541,7 +564,32 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
    promote it;
 10. run bounded staging smoke; update the paused sender to the scanned Core
     digest, verify the reconciled worker, and commit its release marker before
-    enabling the schedule under a valid lease.
+    enabling the schedule under a valid lease;
+11. recheck the active release and enabled schedule. Remove only deployment
+    gates and wait for both application routes to return 200. A manual window
+    instead requires verified 503s. Check the browser outcome in the summary.
+    [Real inbox delivery](auth-security-rollout.md#controlled-delivery-before-reopening)
+    is a separate acceptance exercise.
+
+### Recover a deployment window
+
+Failures before closure leave routing alone. After closure, check the failed
+step and lifecycle phase. Wait for the prior attempt and any URL map operation
+to finish. Inspect both hosts, especially after cancellation or an unconfirmed
+write. Reopening failures trigger a bounded attempt to close again under the
+same lock. A killed runner cannot guarantee this. Lock release never reopens
+traffic. Reconcile abandoned candidate tags through OFF, activate or renew ON
+as needed, fix the failure and rerun **Deploy staging**. Lease expiry and ON/OFF
+do not remove maintenance.
+
+Both exact catch-all rules must have priority **1001** for automatic recovery.
+Terraform reserves **1000** for operator control. The
+[pinned provider](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/compute/resource_compute_url_map.go#L6214-L6238)
+tracks rule priority but omits rule descriptions. For a security cutover,
+use the guarded `true` plan before deploying. It can also take over a failed
+deployment by changing only those two priorities. Do not apply a `false`
+plan to clear failed deployment gates. Mixed rules or unrelated drift require operator investigation
+and reconciliation before retrying. Never edit lifecycle metadata to reopen.
 
 AI failure stops before migration. Migration failure stops before Core and Web.
 Failed candidates leave serving traffic pinned. A smoke failure after promotion
@@ -651,6 +699,9 @@ service and verifies the replan. `No changes` ends without approval. Changed
 templates get a fresh revision while the prior serving route stays pinned.
 
 ### Ordered change window
+
+Use this exceptional procedure for infrastructure changes, incompatible auth
+releases or controlled delivery acceptance that must finish before reopening.
 
 1. **Close maintenance.** While OFF or ON, apply IAM separately, then set
    only `auth_maintenance_enabled=true` with existing runtime inputs. Verify
@@ -1194,7 +1245,7 @@ share the remaining job budget, reserving three minutes for cleanup in the
 For an actual SQL outage, billing suspension, failed migration, or application
 health failure, repair the cause through existing authorized procedures. Never
 recover by deleting SQL/state, rolling back the auth session schema, granting
-broad admin to lifecycle, or clearing maintenance automatically.
+broad admin to lifecycle, or bypassing the verified deployment or manual gates.
 
 ### Live verification and cost comparison
 

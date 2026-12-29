@@ -176,7 +176,7 @@ class GuardTest(unittest.TestCase):
             if entry["change"]["actions"] == ["no-op"]:
                 continue
             if address == guard.EDGE:
-                self.http.maintenance = not self.http.maintenance
+                self.http.maintenance = self.plan["variables"]["auth_maintenance_enabled"]["value"]
             if address in guard.RUNTIME:
                 self.assertIsNone(self.http.state["mail_release"])
                 self.assertEqual("PAUSED", self.http.schedule["state"])
@@ -309,6 +309,47 @@ class GuardTest(unittest.TestCase):
         with self.assertRaisesRegex(lc.Failure, "sensitive"):
             self.run_guard()
         self.assertFalse(self.http.lock_writes())
+
+    def test_deployment_permissions_only_on_browser_resources(self):
+        source = read("infra/terraform/staging/browser-edge.tf")
+        role = resource_block(source, "google_project_iam_custom_role", "deployment_edge")
+        self.assertIn('permissions = ["compute.urlMaps.get", "compute.urlMaps.update", "compute.backendServices.use"]', role)
+        operation = resource_block(source, "google_project_iam_custom_role", "deployment_edge_operation")
+        self.assertIn('permissions = ["compute.globalOperations.get"]', operation)
+        binding = resource_block(source, "google_project_iam_member", "deployment_edge")
+        self.assertIn('google_service_account.staging["deployer"].email', binding)
+        self.assertIn("resource.name == 'projects/${var.project_id}/global/${each.key}'", binding)
+        self.assertNotIn("ignore_changes", resource_block(source, "google_compute_url_map", "browser"))
+        for target in ("urlMaps/offertrack-stg-browser", "backendServices/offertrack-stg-web-candidate"):
+            condition = dict(title="OnlyStagingBrowserResource",
+                             expression=f"resource.name == 'projects/{lc.PROJECT}/global/{target}'")
+            value = dict(project=lc.PROJECT, member=f"serviceAccount:offertrack-stg-deployer@{lc.PROJECT}.iam.gserviceaccount.com",
+                         role=f"projects/{lc.PROJECT}/roles/offertrackStgDeploymentEdge", condition=[condition])
+            self.assertEqual(condition["expression"], guard.iam_summary("google_project_iam_member", value)["condition"])
+            for change in (dict(member="serviceAccount:" + lc.INFRA), dict(role="roles/editor"),
+                           dict(condition=[dict(condition, expression=condition["expression"] + " || true")])):
+                with self.assertRaises(lc.Failure):
+                    guard.iam_summary("google_project_iam_member", dict(value, **change))
+
+    def test_guard_can_take_over_failed_deployment_without_reopening_or_hiding_drift(self):
+        self.plan = plan(guard.EDGE, close=False)
+        edge = self.plan["resource_changes"][0]["change"]
+        for matcher, live in zip(edge["before"]["path_matcher"], self.http.edge["pathMatchers"]):
+            matcher["route_rules"][-1]["priority"] = guard.DEPLOYMENT_GATE
+            live["routeRules"][-1]["priority"] = guard.DEPLOYMENT_GATE
+        with self.assertRaises(lc.Failure):
+            self.run_guard()
+        self.plan["variables"]["auth_maintenance_enabled"]["value"] = True
+        edge["after"] = plan(guard.EDGE)["resource_changes"][0]["change"]["after"]
+        with patch.dict(edge["after"], header_action=[]), self.assertRaises(lc.Failure):
+            self.run_guard()
+        gate = edge["after"]["path_matcher"][0]["route_rules"][-1]
+        with patch.dict(gate, service="unexpected"), self.assertRaises(lc.Failure):
+            self.run_guard()
+        self.assertFalse(self.http.lock_writes())
+        self.run_guard()
+        self.assertIn("apply", self.commands)
+        self.assertTrue(self.http.maintenance)
 
     def test_deployment_only_replan_exits_without_approval_or_lock(self):
         self.plan = maintenance_plan(True)

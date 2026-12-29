@@ -623,6 +623,7 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
             "Scan exact Core deployment image",
             "Scan exact AI deployment image",
             "Apply exact deployment image scan policy",
+            "Enable and verify browser maintenance",
             "Deploy the AI candidate revision",
             "Verify and promote the AI candidate revision",
             "Update and execute the migration job",
@@ -643,7 +644,11 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
         mail = self.step("Update and activate the verified auth-mail worker")
         self.assertLess(mail.index('gcloud run jobs update "$AUTH_MAIL_JOB"'), mail.index("lifecycle.py deploy-complete"))
         self.assertEqual(3, self.workflow.count("continue-on-error:"))
-        for name in ordered_markers[5:]:
+        self.assertIn("run: python scripts/staging/lifecycle.py deploy-maintenance",
+                      self.step("Enable and verify browser maintenance"))
+        self.assertEqual(1, self.workflow.count("lifecycle.py deploy-complete"))
+        self.assertNotIn("terraform apply", self.workflow)
+        for name in ordered_markers[6:]:
             self.assertIn("set -euo pipefail", self.step(name))
             self.assertNotRegex(self.step(name), r"(?m)^        if:")
 
