@@ -584,6 +584,12 @@ as unknown until reconciled. The runner tries to confirm the terminal result
 and restore closure within its budget. Lock release and abandoned-owner
 takeover preserve unresolved writes. Recovery never replays a reopen.
 
+Before submitting a URL map PATCH, the same process can undo an unsent
+intent if the exact snapshot, owner and request ID still match. It restores
+any previous pending operation with a generation-conditional write. Once
+submission may have started, a missing acknowledgement or empty operation
+lookup cannot clear that evidence.
+
 1. Verify the prior workflow attempt is terminal. If staging is ON with enough
    lease, **Deploy staging** reconciles a recorded operation under the lock
    before preparation. A failed or late reopen requires verified closure before
@@ -996,7 +1002,9 @@ the Terraform backend. Terraform manages the private bucket and grants.
 Only authorized workers and the infra guard update the object using GCS
 generation preconditions. A conflict stops the operation. The object holds
 ownership, lease timestamps, retry and drain evidence and the verified mail
-release. An optional `edge_write` records the close or reopen intent, request
+release. [Lifecycle state handling](../scripts/staging/lifecycle_state.py)
+validates v1 snapshots and fences lock updates by object generation.
+An optional `edge_write` records the close or reopen intent, request
 UUID and acknowledged operation name independently of lock ownership.
 A routing reservation temporarily binds the original and approved
 Core states to the lock. Never store credentials, runtime settings or database

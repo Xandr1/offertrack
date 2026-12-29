@@ -1,6 +1,7 @@
 """Temporary browser maintenance on a Terraform-managed global URL map."""
 
 import re
+from copy import deepcopy
 from urllib.parse import urlencode
 
 from cloud import ApiFailure, require
@@ -82,8 +83,8 @@ class BrowserEdge:
         require(len(owners) == 1, "Browser services disagree on maintenance ownership; reconcile through Terraform")
         return edge, owners.pop()
 
-    def submit(self, edge, enabled, request_id):
-        matchers = edge["pathMatchers"]
+    def prepare(self, edge, enabled, request_id):
+        matchers = deepcopy(edge["pathMatchers"])
         service = next(m["defaultService"] for m in matchers if m["name"] == "core")
         for matcher in matchers:
             if enabled:
@@ -92,8 +93,13 @@ class BrowserEdge:
                                               "routeAction": {"faultInjectionPolicy": FAULT}})
             else:
                 matcher["routeRules"] = [r for r in matcher["routeRules"] if r["priority"] != DEPLOYMENT_GATE]
-        operation = self.client.api("PATCH", self.url + "?" + urlencode({"requestId": request_id}),
-                                    {"fingerprint": edge["fingerprint"], "pathMatchers": matchers})
+        return self.url + "?" + urlencode({"requestId": request_id}), {
+            "fingerprint": edge["fingerprint"], "pathMatchers": matchers,
+        }
+
+    def submit(self, url, body):
+        # Budget and ownership were checked immediately before crossing this boundary.
+        operation = self.client.http.request("PATCH", url, token=self.client.token, body=body)
         name = operation.get("name", "")
         require(isinstance(name, str) and re.fullmatch(OPERATION_NAME, name), "Invalid URL map operation")
         return name

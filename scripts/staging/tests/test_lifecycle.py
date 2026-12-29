@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cloud
 import lifecycle as lc
+from lifecycle_state import validate_state
 from maintenance import DEPLOYMENT_GATE
 from test_staging_contracts import read, resource_block
 
@@ -823,8 +824,7 @@ class LifecycleTest(unittest.TestCase):
         result, _, error = self.run_controller("deploy-acquire", self.controller(http))
         self.assertEqual(0, result, error)
         controller = self.controller(http)
-        controller.state, controller.generation = controller.store.read()
-        controller.locked = True
+        controller.resume("deploy")
         return controller
 
     def test_deploy_closes_only_for_rollout_and_reopens_only_after_verified_mail(self):
@@ -1172,7 +1172,7 @@ class LifecycleTest(unittest.TestCase):
         for invalid in ({"operation": "../other"}, {"request_id": "00000000-0000-0000-0000-000000000000"},
                         {"operation": 123}, {"intent": "manual"}, {"request_id": None}, {"extra": SENTINEL}):
             with self.subTest(field=next(iter(invalid))), self.assertRaises(lc.Failure):
-                lc.validate_state(dict(state(), edge_write=dict(write, **invalid)))
+                validate_state(dict(state(), edge_write=dict(write, **invalid)))
 
     def test_terminal_failure_or_operator_takeover_never_replays_reopen(self):
         for manual in (False, True):
@@ -1668,6 +1668,32 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual("off", http.state["state"])
         with self.assertRaises(lc.Failure):
             self.controller(FakeHttp()).execute("on", initialize=True)
+
+    def test_resume_requires_exact_owner_operation_and_terraform_generation(self):
+        http = FakeHttp(True)
+        infra = {"identity": lc.INFRA, "id": "c" * 32}
+        for owner, operation in ((OWNER, "deploy"), (infra, "terraform")):
+            with self.subTest(operation=operation):
+                original = self.controller(http, owner)
+                original.acquire(operation)
+                generation = original.generation
+                wrong = dict(OWNER, attempt="2") if operation == "deploy" else dict(infra, id="a" * 32)
+                for identity, action in ((wrong, operation), (OWNER, "deploy" if owner == infra else "terraform")):
+                    contender = self.controller(http, identity)
+                    with self.assertRaises(lc.Failure):
+                        contender.resume(action, expected_generation=generation)
+                    contender.release()
+                if operation == "terraform":
+                    with self.assertRaises(lc.Failure):
+                        self.controller(http, owner).resume(operation, expected_generation="0")
+                resumed = self.controller(http, owner)
+                resumed.resume(operation, expected_generation=generation)
+                with self.assertRaises(lc.Failure):
+                    resumed.acquire(operation)
+                resumed.release()
+                with self.assertRaises(lc.Failure):
+                    original.release()
+                self.assertIsNone(http.state["lock"])
 
     def test_active_lock_and_conflicting_generation_prevent_cloud_writes(self):
         for conflict in (False, True):
@@ -2315,7 +2341,7 @@ class LifecycleContractTest(unittest.TestCase):
             self.assertNotIn(forbidden, terraform)
         for required in ("cloudsql.instances.get", "cloudsql.instances.update", "run.services.get", "run.services.update",
                          "run.executions.list", "storage.objects.get", "ifGenerationMatch"):
-            self.assertIn(required, terraform + read("scripts/staging/lifecycle.py"))
+            self.assertIn(required, terraform + read("scripts/staging/lifecycle_state.py"))
         self.assertIn("/objects/lifecycle.json'", terraform)
         self.assertIn('assertion.workflow_ref == "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main"', terraform)
         self.assertIn('assertion.sub == "repo:Xandr1/offertrack:ref:refs/heads/main"', terraform)

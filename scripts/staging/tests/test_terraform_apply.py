@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from test_lifecycle import Clock, DOMAIN, FakeHttp, OWNER, SENTINEL, lc
 from test_staging_contracts import read, resource_block
+from lifecycle_state import BUCKET
 import terraform_apply as guard
 
 CORE = "google_cloud_run_v2_service.core[0]"
@@ -28,7 +29,7 @@ EDGE_ROLES = {
         ["compute.globalOperations.get"]),
 }
 CONDITION = {"title": "OnlyLifecycleObject", "description": None,
-             "expression": f"resource.name == 'projects/_/buckets/{lc.BUCKET}/objects/lifecycle.json'"}
+             "expression": f"resource.name == 'projects/_/buckets/{BUCKET}/objects/lifecycle.json'"}
 LOCAL = {"identity": lc.INFRA, "id": "a" * 32}
 PIN = {"type": guard.REVISION, "percent": 100, "revision": "offertrack-stg-core-ready-1"}
 IMAGE = f"{lc.REGION}-docker.pkg.dev/{lc.PROJECT}/offertrack/core-api@sha256:" + "a" * 64
@@ -55,7 +56,7 @@ def plan(*addresses, close=True):
                       "title": "OfferTrack staging Cloud Run operation status", "permissions": ["run.operations.get"]},
                 OPERATOR: {"project": lc.PROJECT, "role": ROLE, "condition": [],
                            "member": f"serviceAccount:offertrack-stg-lifecycle@{lc.PROJECT}.iam.gserviceaccount.com"},
-                STATE: {"bucket": lc.BUCKET, "role": f"projects/{lc.PROJECT}/roles/offertrackStgLifecycleState",
+                STATE: {"bucket": BUCKET, "role": f"projects/{lc.PROJECT}/roles/offertrackStgLifecycleState",
                         "member": "serviceAccount:" + lc.INFRA, "condition": [CONDITION.copy()]},
             }[address]
             entry = change(address, {}, **after)
@@ -346,13 +347,13 @@ class GuardTest(unittest.TestCase):
         self.plan = plan(STATE)
         self.plan["applyable"] = False
         change = self.plan["resource_changes"][0]["change"]
-        refreshed = dict(change["after"], bucket=f"b/{lc.BUCKET}")
+        refreshed = dict(change["after"], bucket=f"b/{BUCKET}")
         change.update(actions=["no-op"], before=copy.deepcopy(refreshed), after=refreshed, after_unknown={})
         original = copy.deepcopy(self.plan)
         self.assertEqual((None, {}), guard.classify(self.plan, DOMAIN))
         self.assertEqual(original, self.plan)
         for side in ("before", "after"):
-            for wrong in ("b/other", f"b/b/{lc.BUCKET}", f"other/{lc.BUCKET}"):
+            for wrong in ("b/other", f"b/b/{BUCKET}", f"other/{BUCKET}"):
                 with self.subTest(side=side, bucket=wrong), patch.dict(change[side], bucket=wrong):
                     with self.assertRaises(lc.Failure):
                         guard.classify(self.plan, DOMAIN)

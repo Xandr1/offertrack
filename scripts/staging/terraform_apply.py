@@ -16,8 +16,9 @@ import uuid
 from pathlib import Path
 
 from cloud import Failure, Http, require
-from lifecycle import (BUCKET, INFRA, JOB, MAIL_JOB, NUMBER, OBJECT, PROJECT, REGION,
-                       SERVICES, Lifecycle)
+from lifecycle import Lifecycle
+from lifecycle_state import (BUCKET, INFRA, JOB, MAIL_JOB, NUMBER, OBJECT, PROJECT, REGION,
+                             SERVICES)
 from maintenance import DEPLOYMENT_GATE, GATE_OWNERS, MANUAL_GATE
 
 ROOT = Path(__file__).resolve().parents[2] / "infra/terraform/staging"
@@ -310,13 +311,6 @@ def classify(plan, domain, bootstrap=False, *, edge_roles=False):
     return kinds.pop(), changes
 
 
-def check_owner(controller):
-    state, generation = controller.store.read()
-    lock = state["lock"] or {}
-    require(controller.locked and lock.get("operation") == "terraform" and lock.get("id") == controller.owner["id"]
-            and generation == controller.generation, "Lifecycle owner or generation changed; stop and inspect")
-
-
 def serving(value):
     target, = value["traffic"]
     status, = value["trafficStatuses"]
@@ -335,14 +329,14 @@ def ready_revision(controller, service, name):
 
 def prerequisites(controller, kind, changes, *, applied=False, before_pause=False):
     if kind == "iam":
-        check_owner(controller)
+        controller.check_owner()
         return
     controller.require_settled_edge()
     if kind in {"close", "claim"}:
         expected = "manual" if applied else "deployment" if kind == "claim" else None
         require(controller.edge.read()[1] == expected, "Maintenance does not match the saved plan")
         controller.no_migrations()
-        check_owner(controller)
+        controller.check_owner()
         return
 
     minutes = 0 if applied else 20
@@ -391,7 +385,7 @@ def prerequisites(controller, kind, changes, *, applied=False, before_pause=Fals
     require(controller.edge.read()[1] == expected, "Maintenance does not match the saved plan")
     require(controller.sql_idle(), "Pending SQL operation; reconcile ON first")
     controller.require_active_lease(minutes)
-    check_owner(controller)
+    controller.check_owner()
 
 
 def terraform(command, *args, bootstrap=False):
@@ -514,7 +508,7 @@ def reserve_recovery(controller, core, prior, write):
     expected = dict(core, traffic=[dict(route, type=REVISION)], trafficStatuses=[route])
     proof = dict(original=recovery_digest(controller, core), approved=recovery_digest(controller, expected),
                  generation=int(core["generation"]))
-    check_owner(controller)
+    controller.check_owner()
     controller.no_migrations()
     controller.pause_and_drain()
     current = controller.service("core")
@@ -527,13 +521,11 @@ def reserve_recovery(controller, core, prior, write):
 
 def recover(controller, owner_id=None, generation=None, prior=None):
     if owner_id:
-        controller.state, controller.generation = controller.store.read()
-        require(controller.generation == generation and (controller.state["lock"] or {}).get("id") == owner_id,
-                "Recovery requires the exact local owner and current generation")
+        require(owner_id == controller.owner["id"], "Unexpected Terraform recovery owner")
+        controller.resume("terraform", expected_generation=generation)
         require(input("Confirm owner and children stopped and operations terminal. Type the owner ID: ") == owner_id,
                 "Recovery cancelled")
-        controller.locked = True
-    check_owner(controller)
+    controller.check_owner()
     services = controller.shutdown_resources()
     core = services.pop("core")
     require(controller.sql_idle() and all(controller.reconciled(s, allow_failed=True) for s in services.values())
@@ -566,7 +558,7 @@ def recover(controller, owner_id=None, generation=None, prior=None):
     if controller.state.get("mail_release") is None:
         controller.pause_mail()
         controller.wait_jobs_idle()
-    check_owner(controller)
+    controller.check_owner()
     controller.release(**changes)
 
 
@@ -588,7 +580,7 @@ def guarded(controller, var_file, reserve=None, *, edge_roles=False, recover_edg
             print(f"staging-apply: lock retained owner={controller.owner['id']} generation={controller.generation}; "
                   "follow operator recovery", file=sys.stderr)
             if controller.state.get("mail_release") is None:
-                check_owner(controller)
+                controller.check_owner()
                 controller.pause_mail_after_failure()
         elif controller.phase != "reserved":
             controller.release()

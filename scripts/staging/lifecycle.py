@@ -17,22 +17,16 @@ import re
 import sys
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
 from cloud import ApiFailure, Failure, Http, access_token, require
-from maintenance import BrowserEdge, OPERATION_NAME
+from lifecycle_state import (INFRA, JOB, LOCK_RELEASE_WARNING, MAIL_JOB, NUMBER, PHASES, PROJECT,
+                             REGION, REPO, RUN_OPERATION, SERVICES, LifecycleState, MissingState,
+                             instant, stamp, utcnow)
+from maintenance import BrowserEdge
 
-PROJECT = "offertrack-staging"
-NUMBER = "765846644391"
-REGION = "europe-central2"
 SQL = "offertrack-stg-postgres"
-JOB = "offertrack-stg-migrate"
-MAIL_JOB = "offertrack-stg-auth-mail"
-BUCKET = "offertrack-staging-lifecycle-765846644391"
-OBJECT = "lifecycle.json"
-REPO = "Xandr1/offertrack"
-INFRA = f"offertrack-stg-infra@{PROJECT}.iam.gserviceaccount.com"
 PARENT = f"projects/{PROJECT}/locations/{REGION}"
 RUN = "https://run.googleapis.com/v2/"
 SCHEDULE_NAME = PARENT + "/jobs/" + MAIL_JOB
@@ -42,172 +36,24 @@ MAIL_INVOKER = f"offertrack-stg-mail-invoker@{PROJECT}.iam.gserviceaccount.com"
 MAIL_DISPATCH_GRACE_SECONDS = 120
 SQL_PENDING_SECONDS = 1200
 SQL_ACTIVATION_SECONDS = 1200
-RUN_OPERATION = rf"projects/(?:{PROJECT}|{NUMBER})/locations/{REGION}/operations/([a-zA-Z0-9_-]{{1,128}})"
 SQL_API = f"https://sqladmin.googleapis.com/v1/projects/{PROJECT}"
-SERVICES = ("ai", "core", "web")
 REVISION_MAX_INSTANCES = 2
-STATES = {"off", "on", "activating", "stopping"}
-# Retain earlier v1 phase values so interrupted operations remain recoverable.
-PHASES = {"validate", "lease", "sql-start", "enable-ai", "enable-core", "enable-web",
-          "health", "disable-web", "disable-core", "disable-ai", "drain", "sql-stop",
-          "verify-off", "ready", "deploy", "mail-pause", "mail-ready",
-          "deploy-mail-paused", "deploy-mail-ready", "deploy-maintenance", "deploy-reopen"}
-LOCK_RELEASE_WARNING = "Could not release lifecycle lock. Check the owning attempt before retrying."
-
-
-def utcnow():
-    return datetime.now(UTC)
-
-
-def stamp(value):
-    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def instant(value):
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
-        raise Failure("Lifecycle timestamp must be UTC RFC3339 seconds")
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        raise Failure("Lifecycle timestamp is invalid") from None
-
-
-class MissingState(Failure):
-    pass
 
 
 class MailStatusUnavailable(Failure):
     pass
 
 
-def validate_state(state, now=None):
-    fields = {
-        "version", "project", "region", "state", "expires_at", "activated_at",
-        "updated_at", "phase", "lock",
-    }
-    optional = {"mail_release", "run_writes", "edge_write", "drain_seconds", "drain_until"}
-    require(isinstance(state, dict) and fields <= set(state) <= fields | optional,
-            "Lifecycle state is missing or malformed; use the documented recovery procedure")
-    require(type(state["version"]) is int and state["version"] == 1 and state["project"] == PROJECT and state["region"] == REGION,
-            "Lifecycle state targets an unexpected environment")
-    require(state["state"] in STATES and state["phase"] in PHASES, "Invalid lifecycle state or phase")
-    instant(state["updated_at"])
-    edge = state.get("edge_write")
-    if edge is not None:
-        require(isinstance(edge, dict) and set(edge) == {"intent", "request_id", "operation"}
-                and edge["intent"] in ("close", "reopen")
-                and isinstance(edge["request_id"], str)
-                and re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", edge["request_id"])
-                and (edge["operation"] is None or (isinstance(edge["operation"], str)
-                                                  and re.fullmatch(OPERATION_NAME, edge["operation"]))),
-                "Invalid pending URL map write")
-    writes = state.get("run_writes", {})
-    require(isinstance(writes, dict) and set(writes) <= set(SERVICES), "Invalid outstanding services")
-    for write in writes.values():
-        require(isinstance(write, dict) and set(write) == {"operation", "generation", "invariant", "enabled", "scaling", "failure"}
-                and (write["operation"] is None or (isinstance(write["operation"], str) and re.fullmatch(RUN_OPERATION, write["operation"])))
-                and isinstance(write["generation"], str) and re.fullmatch(r"[1-9]\d*", write["generation"])
-                and all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
-                        for item in (write["invariant"], write["failure"]))
-                and type(write["enabled"]) is bool and isinstance(write["scaling"], dict)
-                and set(write["scaling"]) <= {"scalingMode", "minInstanceCount", "maxInstanceCount", "manualInstanceCount"},
-                "Invalid pending Cloud Run write")
-    require(type(state.get("drain_seconds", 0)) is int and 0 <= state.get("drain_seconds", 0) <= 3610,
-            "Invalid shutdown drain duration")
-    if state.get("drain_until") is not None:
-        instant(state["drain_until"])
-    if now is not None:
-        require(instant(state["updated_at"]) <= now + timedelta(seconds=30), "Lifecycle update timestamp is in the future")
-    if state["state"] == "off" or (state["state"] == "stopping" and state["expires_at"] is None):
-        require(state["expires_at"] is None and state["activated_at"] is None, "OFF/shutdown state contains an inconsistent lease")
-    else:
-        start, expiry = instant(state["activated_at"]), instant(state["expires_at"])
-        require(timedelta(0) < expiry - start <= timedelta(hours=20), "Lifecycle lease exceeds its permitted bounds")
-        if now is not None:
-            require(start <= now + timedelta(seconds=30), "Lifecycle activation timestamp is in the future")
-    lock = state["lock"]
-    if isinstance(lock, dict) and lock.get("operation") == "terraform":
-        require(set(lock) - {"recovery"} == {"operation", "identity", "id"} and lock["identity"] == INFRA
-                and isinstance(lock["id"], str) and re.fullmatch(r"[a-f0-9]{32}", lock["id"]),
-                "Malformed Terraform lock owner")
-        if "recovery" in lock:
-            proof = lock["recovery"]
-            require(isinstance(proof, dict) and set(proof) == {"original", "approved", "generation"}
-                    and type(proof["generation"]) is int and proof["generation"] > 0
-                    and all(isinstance(proof[k], str) and re.fullmatch(r"[0-9a-f]{64}", proof[k])
-                            for k in ("original", "approved")), "Malformed Core recovery reservation")
-    elif lock is not None:
-        require(isinstance(lock, dict) and set(lock) == {"run_id", "attempt", "operation"}, "Malformed lifecycle lock")
-        require(all(isinstance(lock[key], str) and re.fullmatch(r"[1-9][0-9]*", lock[key])
-                    for key in ("run_id", "attempt")), "Malformed lifecycle lock owner")
-        require(lock["operation"] in {"on", "off", "expire", "deploy"}, "Malformed lifecycle lock operation")
-    release = state.get("mail_release")
-    if release is not None:
-        release_fields = {"core", "job_generation", "job_uid"}
-        require(isinstance(release, dict) and set(release) in (release_fields, release_fields | {"ai", "web"}),
-                "Malformed mail release metadata")
-        require(isinstance(release["core"], str) and re.fullmatch(r"offertrack-stg-core-[a-z0-9-]+", release["core"]),
-                "Malformed mail release revision")
-        require(isinstance(release["job_generation"], str) and re.fullmatch(r"[1-9][0-9]*", release["job_generation"])
-                and isinstance(release["job_uid"], str) and re.fullmatch(r"[0-9a-f-]{36}", release["job_uid"]),
-                "Malformed mail release job identity")
-        # Preserve the verified producer/job pair in earlier v1 metadata.
-        if "ai" in release:
-            state = {**state, "mail_release": {key: release[key] for key in release_fields}}
-    return state
-
-
-class Store:
-    def __init__(self, http, token, now=utcnow):
-        self.http, self.token = http, token
-        self.now = now
-        self.url = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o/{OBJECT}"
-
-    def read(self):
-        try:
-            metadata = self.http.request("GET", self.url, token=self.token)
-        except ApiFailure as error:
-            if error.status == 404:
-                raise MissingState("Lifecycle metadata is missing; apply Terraform and bootstrap explicit Staging OFF with initialize=true") from None
-            raise
-        generation = metadata.get("generation")
-        require(isinstance(generation, str) and generation.isdigit(), "Invalid lifecycle object generation")
-        # Pin the content read to the exact metadata generation, avoiding a TOCTOU read.
-        state = self.http.request("GET", self.url + "?" + urlencode({"alt": "media", "generation": generation}), token=self.token)
-        return validate_state(state, self.now()), generation
-
-    def write(self, state, generation):
-        validate_state(state, self.now())
-        url = f"https://storage.googleapis.com/upload/storage/v1/b/{BUCKET}/o?" + urlencode({
-            "uploadType": "media", "name": OBJECT, "ifGenerationMatch": generation,
-        })
-        try:
-            result = self.http.request("POST", url, token=self.token, body=state)
-        except ApiFailure as error:
-            if error.status == 412:
-                raise Failure("Lifecycle state changed concurrently; no overwrite was made, rerun after the owning workflow completes") from None
-            raise
-        new_generation = result.get("generation")
-        require(isinstance(new_generation, str) and new_generation.isdigit(), "Invalid state-write acknowledgement; rerun to reconcile")
-        return new_generation
-
-
-class Lifecycle:
+class Lifecycle(LifecycleState):
     def __init__(self, http, token, domain, owner, *, now=utcnow, monotonic=time.monotonic, pause=time.sleep):
         require(bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}", domain))
                 and not domain.endswith(".run.app"), "STAGING_BASE_DOMAIN must match the Terraform-owned domain")
-        self.http, self.token, self.domain, self.owner = http, token, domain, owner
-        self.now, self.monotonic, self.pause = now, monotonic, pause
-        self.store = Store(http, token, now=now)
+        super().__init__(http, token, owner, now)
+        self.domain, self.monotonic, self.pause = domain, monotonic, pause
         self.edge = BrowserEdge(self, PROJECT, "offertrack-stg",
                                 {"web": f"staging.{domain}", "core": f"api.staging.{domain}"})
-        self.state, self.generation = None, None
-        self.locked = False
-        self.phase = "validate"
-        self.verified_expiry = None
         self.maintenance = None
         self.mail_status = None
-        self.lock_release_failed = False
         self.deadline = monotonic() + 37 * 60
         self.disabled_services = {}
 
@@ -230,63 +76,10 @@ class Lifecycle:
             require(remaining > 0, f"Timed out during {description}; rerun ON/OFF to reconcile")
             self.pause(min(interval, remaining))
 
-    def save(self, **changes):
-        self.persist({**self.state, **changes, "updated_at": stamp(self.now())}, self.generation)
-
-    def persist(self, candidate, generation):
-        # Restore the original v1 shape once the edge is reconciled.
-        if candidate.get("edge_write") is None:
-            candidate.pop("edge_write", None)
-        # Cleanup must use the last acknowledged snapshot after an uncertain write.
-        generation = self.store.write(candidate, generation)
-        self.state, self.generation, self.verified_expiry = candidate, generation, candidate["expires_at"]
-        return generation
-
     def phase_start(self, phase):
         self.phase = phase
         self.save(phase=phase)
         print(f"staging-lifecycle: phase={phase}", flush=True)
-
-    def acquire(self, operation, *, expected_generation=None):
-        self.state, self.generation = self.store.read()
-        require(expected_generation is None or self.generation == expected_generation,
-                "Staging changed during review; discard the plan and replan")
-        self.verified_expiry = self.state["expires_at"]
-        lock = self.state["lock"]
-        if lock:
-            require(lock["operation"] != "terraform", "Terraform owns staging; use the documented operator recovery procedure")
-            require(operation != "terraform", "GitHub owns staging; let the owning workflow finish or reconcile through GitHub")
-            # Even a rerun must prove its previous attempt stopped. Never steal a
-            # live deployment's lock because the activation lease has expired.
-            require(any(lock[key] != self.owner[key] for key in self.owner), "This workflow attempt already owns an operation; concurrent invocation refused")
-            token = os.environ.get("GITHUB_TOKEN", "")
-            require(bool(token), "GitHub token required to establish abandoned-lock owner status")
-            run = self.http.request("GET", f"https://api.github.com/repos/{REPO}/actions/runs/"
-                                    f"{lock['run_id']}/attempts/{lock['attempt']}", token=token)
-            require(str(run.get("id")) == lock["run_id"] and str(run.get("run_attempt")) == lock["attempt"]
-                    and run.get("repository", {}).get("full_name") == REPO
-                    and run.get("status") == "completed", "Another workflow attempt is still active or its status cannot be proved; retry after it completes")
-        self.save(lock=dict(self.owner, operation=operation))
-        self.locked = True
-
-    def release(self, **changes):
-        if self.locked:
-            self.save(lock=None, **changes)
-            self.locked = False
-
-    def cleanup_lock(self, *, operation_failed):
-        operation_phase = self.phase
-        try:
-            self.release()
-        except (Exception, KeyboardInterrupt) as error:
-            if not operation_failed:
-                self.phase = "release-lock"
-                if isinstance(error, KeyboardInterrupt):
-                    raise
-                raise Failure(LOCK_RELEASE_WARNING) from None
-            self.phase = operation_phase
-            self.lock_release_failed = True
-            print(f"staging-lifecycle: warning: {LOCK_RELEASE_WARNING}", file=sys.stderr)
 
     def service_url(self, service):
         require(service in SERVICES, "Unexpected Cloud Run service")
@@ -510,43 +303,27 @@ class Lifecycle:
             self.pause_mail_after_failure()
             raise
 
-    def check_edge_owner(self):
-        state, generation = self.store.read()
-        operation = "terraform" if self.owner.get("identity") == INFRA else "deploy"
-        require(self.locked and generation == self.generation and state["lock"] == self.state["lock"] == dict(self.owner, operation=operation),
-                "URL map lock or generation changed")
-
     def require_settled_edge(self):
         require(not self.state.get("edge_write"),
                 "Unresolved URL map write. Recover through Deploy staging or guarded --recover-edge before activation")
 
     def write_edge(self, edge, enabled):
-        # A previous terminal write stays fenced until its compensating close
-        # replaces it in one generation-conditional save.
-        previous = self.state.get("edge_write")
-        self.check_edge_owner()
         if not enabled:
             self.require_settled_edge()
             require(self.state["lock"]["operation"] == "deploy", "Only deployment may reopen traffic")
         self.budget()
         write = dict(intent="close" if enabled else "reopen", request_id=str(uuid.uuid4()), operation=None)
-        candidate = {**self.state, "edge_write": write, "updated_at": stamp(self.now())}
-        acknowledged = None
+        url, body = self.edge.prepare(edge, enabled, write["request_id"])
+        previous = self.record_edge_intent(write)
         try:
-            acknowledged = self.persist(candidate, self.generation)
-            self.check_edge_owner()
             self.budget()
             if not enabled:
                 self.require_active_lease(minutes=5)
         except (Exception, KeyboardInterrupt):
-            # Only this execution knows PATCH hasn't started. A lost GCS
-            # acknowledgement requires proving the entire attempted snapshot.
-            current, generation = self.store.read()
-            if current == candidate and (acknowledged is None or generation == acknowledged):
-                self.persist({**current, "edge_write": previous, "updated_at": stamp(self.now())}, generation)
+            self.save(edge_write=previous)
             raise
         try:
-            name = self.edge.submit(edge, enabled, write["request_id"])
+            name = self.edge.submit(url, body)
         except ApiFailure as error:
             if error.status in {400, 401, 403, 404, 412}:
                 # Definitive rejection. A lost response or 5xx stays outstanding.
@@ -556,16 +333,19 @@ class Lifecycle:
         self.save(edge_write=write)
         require(self.edge.wait(write), "URL map update failed. Reconcile before continuing")
 
-    def confirm_closed(self, owner, *, offline=False):
-        require(owner, "Missing browser maintenance")
+    def ensure_closed(self, edge, owner, *, offline=False):
+        if owner is None:
+            self.write_edge(edge, True)
+            owner = "deployment"
         self.edge.verify(owner, offline=offline)
-        self.check_edge_owner()
+        self.check_owner(edge=True)
         if self.state.get("edge_write"):
             self.save(edge_write=None)
+        return owner
 
     def recover_edge(self):
         """Finish a prior operation. Recovery may close the edge, never reopen it."""
-        self.check_edge_owner()
+        self.check_owner(edge=True)
         write = self.state.get("edge_write")
         require(write, "No pending URL map write")
         offline = self.state["state"] == "off"
@@ -581,10 +361,7 @@ class Lifecycle:
                     "URL map does not yet match the completed operation. Retry recovery")
         else:
             print("staging-lifecycle: prior URL map operation failed. Checking maintenance")
-        if owner is None:
-            self.write_edge(edge, True)
-            owner = "deployment"
-        self.confirm_closed(owner, offline=offline)
+        self.ensure_closed(edge, owner, offline=offline)
 
     def deploy_maintenance(self):
         self.phase = "deploy-maintenance"
@@ -592,11 +369,7 @@ class Lifecycle:
         require(self.state["phase"] == "deploy", "Deployment preparation is incomplete")
         self.require_active_lease(minutes=20)
         self.budget(180)
-        edge, owner = self.edge.read()
-        if owner is None:
-            self.write_edge(edge, True)
-            owner = "deployment"
-        self.confirm_closed(owner)
+        owner = self.ensure_closed(*self.edge.read())
         self.require_active_lease(minutes=20)
         self.phase_start("deploy-maintenance")
         print(f"staging-lifecycle: verified {owner} maintenance")
@@ -708,7 +481,7 @@ class Lifecycle:
         require(owner, "Maintenance missing before reopening")
         self.require_active_lease()
         if owner == "manual":
-            self.confirm_closed(owner)
+            self.ensure_closed(edge, owner)
             self.require_active_lease()
             return "manual maintenance remains enabled"
 
@@ -721,7 +494,7 @@ class Lifecycle:
         try:
             self.write_edge(edge, False)
             self.edge.verify(None)
-            self.check_edge_owner()
+            self.check_owner(edge=True)
             self.require_active_lease()
             self.save(edge_write=None)
         except (Exception, KeyboardInterrupt):
@@ -948,22 +721,13 @@ class Lifecycle:
             write = dict(operation=None, generation=str(int(before["generation"]) + int(not unchanged)), invariant=invariant,
                          scaling=scaling, enabled=enabled, failure=self.condition_digest(before))
             self.record_write(service, write)
-            try:
-                result = self.api("PATCH", self.service_url(service) + "?" + urlencode({"updateMask": mask}), body)
-                name = result.get("name")
-                require(isinstance(name, str) and re.fullmatch(RUN_OPERATION, name),
-                        f"Invalid Cloud Run operation acknowledgement service={service}")
-                write = dict(write, operation=name)
-                self.record_write(service, write)
-                self.finish_write(service, write, result)
-            except (Failure, KeyboardInterrupt):
-                # Never resend in this attempt. Even on Ctrl-C try to observe
-                # the outcome; the next owner resumes from durable intent.
-                try:
-                    self.service(service)
-                except Failure:
-                    pass
-                raise
+            result = self.api("PATCH", self.service_url(service) + "?" + urlencode({"updateMask": mask}), body)
+            name = result.get("name")
+            require(isinstance(name, str) and re.fullmatch(RUN_OPERATION, name),
+                    f"Invalid Cloud Run operation acknowledgement service={service}")
+            write = dict(write, operation=name)
+            self.record_write(service, write)
+            self.finish_write(service, write, result)
         elif enabled:
             require(before.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED",
                     "Cloud Run reconciliation failed; inspect GCP and rerun to reconcile")
@@ -1255,12 +1019,9 @@ class Lifecycle:
             except MissingState:
                 # Creating only metadata does not assert the resources are OFF.
                 self.shutdown_resources()
-                self.store.write({"version": 1, "project": PROJECT, "region": REGION, "state": "stopping",
-                                  "activated_at": None, "expires_at": None,
-                                  "updated_at": stamp(self.now()), "phase": "validate", "lock": None}, "0")
+                self.initialize_stopping()
         if operation in {"off", "expire"}:
-            self.state, self.generation = self.store.read()
-            self.verified_expiry = self.state["expires_at"]
+            self.load()
             if self.state["state"] == "off" and self.state["lock"] is None:
                 self.phase = "verify-off"
                 try:
@@ -1365,10 +1126,7 @@ def main():
                 lifecycle.cleanup_lock(operation_failed=True)
                 raise
         elif args.operation in {"deploy-release", "deploy-maintenance", "deploy-check", "deploy-complete"}:
-            lifecycle.state, lifecycle.generation = lifecycle.store.read()
-            require(lifecycle.state["lock"] == dict(owner, operation="deploy"), "Deployment does not own the lifecycle lock")
-            lifecycle.phase = lifecycle.state["phase"]
-            lifecycle.locked = True
+            lifecycle.resume("deploy")
             if args.operation == "deploy-release":
                 lifecycle.cleanup_lock(operation_failed=False)
             elif args.operation == "deploy-maintenance":
