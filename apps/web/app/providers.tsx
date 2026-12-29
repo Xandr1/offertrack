@@ -27,7 +27,7 @@ const createQueryClient = () =>
 
 export function Providers({ children }: ProvidersProps) {
   const pathname = usePathname();
-  // Recovery pages own a scrubbed fragment in memory, independent of the session.
+  // Keep only the recovery page mounted. useRecoveryToken clears its form on identity changes.
   const recovery = pathname === "/reset-password" || pathname === "/verify-email";
   const [queryClient, setQueryClient] = useState(createQueryClient);
   const [authGeneration, setAuthGeneration] = useState(0);

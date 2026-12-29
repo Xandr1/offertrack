@@ -378,7 +378,8 @@ class SecurityHardeningWebMvcTest {
     when(authService.register(any(), any())).thenReturn(new RegisterResponse(true));
     when(authService.verifyEmail(any()))
         .thenReturn(new com.offertrack.auth.dto.VerifyEmailResponse(true));
-    when(authService.resendVerificationEmail(any())).thenReturn(new GenericSuccessResponse(true));
+    when(authService.resendVerificationEmail(any(), any()))
+        .thenReturn(new GenericSuccessResponse(true));
     when(authService.forgotPassword(any())).thenReturn(new GenericSuccessResponse(true));
     when(authService.resetPassword(any())).thenReturn(new GenericSuccessResponse(true));
     when(authService.login(any()))

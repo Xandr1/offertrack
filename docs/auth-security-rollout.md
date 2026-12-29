@@ -170,12 +170,18 @@ token and IP quotas.
    with a new mail intent gets a separate bcrypt hash and a digest of the random
    browser proof. The user row, pending data and credential-free intent commit
    together. A failed commit returns a sanitized 503.
-2. **Check your email** offers `POST /auth/email/verification/resend` with
-   `{email}`. A queued or in-flight message keeps its original binding.
-   A new registration with a new intent replaces the previous pending proof.
-   The worker binds the exact mail ID to the verification token hash on SMTP
-   acceptance and activation commit. Earlier links and separate resends still
-   work for setting a password. They cannot adopt a later password.
+2. **Check your email** and the email-only form at `/register?resend=1` use
+   `POST /auth/email/verification/resend` with `{email}`. Missing and expired
+   links offer this form. A successful request shows the same feedback for
+   every address. Only the matching unexpired registration cookie can associate
+   a new mail intent with the pending password. Resending never extends the
+   30-minute deadline or changes an already queued or in-flight intent.
+   For a matching resend, the original shortcut stays active until SMTP
+   accepts the replacement and the worker commits its activation. Then only
+   the resent link can use the shortcut. Earlier links still work for setting
+   a fresh password.
+   A new registration with a new intent replaces the pending proof and clears
+   the previous token binding. No earlier link can adopt a later password.
 3. Opening `/verify-email#token=…` removes the fragment without submitting it.
    **Confirm email** posts `{token}` to `/auth/email/confirm`. A valid link and
    its matching browser proof within 30 minutes of registration activate the
@@ -194,12 +200,16 @@ link mail. Google claims also discard pending credentials. Established accounts
 keep their existing sign-in methods. Expired proofs stop working immediately.
 Opportunistic token cleanup removes up to 100 expired records per batch.
 
-Check the same-browser path, a separate browser, a legacy pending account,
+Test the resent link in the original browser and in a separate browser.
+Check the password fallback after an email-only resend, legacy pending accounts,
 repeated submissions and Google claims. Verify no login before confirmation,
 no password change on established accounts and manual sign-in after verification
 and reset. With an authenticated tab open, reset in a second tab. The first
 tab must lose access and the second must keep its success message and **Sign in**
-link after sign-out propagates.
+link after sign-out propagates. On both recovery pages, signing in or out clears
+unfinished forms and their in-memory links. An in-flight request can still show
+success. If it fails or needs a new password after the account changes, reopen
+the email link. A new fragment starts a fresh attempt and ignores late replies.
 
 On failure, restore maintenance. Roll forward or use a previously tested
 session-aware release with a matching sender and secure password-setting flow.
@@ -374,10 +384,11 @@ Unicode code points, at most 72 UTF-8 bytes, at least one Unicode letter and
 one decimal digit. Spaces and special characters are preserved. Both upper
 limits report “Password is too long” without truncation. Uniqueness is guidance.
 Browser password inputs strip carriage returns and line feeds, so Core rejects
-them. Core checks the whole candidate, case-insensitively, against a
-small local blocklist.
-The list is independently curated from commonplace strings and predictable
-patterns, including well-known compromised examples published by the
+them. Core checks the whole candidate, case-insensitively, against a small
+local blocklist of common letter and digit combinations, keyboard sequences
+and predictable OfferTrack passwords. Only new passwords are checked.
+The list is independently curated from commonplace patterns, including
+well-known compromised examples published by the
 [UK NCSC](https://www.ncsc.gov.uk/news/most-hacked-passwords-revealed-as-uk-cyber-survey-exposes-gaps-in-online-security),
 length-valid examples reported in [published password guessability research](https://www.usenix.org/conference/usenixsecurity15/technical-sessions/presentation/ur),
 and original OfferTrack-specific examples. Individual commonplace strings and

@@ -138,16 +138,19 @@ public class AuthController {
     return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
   }
 
+  private String registrationProof(HttpServletRequest request) {
+    return JwtAuthenticationFilter.cookie(request, cookieService.registrationCookieName())
+        .orElse(null);
+  }
+
   @PostMapping("/auth/email/confirm")
   public VerifyEmailResponse confirmEmail(
       @Valid @RequestBody ConfirmEmailRequest request,
       HttpServletRequest httpRequest,
       HttpServletResponse response) {
     rateLimitGuard.checkEmailVerification(request.token(), httpRequest.getRemoteAddr());
-    String proof =
-        JwtAuthenticationFilter.cookie(httpRequest, cookieService.registrationCookieName())
-            .orElse(null);
-    VerifyEmailResponse result = authService.confirmEmail(request.token(), proof);
+    VerifyEmailResponse result =
+        authService.confirmEmail(request.token(), registrationProof(httpRequest));
     if (result.verified()) cookieService.setRegistrationProof(response, "");
     tokenCleanup.afterAuthOperation();
     return result;
@@ -166,7 +169,8 @@ public class AuthController {
   public GenericSuccessResponse resendVerificationEmail(
       @Valid @RequestBody ResendVerificationRequest request, HttpServletRequest httpRequest) {
     rateLimitGuard.checkVerificationResend(request.email(), httpRequest.getRemoteAddr());
-    GenericSuccessResponse result = authService.resendVerificationEmail(request);
+    GenericSuccessResponse result =
+        authService.resendVerificationEmail(request, registrationProof(httpRequest));
     tokenCleanup.afterAuthOperation();
     return result;
   }

@@ -98,27 +98,32 @@ public class AuthService {
 
   public VerifyEmailResponse verifyEmail(VerifyEmailRequest request) {
     UUID userId = authTokenService.findUser(request.token(), AuthTokenPurpose.EMAIL_VERIFICATION);
+    String passwordHash = passwordService.hash(request.newPassword());
+    lockPendingRegistration(userId);
     return completeRegistration(
-        userId, request.token(), passwordService.hash(request.newPassword()), request.name(), null);
+        userId, request.token(), passwordHash, request.name(), OffsetDateTime.now(clock));
   }
 
   public VerifyEmailResponse confirmEmail(String token, String proof) {
     UUID userId = authTokenService.findUser(token, AuthTokenPurpose.EMAIL_VERIFICATION);
-    return completeRegistration(userId, token, null, null, proof);
+    lockPendingRegistration(userId);
+    OffsetDateTime now = OffsetDateTime.now(clock);
+    return authTokenService
+        .pendingPassword(userId, token, proof, now)
+        .map(hash -> completeRegistration(userId, token, hash, null, now))
+        .orElseGet(() -> new VerifyEmailResponse(false));
   }
 
-  private VerifyEmailResponse completeRegistration(
-      UUID userId, String token, String passwordHash, String name, String proof) {
+  private void lockPendingRegistration(UUID userId) {
     userRepository
         .lockById(userId)
         .filter(this::isPendingRegistration)
         .orElseThrow(InvalidAuthTokenException::new);
     if (sessions.hasActiveSessionLocked(userId)) throw new InvalidAuthTokenException();
-    OffsetDateTime now = OffsetDateTime.now(clock);
-    if (passwordHash == null) {
-      passwordHash = authTokenService.pendingPassword(userId, token, proof, now).orElse(null);
-      if (passwordHash == null) return new VerifyEmailResponse(false);
-    }
+  }
+
+  private VerifyEmailResponse completeRegistration(
+      UUID userId, String token, String passwordHash, String name, OffsetDateTime now) {
     authTokenService.consumeToken(userId, token, AuthTokenPurpose.EMAIL_VERIFICATION, now);
     userRepository.completeRegistration(userId, passwordHash, name, now);
     authTokenService.consumeAllForUser(userId);
@@ -126,9 +131,14 @@ public class AuthService {
     return new VerifyEmailResponse(true);
   }
 
-  public GenericSuccessResponse resendVerificationEmail(ResendVerificationRequest request) {
+  public GenericSuccessResponse resendVerificationEmail(
+      ResendVerificationRequest request, String proof) {
     pendingRegistration(normalizeEmail(request.email()))
-        .ifPresent(user -> outbox.enqueue(user, AuthMailPurpose.EMAIL_VERIFICATION));
+        .ifPresent(
+            user -> {
+              UUID mailId = outbox.enqueue(user, AuthMailPurpose.EMAIL_VERIFICATION);
+              if (mailId != null) authTokenService.attachResend(user.id(), mailId, proof);
+            });
     return new GenericSuccessResponse(true);
   }
 

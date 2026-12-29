@@ -255,6 +255,14 @@ test("verification replaces a link on the same document without carrying credent
         ...[localStorage, sessionStorage].map(storage => JSON.stringify(storage))];
       return observed.every(value => !values.some(secret => value?.includes(secret)));
     }, secrets)).toBe(true);
+
+    await page.getByRole("link", { name: "Request a new verification link" }).click();
+    await expect(page.getByRole("heading", { name: "Request a new verification link" })).toBeVisible();
+    await expect(page.locator("form input")).toHaveCount(1);
+    await fillAuthFields(page, { "register-email": "unknown-" + randomUUID() + "@e2e.invalid" });
+    await page.getByRole("button", { name: "Resend verification link" }).click();
+    await expect(page.getByRole("status")).toContainText("New link requested");
+    await expect(page.getByText(/^If .* needs verification/)).toBeVisible();
   } finally {
     await context.close();
   }
@@ -328,13 +336,14 @@ test("local Mailpit registration and reset require committed links and explicit 
 
     const link = await receiveMail("Verify your OfferTrack email", "email_verification");
     await page.getByRole("button", { name: "Resend verification link" }).click();
+    await expect(page.getByRole("status")).toContainText("New link requested");
     const resent = await receiveMail("Verify your OfferTrack email", "email_verification");
     expect(resent !== link).toBe(true);
 
     async function openVerificationLink() {
       try {
         // Avoid putting the fragment in a navigation step title.
-        await page.evaluate(url => { window.location.assign(url); }, link);
+        await page.evaluate(url => { window.location.assign(url); }, resent);
         await page.getByRole("heading", { name: "Confirm your email" }).waitFor({ timeout: 5000 });
       } catch {
         throw new Error("Could not open the verification form.");
@@ -355,7 +364,7 @@ test("local Mailpit registration and reset require committed links and explicit 
       const otherTab = await otherBrowser.newPage();
       await otherTab.goto("/verify-email");
       await expect(otherTab.getByRole("heading", { name: "Verification link missing" })).toBeVisible();
-      await otherTab.evaluate(url => { window.location.assign(url); }, link);
+      await otherTab.evaluate(url => { window.location.assign(url); }, resent);
       await expect(otherTab.getByRole("heading", { name: "Confirm your email" })).toBeVisible();
       await otherTab.getByRole("button", { name: "Confirm email" }).click({ timeout: 5000 });
       await expect(otherTab.getByRole("heading", { name: "Set your password" })).toBeVisible();

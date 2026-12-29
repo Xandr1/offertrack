@@ -6,6 +6,7 @@ import static com.offertrack.jooq.generated.tables.UserAuthTokens.USER_AUTH_TOKE
 import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
+import org.jooq.Condition;
 import org.jooq.DSLContext;
 import org.springframework.stereotype.Repository;
 
@@ -30,6 +31,22 @@ public class UserAuthTokenRepository {
         .execute();
   }
 
+  private static Condition matchingRegistration(UUID userId, byte[] proofHash, OffsetDateTime now) {
+    return PENDING_REGISTRATIONS
+        .USER_ID
+        .eq(userId)
+        .and(PENDING_REGISTRATIONS.PROOF_HASH.eq(proofHash))
+        .and(PENDING_REGISTRATIONS.EXPIRES_AT.gt(now));
+  }
+
+  // Keep the current link and deadline. Only SMTP activation can switch the token binding.
+  void attachResend(UUID userId, UUID mailId, byte[] proofHash, OffsetDateTime now) {
+    dsl.update(PENDING_REGISTRATIONS)
+        .set(PENDING_REGISTRATIONS.MAIL_ID, mailId)
+        .where(matchingRegistration(userId, proofHash, now))
+        .execute();
+  }
+
   void bindVerification(UUID userId, UUID mailId, String tokenHash) {
     dsl.update(PENDING_REGISTRATIONS)
         .set(PENDING_REGISTRATIONS.VERIFICATION_TOKEN_HASH, tokenHash)
@@ -42,10 +59,8 @@ public class UserAuthTokenRepository {
       UUID userId, String tokenHash, byte[] proofHash, OffsetDateTime now) {
     return dsl.select(PENDING_REGISTRATIONS.PASSWORD_HASH)
         .from(PENDING_REGISTRATIONS)
-        .where(PENDING_REGISTRATIONS.USER_ID.eq(userId))
+        .where(matchingRegistration(userId, proofHash, now))
         .and(PENDING_REGISTRATIONS.VERIFICATION_TOKEN_HASH.eq(tokenHash))
-        .and(PENDING_REGISTRATIONS.PROOF_HASH.eq(proofHash))
-        .and(PENDING_REGISTRATIONS.EXPIRES_AT.gt(now))
         .fetchOptional(PENDING_REGISTRATIONS.PASSWORD_HASH);
   }
 

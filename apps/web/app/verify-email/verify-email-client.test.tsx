@@ -64,6 +64,46 @@ it("confirms explicitly without re-entering a password and survives unrelated au
   expect(verify).not.toHaveBeenCalled();
 });
 
+it("discards the unfinished password, name and link on account change", async () => {
+  history.replaceState(null, "", "/verify-email#token=" + token);
+  render(<Providers><VerifyEmailClient /></Providers>);
+  await screen.findByRole("heading", { name: "Confirm your email" });
+  choosePassword();
+  enterCredentials("private choice 1", "private choice 1", "Private name");
+  act(() => emitAuthEvent("signed-out"));
+  expect(screen.getByRole("heading", { name: "Verification link missing" })).toBeTruthy();
+  expect(screen.queryByLabelText("New password")).toBeNull();
+  expect(screen.queryByLabelText("Name (optional)")).toBeNull();
+  await changeFragment("token=" + nextToken);
+  choosePassword();
+  expectEmptyForm();
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("keeps only successful confirmation across a sign-in (verified=%s)", async verified => {
+  history.replaceState(null, "", "/verify-email#token=" + token);
+  let finish!: (result: { verified: boolean }) => void;
+  confirm.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  render(<Providers><VerifyEmailClient /></Providers>);
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm email" }));
+  act(() => emitAuthEvent("signed-in"));
+  expect(screen.queryByRole("button", { name: "Confirm email" })).toBeNull();
+  expect(screen.getByRole("status").textContent).toContain("Verifying");
+  await act(async () => finish({ verified }));
+  expect(screen.getByRole("heading", { name: verified ? "Email verified" : "Verification link missing" })).toBeTruthy();
+  expect(screen.queryByLabelText("New password")).toBeNull();
+  expect(confirm).toHaveBeenCalledTimes(1);
+});
+
+it("offers email-only resend after an expired confirmation", async () => {
+  history.replaceState(null, "", "/verify-email#token=" + token);
+  confirm.mockRejectedValueOnce(new ApiError(400, JSON.stringify({ code: "INVALID_AUTH_TOKEN" })));
+  render(<VerifyEmailClient />);
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm email" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Link is invalid or expired.");
+  expect(screen.getByRole("link", { name: "Request a new verification link" }).getAttribute("href")).toBe("/register?resend=1");
+});
+
 it("lets the owner replace the password when browser proof is missing", async () => {
   history.replaceState(null, "", "/verify-email#token=" + token);
   confirm.mockResolvedValue({ verified: false });
@@ -160,7 +200,7 @@ it("rejects old query-format links without submitting their tokens", async () =>
   history.replaceState(null, "", "/verify-email?token=" + token);
   render(<VerifyEmailClient />);
   await screen.findByText("Verification link missing");
-  expect(screen.getByRole("link", { name: "Request a new verification link" }).getAttribute("href")).toBe("/register");
+  expect(screen.getByRole("link", { name: "Request a new verification link" }).getAttribute("href")).toBe("/register?resend=1");
   expect(verify).not.toHaveBeenCalled();
 });
 it("keeps the initial parsing state separate from a missing link", async () => {

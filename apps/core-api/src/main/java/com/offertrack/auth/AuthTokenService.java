@@ -38,6 +38,12 @@ public class AuthTokenService {
         OffsetDateTime.now(clock).plus(REGISTRATION_TTL));
   }
 
+  void attachResend(UUID userId, UUID mailId, String proof) {
+    if (RefreshTokenCodec.isValidShape(proof))
+      userAuthTokenRepository.attachResend(
+          userId, mailId, RefreshTokenCodec.hash(proof), OffsetDateTime.now(clock));
+  }
+
   Optional<String> pendingPassword(UUID userId, String token, String proof, OffsetDateTime now) {
     if (!RefreshTokenCodec.isValidShape(proof)) return Optional.empty();
     return userAuthTokenRepository.pendingPassword(

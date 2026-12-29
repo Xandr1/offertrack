@@ -208,7 +208,7 @@ class AuthSessionIntegrationTest {
             null);
     Callable<Boolean> complete = () -> tryVerification(verification);
     Callable<GenericSuccessResponse> resend =
-        () -> auth.resendVerificationEmail(new ResendVerificationRequest(pending.email()));
+        () -> auth.resendVerificationEmail(new ResendVerificationRequest(pending.email()), null);
     if (verificationFirst) {
       var results = raceInUserLockOrder(pending, complete, resend);
       assertThat(results.first()).isTrue();

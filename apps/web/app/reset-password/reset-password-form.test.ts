@@ -39,7 +39,7 @@ describe("ResetPasswordForm", () => {
   });
 
   it("keeps reset success across a cross-tab sign-out through Providers", async () => {
-    const fetchSpy = mockOkFetch();
+    const fetchSpy = mockResetFetch();
     const user = userEvent.setup();
 
     render(React.createElement(Providers, null, React.createElement(ResetPasswordClient)));
@@ -62,6 +62,40 @@ describe("ResetPasswordForm", () => {
     expect(screen.queryByText("Reset link missing")).toBeNull();
     expect(screen.getByRole("heading", { name: "Password reset" })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Sign in" }).getAttribute("href")).toBe("/login");
+  });
+
+  it("drops the unfinished form and link on sign-in but ignores a refresh", async () => {
+    const fetchSpy = mockResetFetch();
+    render(React.createElement(Providers, null, React.createElement(ResetPasswordClient)));
+    const input = await screen.findByLabelText("New password");
+    fireEvent.change(input, { target: { value: "private choice 1" } });
+    act(() => emitAuthEvent("refreshed"));
+    expect(screen.getByLabelText("New password")).toBe(input);
+    act(() => emitAuthEvent("signed-in"));
+    expect(screen.getByRole("heading", { name: "Reset link missing" })).toBeTruthy();
+    expect(screen.queryByLabelText("New password")).toBeNull();
+    expect(location.hash).toBe("");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("clears the form during revocation and keeps only success (ok=%s)", async ok => {
+    let finish!: (response: Response) => void;
+    const fetchSpy = mockResetFetch(new Promise<Response>(resolve => { finish = resolve; }));
+    render(React.createElement(Providers, null, React.createElement(ResetPasswordClient)));
+    const password = "new synthetic passphrase 8";
+    fireEvent.change(await screen.findByLabelText("New password"), { target: { value: password } });
+    fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: password } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset password" }));
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+    act(() => emitAuthEvent("signed-out"));
+    expect(screen.queryByLabelText("New password")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("Resetting");
+    await act(async () => finish({
+      ok, status: ok ? 200 : 400, text: async () => JSON.stringify(ok ? { ok } : { code: "INVALID_AUTH_TOKEN" }),
+    } as Response));
+    expect(screen.getByRole("heading", { name: ok ? "Password reset" : "Reset link missing" })).toBeTruthy();
+    expect(screen.queryByLabelText("New password")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it("preserves Unicode and spaces and lets the server reject a predictable password", async () => {
@@ -90,7 +124,7 @@ describe("ResetPasswordForm", () => {
   });
 
   it("uses a replacement fragment with empty fields and waits for submission", async () => {
-    const fetchSpy = mockOkFetch();
+    const fetchSpy = mockResetFetch();
     const user = userEvent.setup();
     const newToken = "s".repeat(43);
     render(React.createElement(ResetPasswordClient));
@@ -119,7 +153,9 @@ describe("ResetPasswordForm", () => {
   });
 });
 
-const mockOkFetch = () => {
+const mockResetFetch = (resetResponse: Response | Promise<Response> = {
+  ok: true, status: 200, text: async () => JSON.stringify({ ok: true }),
+} as Response) => {
   const fetchMock = jest
     .fn()
     .mockResolvedValueOnce({
@@ -128,11 +164,7 @@ const mockOkFetch = () => {
       text: async () =>
         JSON.stringify({ token: "masked-token", headerName: "X-XSRF-TOKEN" }),
     } as Response)
-    .mockResolvedValueOnce({
-      ok: true,
-      status: 200,
-      text: async () => JSON.stringify({ ok: true }),
-    } as Response);
+    .mockResolvedValueOnce(resetResponse);
 
   global.fetch = fetchMock as unknown as typeof fetch;
   return fetchMock;

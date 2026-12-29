@@ -26,7 +26,7 @@ done
 
 ## Production container and auth-mail coverage
 
-[Production container smoke](../scripts/containers/run-smoke.sh) exercises Core `server`, `migrate` and `auth-mail` modes with disposable PostgreSQL and Mailpit. The mail-only test verifies V14, an empty queue, two accepted messages in one worker invocation, committed replacement reset activation and SMTP failure preserving the prior reset. Message bodies and links stay private.
+[Production container smoke](../scripts/containers/run-smoke.sh) exercises Core `server`, `migrate` and `auth-mail` modes with disposable PostgreSQL and Mailpit. The migration checks verify V14 and V15, including the presence of `pending_registrations` across both runs. The mail-only test also verifies an empty queue, two accepted messages in one worker invocation, committed replacement reset activation and SMTP failure preserving the prior reset. Message bodies and links stay private.
 
 From the root, use a unique Compose project and free local database port, then run:
 
