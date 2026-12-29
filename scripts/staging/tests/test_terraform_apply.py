@@ -348,6 +348,42 @@ class GuardTest(unittest.TestCase):
         self.run_guard()
         self.assertFalse(self.http.maintenance)
 
+    def test_close_accepts_only_the_computed_duration_on_new_maintenance_rules(self):
+        self.http.maintenance = False
+        self.plan = maintenance_plan(True)
+        edge = self.plan["resource_changes"][0]["change"]
+        for side in ("before", "after"):
+            for matcher in edge[side]["path_matcher"]:
+                matcher["route_rules"].insert(0, {"priority": 10})
+        edge["after_unknown"]["path_matcher"] = [
+            {"route_rules": [{}, {}, {"route_action": [{"max_stream_duration": True}]}]}
+            for _ in range(2)]
+        original = copy.deepcopy(edge)
+        self.run_guard()
+        self.assertEqual(original, edge)
+        self.assertIn("class=close resources=1", self.output.getvalue())
+        self.assertEqual(["plan", "show", "plan", "show", "apply"], self.commands)
+        self.assertTrue(self.http.maintenance)
+
+    def test_other_unknown_route_inputs_stop_before_approval(self):
+        duration = {"max_stream_duration": True}
+        for close, index, action in (
+            (False, 0, duration), (True, 0, duration), (True, 1, True),
+            (True, 1, {"max_stream_duration": [{"seconds": True}]}),
+            (True, 1, dict(duration, timeout=True)),
+            (True, 1, dict(duration, fault_injection_policy=[{"abort": [{"http_status": True}]}])),
+        ):
+            self.plan = plan(guard.EDGE, close=close)
+            edge = self.plan["resource_changes"][0]["change"]
+            rules = [{} for _ in range(index)] + [{"route_action": [action]}]
+            edge["after_unknown"]["path_matcher"] = [{"route_rules": rules}]
+            with self.subTest(close=close, index=index, action=action), patch("builtins.input") as approve:
+                with self.assertRaisesRegex(lc.Failure, "Unknown"):
+                    self.run_guard()
+                approve.assert_not_called()
+        self.assertFalse(self.http.lock_writes())
+        self.assertNotIn("apply", self.commands)
+
     def test_isolated_maintenance_can_close_but_cannot_reopen_while_off(self):
         self.http = FakeHttp()
         self.http.maintenance = False
