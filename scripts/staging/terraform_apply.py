@@ -15,257 +15,12 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from cloud import Failure, Http
-from lifecycle import (BUCKET, INFRA, JOB, MAIL_JOB, NUMBER, OBJECT, PROJECT, REGION,
-                       SERVICES, Lifecycle, require)
+from cloud import Failure, Http, require
+from lifecycle import Lifecycle
+from lifecycle_state import INFRA, JOB, MAIL_JOB
+from terraform_plan import REVISION, RUNTIME, PlanMode, classify, image, review_changes, revision_resets
 
 ROOT = Path(__file__).resolve().parents[2] / "infra/terraform/staging"
-EDGE = "google_compute_url_map.browser[0]"
-OPERATION_ROLE = "offertrackStgLifecycleOperation"
-BOOTSTRAP = {
-    "google_project_iam_custom_role.lifecycle_operation": {
-        "project": PROJECT, "role_id": OPERATION_ROLE, "permissions": ["run.operations.get"]},
-    "google_project_iam_member.lifecycle_operation": {
-        "project": PROJECT, "role": f"projects/{PROJECT}/roles/{OPERATION_ROLE}", "condition": [],
-        "member": f"serviceAccount:offertrack-stg-lifecycle@{PROJECT}.iam.gserviceaccount.com"},
-    'google_storage_bucket_iam_member.lifecycle_state["infra"]': {
-        "bucket": BUCKET, "role": f"projects/{PROJECT}/roles/offertrackStgLifecycleState",
-        "member": "serviceAccount:" + INFRA,
-        "condition": [{"title": "OnlyLifecycleObject",
-                       "expression": f"resource.name == 'projects/_/buckets/{BUCKET}/objects/{OBJECT}'"}]},
-}
-ACCOUNT = rf"[a-z0-9-]+@{PROJECT}\.iam\.gserviceaccount\.com"
-IAM_SCOPES = {
-    "google_project_iam_custom_role": dict(project=PROJECT, role_id=r"[a-zA-Z0-9_.]+"),
-    "google_project_iam_member": dict(project=PROJECT),
-    "google_cloud_run_v2_service_iam_member": dict(project=PROJECT, location=REGION, name=r"offertrack-stg-[a-z0-9-]+"),
-    "google_cloud_run_v2_job_iam_member": dict(project=PROJECT, location=REGION, name=r"offertrack-stg-[a-z0-9-]+"),
-    "google_artifact_registry_repository_iam_member": dict(project=PROJECT, location=REGION, repository="offertrack"),
-    "google_secret_manager_secret_iam_member": dict(project=PROJECT, secret_id=r"offertrack-stg-[a-z0-9-]+"),
-    "google_service_account_iam_member": dict(service_account_id=rf"projects/{PROJECT}/serviceAccounts/{ACCOUNT}"),
-    "google_storage_bucket_iam_member": dict(bucket=BUCKET),
-}
-RUNTIME = {f"google_cloud_run_v2_service.{s}[0]": f"offertrack-stg-{s}" for s in SERVICES}
-RUNTIME.update({"google_cloud_run_v2_job.migrate[0]": JOB, "google_cloud_run_v2_job.auth_mail[0]": MAIL_JOB})
-REVISION = "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
-# Provider outputs can be unknown on update. Unknown inputs, including any
-# unknown subtree of template, scaling or traffic, must never pass the guard.
-OUTPUTS = {"conditions", "create_time", "creator", "effective_annotations", "effective_labels", "etag",
-           "execution_count", "generation", "id", "last_modifier", "latest_created_execution",
-           "latest_created_revision", "latest_ready_revision", "observed_generation", "reconciling",
-           "terminal_condition", "terraform_labels", "traffic_statuses", "update_time", "uri", "urls"}
-
-
-def unknown_paths(value, path=()):
-    if isinstance(value, (dict, list)):
-        children = value.items() if isinstance(value, dict) else enumerate(value)
-        for key, child in children:
-            yield from unknown_paths(child, path + (key,))
-    elif value is not False:
-        yield path, value
-
-
-def unknown(value, outputs=()):
-    return any(not path or path[0] not in outputs for path, _ in unknown_paths(value))
-
-
-def verify_bootstrap(entry):
-    address, change = entry["address"], entry["change"]
-    require(entry["type"] == address.split(".")[0], "Unexpected bootstrap resource")
-    expected = BOOTSTRAP[address]
-    after = dict(change["after"])
-    if "role_id" in expected:
-        name = f"projects/{PROJECT}/roles/{OPERATION_ROLE}"
-        require(after.get("name", name) == name and after.get("id", name) == name and not after.get("deleted"),
-                "Unexpected bootstrap role")
-    else:
-        # Optional provider descriptions have no effect on IAM evaluation.
-        after["condition"] = [{k: v for k, v in c.items() if k != "description"}
-                              for c in after.get("condition") or []]
-    before = dict(change.get("before") or {})
-    if "bucket" in expected:
-        # Google records b/<name> when it reads a bucket IAM member.
-        for value in (before, after):
-            if value.get("bucket") == f"b/{BUCKET}":
-                value["bucket"] = BUCKET
-    require((not before or all(before.get(k) == expected[k] for k in ("project", "role_id", "bucket") if k in expected))
-            and all(after.get(key) == value for key, value in expected.items()),
-            "Bootstrap requires the exact staging role, principals and lifecycle object condition")
-
-
-def iam_summary(resource, value):
-    # Omit free text, Terraform instance keys and arbitrary IAM conditions.
-    patterns = IAM_SCOPES[resource]
-    require(all(re.fullmatch(pattern, value.get(k) or "") for k, pattern in patterns.items()), "Unsupported IAM scope")
-    scope = {k: value[k] for k in patterns}
-    if "role_id" in scope:
-        permissions, stage = value.get("permissions"), value.get("stage")
-        require(isinstance(permissions, list) and permissions and (stage is None or re.fullmatch("[A-Z]+", stage))
-                and all(re.fullmatch(r"[a-zA-Z0-9_.]+", p) for p in permissions),
-                "Unsupported IAM permissions")
-        return dict(scope, stage=stage, permissions=sorted(permissions))
-    member, role = value.get("member") or "", value.get("role") or ""
-    require(not value.get("condition") and re.fullmatch(rf"(projects/{PROJECT}/)?roles/[a-zA-Z0-9_.]+", role)
-            and re.fullmatch(rf"serviceAccount:{ACCOUNT}"
-                             rf"|principalSet://iam\.googleapis\.com/projects/{NUMBER}/locations/global/"
-                             r"workloadIdentityPools/offertrack-github/attribute\.[a-z_]+/[a-z0-9:-]+", member),
-            "Unsupported IAM grant or condition")
-    return dict(scope, member=member, role=role)
-
-
-def maintenance_shape(edge, enabled):
-    """Remove only the exact maintenance rules. All other routing must compare equal."""
-    result = {k: v for k, v in edge.items() if k not in {"path_matcher", "fingerprint"}}
-    matchers = edge["path_matcher"]
-    require(len(matchers) == 2 and {m["name"] for m in matchers} == {"web", "core"}, "Unexpected edge matchers")
-    for matcher in matchers:
-        rules = matcher["route_rules"]
-        gates = [rule for rule in rules if rule["priority"] == 1000]
-        require(len(gates) == int(enabled), "Maintenance must change on both browser matchers")
-        if gates:
-            gate, = gates
-            match, = gate["match_rules"]
-            action, = gate["route_action"]
-            policy, = action["fault_injection_policy"]
-            abort, = policy["abort"]
-            require(match["prefix_match"] == "/" and not any(v for k, v in match.items() if k != "prefix_match")
-                    and abort["http_status"] == 503 and abort["percentage"] == 100,
-                    "Unexpected maintenance rule")
-        result[matcher["name"]] = dict(matcher, route_rules=[r for r in rules if r not in gates])
-    return result
-
-
-def check_maintenance_inputs(change, enabled):
-    allowed = {("fingerprint",)}
-    # Google 7.45 can compute an omitted max_stream_duration when adding a
-    # route action. Only the new 503 rules validated by maintenance_shape qualify.
-    if enabled is True:
-        for i, matcher in enumerate(change["after"].get("path_matcher", [])):
-            for j, rule in enumerate(matcher.get("route_rules", [])):
-                actions = rule.get("route_action", [])
-                if (rule.get("priority") == 1000 and len(actions) == 1
-                        and actions[0].get("max_stream_duration") in (None, [])):
-                    allowed.add(("path_matcher", i, "route_rules", j, "route_action", 0, "max_stream_duration"))
-    require(all(flag is True and path in allowed for path, flag in unknown_paths(change["after_unknown"])),
-            "Unknown maintenance input; resolve it and replan")
-
-
-def image(value, job):
-    template, = value["template"]
-    if job:
-        template, = template["template"]
-    container, = template["containers"]
-    digest = container["image"]
-    require(re.fullmatch(rf"{REGION}-docker\.pkg\.dev/{PROJECT}/offertrack/(core-api|ai-service|web)@sha256:[0-9a-f]{{64}}",
-                         digest), "Runtime image must be an immutable staging digest")
-    return digest
-
-
-def revision_resets(plan):
-    """Keep a deployed name only if resetting that name is the entire input diff."""
-    revisions = {}
-    for entry in plan["resource_changes"]:
-        address, change = entry["address"], entry["change"]
-        if address not in RUNTIME or entry["type"] != "google_cloud_run_v2_service" or change["actions"] != ["update"]:
-            continue
-        before, after = ({k: v for k, v in change[side].items() if k not in OUTPUTS} for side in ("before", "after"))
-        previous, = before["template"]
-        proposed, = after["template"]
-        revision = previous.get("revision")
-        if not revision or proposed.get("revision"):
-            continue
-        require(not unknown(change["after_unknown"], OUTPUTS),
-                "Unknown runtime input; resolve it and replan")
-        if before == dict(after, template=[dict(proposed, revision=revision)]):
-            name = RUNTIME[address]
-            require(re.fullmatch(name + "-[a-z0-9-]+", revision), "Unexpected deployed revision")
-            revisions[name.removeprefix("offertrack-stg-")] = revision
-    return revisions
-
-
-def classify(plan, domain, bootstrap=False):
-    require(plan["format_version"].split(".")[0] == "1" and plan["errored"] is False
-            and (bootstrap or plan["complete"] is True) and not plan.get("deferred_changes")
-            and not plan.get("action_invocations"), "Unsupported, incomplete or inapplicable plan")
-    variables = plan["variables"]
-    for key, expected in (("project_id", PROJECT), ("project_number", NUMBER), ("region", REGION),
-                          ("staging_base_domain", domain), ("enable_cloud_run_runtime", True)):
-        require(type(variables[key]["value"]) is type(expected) and variables[key]["value"] == expected,
-                "Plan does not target the existing staging runtime")
-    require(not revision_resets(plan), "Unresolved deployment revision drift; discard plan")
-    kinds, changes = set(), {}
-    for entry in plan["resource_changes"]:
-        address, change = entry["address"], entry["change"]
-        actions = change["actions"]
-        require(not entry.get("previous_address") and not change.get("importing"), "Split state moves and imports")
-        if address in BOOTSTRAP:
-            verify_bootstrap(entry)
-        if actions == ["no-op"]:
-            require(not unknown(change.get("after_unknown", {})), "Unknown no-op inputs")
-            continue
-        if entry["mode"] == "data" and actions == ["read"]:
-            continue
-        require(entry["mode"] == "managed" and actions in (["create"], ["update"])
-                and address not in changes, "Unsupported action or replacement")
-        require(not bootstrap or address in BOOTSTRAP, "Unexpected bootstrap resource")
-        changes[address] = change
-        before, after = change.get("before"), change["after"]
-        if entry["type"] in IAM_SCOPES:
-            require(re.fullmatch(r"google_[a-z0-9_]+\.[a-z0-9_]+(?:\[.*\])?", address)
-                    and address.startswith(entry["type"] + ".") and after.get("project", PROJECT) == PROJECT,
-                    "Unexpected IAM change")
-            outputs = {"id", "etag"}
-            if entry["type"] == "google_project_iam_custom_role":
-                outputs.update({"name", "deleted"})
-            require(not unknown(change["after_unknown"], outputs)
-                    and not unknown(change.get("before_sensitive", {})) and not unknown(change.get("after_sensitive", {})),
-                    "Unknown or sensitive IAM inputs; resolve and replan")
-            kinds.add("iam")
-            continue
-        require(address in RUNTIME or address == EDGE, "Unrecognized resource change; split the plan")
-        require(actions == ["update"] and before["project"] == after["project"] == PROJECT,
-                "Only in-place staging updates are supported")
-        if address == EDGE:
-            enabled = variables["auth_maintenance_enabled"]["value"]
-            check_maintenance_inputs(change, enabled)
-            require(type(enabled) is bool and before["name"] == after["name"] == "offertrack-stg-browser"
-                    and maintenance_shape(before, not enabled) == maintenance_shape(after, enabled),
-                    "Only an isolated maintenance toggle is supported")
-            kinds.add("close" if enabled else "open")
-            continue
-        require(not unknown(change["after_unknown"], OUTPUTS),
-                "Unknown runtime input; resolve it and replan")
-        job = RUNTIME[address] in {JOB, MAIL_JOB}
-        require(variables["auth_maintenance_enabled"]["value"] is True,
-                "Runtime changes require maintenance to remain enabled")
-        require(before["name"] == after["name"] == RUNTIME[address]
-                and before["location"] == after["location"] == REGION
-                and all(before.get(key) == after.get(key) for key in ("client", "client_version"))
-                and image(before, job) == image(after, job), "Unexpected runtime identity or image change")
-        if not job:
-            require(not after["template"][0].get("revision"), "Runtime changes require an unnamed revision")
-            target, = before["traffic"]
-            require(before["traffic"] == after["traffic"] and target["type"] == REVISION
-                    and target["percent"] == 100 and not target.get("tag") and target["revision"]
-                    and before["scaling"] == after["scaling"],
-                    "Deploy a verified explicit revision first; Terraform cannot change traffic or scaling")
-        kinds.add("runtime")
-    if not changes:
-        require(plan["complete"] is True and plan["applyable"] is False
-                and all(e["change"]["actions"] == ["no-op"] for e in plan["resource_changes"])
-                and all(c["actions"] == ["no-op"] for c in plan.get("output_changes", {}).values()),
-                "Incomplete or ambiguous empty plan")
-        return None, {}
-    require(plan["applyable"] is True, "Plan is inapplicable")
-    require(len(kinds) == 1, "Split IAM, maintenance and runtime changes into separate plans")
-    return kinds.pop(), changes
-
-
-def check_owner(controller):
-    state, generation = controller.store.read()
-    lock = state["lock"] or {}
-    require(controller.locked and lock.get("operation") == "terraform" and lock.get("id") == controller.owner["id"]
-            and generation == controller.generation, "Lifecycle owner or generation changed; stop and inspect")
 
 
 def serving(value):
@@ -286,12 +41,14 @@ def ready_revision(controller, service, name):
 
 def prerequisites(controller, kind, changes, *, applied=False, before_pause=False):
     if kind == "iam":
-        check_owner(controller)
+        controller.check_owner()
         return
-    if kind == "close":
-        require(controller.maintenance_enabled() == applied, "Maintenance does not match the saved plan")
+    controller.require_settled_edge()
+    if kind in {"close", "claim"}:
+        expected = "manual" if applied else "deployment" if kind == "claim" else None
+        require(controller.edge.read()[1] == expected, "Maintenance does not match the saved plan")
         controller.no_migrations()
-        check_owner(controller)
+        controller.check_owner()
         return
 
     minutes = 0 if applied else 20
@@ -336,22 +93,23 @@ def prerequisites(controller, kind, changes, *, applied=False, before_pause=Fals
                 "Runtime identity or digest changed; discard plan")
         generation, previous = int(value["generation"]), int(before["generation"])
         require(generation > previous if applied else generation == previous, "Stale plan or unobserved runtime update")
-    require(controller.maintenance_enabled() == (kind == "runtime" or not applied), "Maintenance does not match the saved plan")
+    expected = "manual" if kind == "runtime" or not applied else None
+    require(controller.edge.read()[1] == expected, "Maintenance does not match the saved plan")
     require(controller.sql_idle(), "Pending SQL operation; reconcile ON first")
     controller.require_active_lease(minutes)
-    check_owner(controller)
+    controller.check_owner()
 
 
-def terraform(command, *args, bootstrap=False):
+def terraform(mode, command, *args):
     # Mirror the local git tf-staging alias without shell interpolation. Do not
     # inherit debug logging or command injection through Terraform CLI options.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("TF_LOG", "TF_CLI_ARGS", "TF_REATTACH_PROVIDERS"))}
     env.update(TF_IN_AUTOMATION="1", TF_WORKSPACE="default")
     for key in ("GOOGLE_IMPERSONATE_SERVICE_ACCOUNT", "GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT"):
-        if bootstrap:
-            env.pop(key, None)  # Privileged foundation operator's ADC.
+        if mode.impersonate:
+            env[key] = mode.impersonate
         else:
-            env[key] = INFRA
+            env.pop(key, None)  # Privileged foundation operator's ADC.
     result = subprocess.run(["terraform", f"-chdir={ROOT}", command, *args],
                             capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=900)
     require(result.returncode == 0, f"Terraform {command} failed; diagnostics withheld, inspect privately and replan")
@@ -363,22 +121,23 @@ def acquire(controller, generation=None):
     print(f"staging-apply: owner={controller.owner['id']} generation={controller.generation}", flush=True)
 
 
-def run_plan(controller, domain, var_file, *, bootstrap=False):
+def run_plan(controller, domain, var_file, *, mode=PlanMode.NORMAL):
+    require(mode.requires_lock == (controller is not None), "Unexpected plan executor")
     require(re.fullmatch(r"[a-zA-Z0-9_-]+\.local\.tfvars", var_file), "Use an ignored staging .local.tfvars basename")
-    if not bootstrap:
+    if mode.requires_lock:
         # Review is read-only. Even a completed intervening operation changes
         # the GCS generation, invalidating approval before any side effects.
         state, generation = controller.store.read()
         require(state["lock"] is None, "Terraform or GitHub owns staging; wait for release and replan")
-    targets = [f"-target={name}" for name in sorted(BOOTSTRAP)] if bootstrap else []
+    targets = [f"-target={name}" for name in mode.targets]
     with tempfile.TemporaryDirectory(prefix="staging-") as directory:
         path = Path(directory) / "apply.tfplan"
 
         def create_plan(revisions):
-            terraform("plan", "-input=false", f"-var-file={var_file}", f"-out={path}", *targets,
-                      "-var=unchanged_service_revisions=" + json.dumps(revisions), bootstrap=bootstrap)
+            terraform(mode, "plan", "-input=false", f"-var-file={var_file}", f"-out={path}", *targets,
+                      "-var=unchanged_service_revisions=" + json.dumps(revisions))
             digest = hashlib.sha256(path.read_bytes()).digest()
-            plan = json.loads(terraform("show", "-json", str(path), bootstrap=bootstrap))
+            plan = json.loads(terraform(mode, "show", "-json", str(path)))
             require(hashlib.sha256(path.read_bytes()).digest() == digest, "Saved plan changed during review")
             return plan, digest
 
@@ -391,42 +150,46 @@ def run_plan(controller, domain, var_file, *, bootstrap=False):
             unchanged = {entry["address"] for entry in plan["resource_changes"] if entry["change"]["actions"] == ["no-op"]}
             require(all(f"google_cloud_run_v2_service.{s}[0]" in unchanged for s in revisions),
                     "Deployment drift did not resolve; replan")
-        kind, changes = classify(plan, domain, bootstrap)
+        kind, changes = classify(plan, domain, mode)
         if not changes:
             print("No changes")
             return
         print(f"staging-apply: class={kind} resources={len(changes)}")
-        for address, change in changes.items():
-            resource = address.split("[", 1)[0]
-            if address in BOOTSTRAP:
-                resource, summary = address, json.dumps(BOOTSTRAP[address])
-            elif kind == "iam":
-                values = [change["before"], change["after"]] if change.get("before") else [change["after"]]
-                summary = " -> ".join(json.dumps(iam_summary(resource.split(".")[0], value)) for value in values)
-            else:
-                fields = sorted(key for key, value in change["after"].items()
-                                if re.fullmatch("[a-z_]+", key) and (change.get("before") or {}).get(key) != value)
-                summary = ", ".join(fields)
-            print("  ", change["actions"][0], resource, summary)
+        for action, resource, summary in review_changes(kind, changes):
+            print("  ", action, resource, summary)
         require(input("Type apply to approve this plan: ") == "apply", "Plan declined")
         require(hashlib.sha256(path.read_bytes()).digest() == digest, "Saved plan changed; refusing apply")
-        if bootstrap:
-            terraform("apply", "-input=false", str(path), bootstrap=True)
+        if not mode.requires_lock:
+            terraform(mode, "apply", "-input=false", str(path))
             return
         acquire(controller, generation)
-        controller.budget(900)
-        if kind == "runtime":
-            prerequisites(controller, kind, changes, before_pause=True)
-            controller.pause_and_drain()
-        prerequisites(controller, kind, changes)
-        if kind == "runtime":
-            controller.save(mail_release=None)
-        require(hashlib.sha256(path.read_bytes()).digest() == digest, "Saved plan changed; refusing apply")
-        controller.budget(900)
-        controller.phase = "applying"
-        terraform("apply", "-input=false", str(path))
-        prerequisites(controller, kind, changes, applied=True)
-        controller.phase = "verified"
+        try:
+            controller.budget(900)
+            if kind == "runtime":
+                prerequisites(controller, kind, changes, before_pause=True)
+                controller.pause_and_drain()
+            prerequisites(controller, kind, changes)
+            if kind == "runtime":
+                controller.save(mail_release=None)
+            require(hashlib.sha256(path.read_bytes()).digest() == digest, "Saved plan changed; refusing apply")
+            controller.budget(900)
+        except BaseException:
+            controller.release()
+            raise
+
+        # A detached provider may outlive the CLI. Keep the lock from the
+        # start of apply through successful verification, even on cancellation.
+        try:
+            terraform(mode, "apply", "-input=false", str(path))
+            prerequisites(controller, kind, changes, applied=True)
+        except BaseException:
+            print(f"staging-apply: lock retained owner={controller.owner['id']} generation={controller.generation}; "
+                  "follow operator recovery", file=sys.stderr)
+            if controller.state.get("mail_release") is None:
+                controller.check_owner()
+                controller.pause_mail_after_failure()
+            raise
+        controller.release()
 
 
 def recovery_digest(controller, core):
@@ -436,7 +199,7 @@ def recovery_digest(controller, core):
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
-def reserve_recovery(controller, core, prior, write):
+def reservation_changes(controller, core, prior, write):
     ready_revision(controller, "core", prior)
     changes = {}
     if write:
@@ -460,26 +223,17 @@ def reserve_recovery(controller, core, prior, write):
     expected = dict(core, traffic=[dict(route, type=REVISION)], trafficStatuses=[route])
     proof = dict(original=recovery_digest(controller, core), approved=recovery_digest(controller, expected),
                  generation=int(core["generation"]))
-    check_owner(controller)
+    controller.check_owner()
     controller.no_migrations()
     controller.pause_and_drain()
     current = controller.service("core")
     require(controller.maintenance_enabled() and controller.sql_idle() and current["generation"] == core["generation"]
             and recovery_digest(controller, current) == proof["original"], "Staging changed during the recovery drain")
-    controller.phase = "reserved"
-    controller.save(lock=dict(controller.state["lock"], recovery=proof), mail_release=None, **changes)
-    print(f"staging-apply: reserved owner={controller.owner['id']} generation={controller.generation}", flush=True)
+    return dict(lock=dict(controller.state["lock"], recovery=proof), mail_release=None, **changes)
 
 
-def recover(controller, owner_id=None, generation=None, prior=None):
-    if owner_id:
-        controller.state, controller.generation = controller.store.read()
-        require(controller.generation == generation and (controller.state["lock"] or {}).get("id") == owner_id,
-                "Recovery requires the exact local owner and current generation")
-        require(input("Confirm owner and children stopped and operations terminal. Type the owner ID: ") == owner_id,
-                "Recovery cancelled")
-        controller.locked = True
-    check_owner(controller)
+def recovery_changes(controller, prior):
+    controller.check_owner()
     services = controller.shutdown_resources()
     core = services.pop("core")
     require(controller.sql_idle() and all(controller.reconciled(s, allow_failed=True) for s in services.values())
@@ -489,6 +243,7 @@ def recover(controller, owner_id=None, generation=None, prior=None):
     writes = controller.state.get("run_writes", {})
     write = writes.get("core")
     if prior or proof:
+        controller.require_settled_edge()
         require(controller.maintenance_enabled(), "Close maintenance first")
         if write and (write["operation"] or proof):
             controller.run_operation("core", write["operation"])
@@ -507,49 +262,70 @@ def recover(controller, owner_id=None, generation=None, prior=None):
         # An untouched reservation may be cancelled or corrected. The original
         # write remains pending for the next lifecycle owner in either case.
     if prior:
-        return reserve_recovery(controller, core, prior, write)
+        return reservation_changes(controller, core, prior, write)
     if controller.state.get("mail_release") is None:
         controller.pause_mail()
         controller.wait_jobs_idle()
-    check_owner(controller)
-    controller.release(**changes)
+    controller.check_owner()
+    return changes
 
 
-def guarded(controller, var_file, reserve=None):
+def recover(controller, owner_id=None, generation=None, prior=None):
+    if owner_id is not None:
+        require(owner_id == controller.owner["id"], "Unexpected Terraform recovery owner")
+        controller.resume("terraform", expected_generation=generation)
+        require(input("Confirm owner and children stopped and operations terminal. Type the owner ID: ") == owner_id,
+                "Recovery cancelled")
+    else:
+        acquire(controller)
     try:
-        if reserve:
-            acquire(controller)
-            recover(controller, prior=reserve)
-        else:
-            run_plan(controller, controller.domain, var_file)
-    finally:
-        if controller.phase == "applying":
-            # The provider or a detached CLI child can outlive a failed apply.
-            # Do not let another writer in on ambiguous failure or interruption.
-            print(f"staging-apply: lock retained owner={controller.owner['id']} generation={controller.generation}; "
-                  "follow operator recovery", file=sys.stderr)
-            if controller.state.get("mail_release") is None:
-                check_owner(controller)
-                controller.pause_mail_after_failure()
-        elif controller.phase != "reserved":
+        changes = recovery_changes(controller, prior)
+    except BaseException:
+        if owner_id is None:
             controller.release()
+        raise
+
+    if prior:
+        # Even a lost acknowledgement may have committed the reservation.
+        controller.save(**changes)
+        print(f"staging-apply: reserved owner={controller.owner['id']} generation={controller.generation}", flush=True)
+    else:
+        controller.release(**changes)
+
+
+def guarded(controller, var_file, reserve=None, *, mode=PlanMode.NORMAL, recover_edge=False):
+    if recover_edge:
+        acquire(controller)
+        try:
+            controller.recover_edge()
+            print("staging-apply: pending URL map write reconciled. Maintenance verified on both hosts")
+        finally:
+            controller.release()
+    elif reserve:
+        recover(controller, prior=reserve)
+    else:
+        run_plan(controller, controller.domain, var_file, mode=mode)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap-iam", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    parser.set_defaults(mode=PlanMode.NORMAL)
+    mode.add_argument("--bootstrap-iam", dest="mode", action="store_const", const=PlanMode.LIFECYCLE_BOOTSTRAP)
+    mode.add_argument("--bootstrap-edge-roles", dest="mode", action="store_const", const=PlanMode.EDGE_ROLE_BOOTSTRAP)
+    mode.add_argument("--recover-edge", action="store_true")
     parser.add_argument("--reserve-recovery", metavar="PRIOR")
     parser.add_argument("--recover", nargs=2, metavar=("OWNER", "GENERATION"))
     parser.add_argument("--var-file", default="runtime.local.tfvars")
     args = parser.parse_args()
-    if args.bootstrap_iam and (args.recover or args.reserve_recovery is not None):
-        parser.error("Bootstrap cannot be combined with recovery")
+    if (args.mode is not PlanMode.NORMAL or args.recover_edge) and (args.recover or args.reserve_recovery is not None):
+        parser.error("Bootstrap and edge reconciliation cannot be combined with Core or lock recovery")
     if args.reserve_recovery is not None and not re.fullmatch("offertrack-stg-core-[a-z0-9-]+", args.reserve_recovery):
         parser.error("Supply the previously verified Core revision")
     domain = os.environ.get("STAGING_BASE_DOMAIN", "")
     try:
-        if args.bootstrap_iam:
-            run_plan(None, domain, args.var_file, bootstrap=True)
+        if not args.mode.requires_lock:
+            run_plan(None, domain, args.var_file, mode=args.mode)
         else:
             result = subprocess.run([shutil.which("gcloud") or "gcloud", "auth", "print-access-token",
                                      f"--impersonate-service-account={INFRA}", "--quiet"],
@@ -562,7 +338,8 @@ def main():
             if args.recover:
                 recover(controller, *args.recover, prior=args.reserve_recovery)
             else:
-                guarded(controller, args.var_file, args.reserve_recovery)
+                guarded(controller, args.var_file, args.reserve_recovery,
+                        mode=args.mode, recover_edge=args.recover_edge)
     except (Exception, KeyboardInterrupt) as error:
         detail = str(error) if isinstance(error, Failure) else "Interrupted or invalid input/response; inspect lock before retry"
         print(f"staging-apply: {detail}", file=sys.stderr)

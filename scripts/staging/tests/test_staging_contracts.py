@@ -10,55 +10,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-def read(relative_path: str) -> str:
-    return (REPO_ROOT / relative_path).read_text(encoding="utf-8")
-
-
-def resource_block(terraform: str, resource_type: str, name: str, keyword: str = "resource") -> str:
-    declaration = (
-        rf'{keyword} "{re.escape(resource_type)}" "{re.escape(name)}"'
-        if keyword == "resource"
-        else rf'{keyword} "{re.escape(resource_type)}"'
-    )
-    start_match = re.search(
-        rf'^{declaration} \{{$',
-        terraform,
-        flags=re.MULTILINE,
-    )
-    if start_match is None:
-        raise AssertionError(f"Terraform {keyword} {resource_type}.{name} is missing")
-
-    depth = 0
-    start = start_match.start()
-    for index in range(start_match.end() - 1, len(terraform)):
-        if terraform[index] == "{":
-            depth += 1
-        elif terraform[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return terraform[start : index + 1]
-    raise AssertionError(f"Terraform resource {resource_type}.{name} is unbalanced")
-
-
-def assignment_block(terraform: str, name: str) -> str:
-    start_match = re.search(rf"^  {re.escape(name)} = \{{$", terraform, flags=re.MULTILINE)
-    if start_match is None:
-        raise AssertionError(f"Terraform local {name} is missing")
-
-    depth = 0
-    start = start_match.start()
-    for index in range(start_match.end() - 1, len(terraform)):
-        if terraform[index] == "{":
-            depth += 1
-        elif terraform[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return terraform[start : index + 1]
-    raise AssertionError(f"Terraform local {name} is unbalanced")
+from contract_helpers import REPO_ROOT, assignment_block, read, resource_block
 
 
 class CloudRunContractTest(unittest.TestCase):
@@ -623,6 +575,7 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
             "Scan exact Core deployment image",
             "Scan exact AI deployment image",
             "Apply exact deployment image scan policy",
+            "Enable and verify browser maintenance",
             "Deploy the AI candidate revision",
             "Verify and promote the AI candidate revision",
             "Update and execute the migration job",
@@ -643,7 +596,11 @@ class DeploymentWorkflowContractTest(unittest.TestCase):
         mail = self.step("Update and activate the verified auth-mail worker")
         self.assertLess(mail.index('gcloud run jobs update "$AUTH_MAIL_JOB"'), mail.index("lifecycle.py deploy-complete"))
         self.assertEqual(3, self.workflow.count("continue-on-error:"))
-        for name in ordered_markers[5:]:
+        self.assertIn("run: python scripts/staging/lifecycle.py deploy-maintenance",
+                      self.step("Enable and verify browser maintenance"))
+        self.assertEqual(1, self.workflow.count("lifecycle.py deploy-complete"))
+        self.assertNotIn("terraform apply", self.workflow)
+        for name in ordered_markers[6:]:
             self.assertIn("set -euo pipefail", self.step(name))
             self.assertNotRegex(self.step(name), r"(?m)^        if:")
 

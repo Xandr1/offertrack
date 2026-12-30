@@ -134,6 +134,8 @@ resource "google_compute_url_map" "browser" {
           }
         }
       }
+      # Priority 1000 is operator-owned. Deploy reserves 1001 for temporary
+      # maintenance. Keep the entire map under Terraform drift detection.
       dynamic "route_rules" {
         for_each = var.auth_maintenance_enabled ? [true] : []
         content {
@@ -154,6 +156,44 @@ resource "google_compute_url_map" "browser" {
       }
     }
   }
+}
+
+resource "google_project_iam_custom_role" "deployment_edge" {
+  project     = var.project_id
+  role_id     = "offertrackStgDeploymentEdge"
+  title       = "OfferTrack staging deployment maintenance"
+  permissions = ["compute.urlMaps.get", "compute.urlMaps.update", "compute.backendServices.use"]
+}
+
+# PATCH must be able to reference each existing stable and candidate service.
+resource "google_project_iam_member" "deployment_edge" {
+  for_each = var.enable_cloud_run_runtime ? toset(concat(
+    ["urlMaps/offertrack-stg-browser"],
+    [for key in keys(local.browser_backends) : "backendServices/offertrack-stg-${key}"]
+  )) : toset([])
+
+  project = var.project_id
+  role    = "projects/${var.project_id}/roles/${google_project_iam_custom_role.deployment_edge.role_id}"
+  member  = "serviceAccount:${google_service_account.staging["deployer"].email}"
+  condition {
+    title      = "OnlyStagingBrowserResource"
+    expression = "resource.name == 'projects/${var.project_id}/global/${each.key}'"
+  }
+}
+
+# Global operations are separate resources with server-assigned names.
+resource "google_project_iam_custom_role" "deployment_edge_operation" {
+  project     = var.project_id
+  role_id     = "offertrackStgEdgeOperation"
+  title       = "OfferTrack staging URL map operation status"
+  permissions = ["compute.globalOperations.get"]
+}
+
+resource "google_project_iam_member" "deployment_edge_operation" {
+  count   = var.enable_cloud_run_runtime ? 1 : 0
+  project = var.project_id
+  role    = "projects/${var.project_id}/roles/${google_project_iam_custom_role.deployment_edge_operation.role_id}"
+  member  = "serviceAccount:${google_service_account.staging["deployer"].email}"
 }
 
 resource "google_compute_target_https_proxy" "browser" {

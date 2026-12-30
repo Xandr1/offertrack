@@ -1,7 +1,15 @@
 # Staging auth-security rollout
 
 This runbook applies only to `offertrack-staging` in `europe-central2`.
-The cutover requires a maintenance window and reauthentication. Follow
+Routine releases use [automated deployment maintenance](gcp-staging-infrastructure.md#deployment-workflow-and-rollback).
+Activate staging, deploy, confirm normal traffic, test and turn it OFF or let
+the lease expire. Deployment checks the sender release and Scheduler. Real
+inbox acceptance requires separate authorization.
+After a cancellation or an uncertain URL map update, follow
+[deployment window recovery](gcp-staging-infrastructure.md#recover-a-deployment-window)
+before activating staging or changing a manual window. OFF remains available.
+
+The security cutover below requires a **manual** window and reauthentication. Follow
 [ADR 0002](adr/0002-refresh-token-session-lifecycle.md) and
 [ADR 0003](adr/0003-same-site-browser-auth.md); do not restore stateless auth.
 
@@ -37,14 +45,16 @@ The cutover requires a maintenance window and reauthentication. Follow
 - Provision the shared HTTPS edge. Point both DNS A records at
   `browser_ipv4_address`, remove conflicting records, check CAA, and wait for
   the managed certificate covering both hosts to become ACTIVE.
-- Register `https://api.staging.<domain>/login/oauth2/code/google` on the Google
-  OAuth client and the Web origin where required. Keep the old callback only
-  until cutover verification completes.
+- Follow the [Google OAuth client procedure](gcp-staging-infrastructure.md#google-oauth-client)
+  for the exact Core callback. Keep the old callback only until cutover verification completes.
 - Verify pinned secrets, database roles, and the narrow Google-callback log
   exclusion for every relevant Cloud Run/LB log destination. Keep ordinary
   request logs and useful PostgreSQL error diagnostics.
 
 ## Maintenance-window sequence
+
+Use this sequence for a security cutover or any release that must stay closed
+after deployment. The automation verifies the operator's gates and leaves them in place.
 
 1. Notify staging users and use the [staging guard](gcp-staging-infrastructure.md#guarded-staging-applies)
    for a separate `auth_maintenance_enabled=true` apply before
@@ -170,10 +180,17 @@ token and IP quotas.
    with a new mail intent gets a separate bcrypt hash and a digest of the random
    browser proof. The user row, pending data and credential-free intent commit
    together. A failed commit returns a sanitized 503.
-2. **Check your email** and the email-only form at `/register?resend=1` use
+2. **Check your email**, the email-only form at `/register?resend=1` and the
+   unverified sign-in prompt use
    `POST /auth/email/verification/resend` with `{email}`. Missing and expired
    links offer this form. A successful request shows the same feedback for
-   every address. Only the matching unexpired registration cookie can associate
+   every address. The first resend is available immediately. Each successful
+   request starts a two-minute countdown for that address in the mounted form.
+   HTTP 429 follows `Retry-After`. Other failures allow immediate retry.
+   Returning to registration or submitting a fresh sign-in dismisses previous
+   resend messages and keeps the address's countdown.
+   Server quotas still apply across reloads, tabs and flows.
+   Only the matching unexpired registration cookie can associate
    a new mail intent with the pending password. Resending never extends the
    30-minute deadline or changes an already queued or in-flight intent.
    For a matching resend, the original shortcut stays active until SMTP
@@ -406,6 +423,10 @@ Preserve Google identities, cleared credentials, revoked sessions and
 consumed tokens during rollback.
 
 ## Staging recovery
+
+For an interrupted routine deployment follow [deployment window recovery](gcp-staging-infrastructure.md#recover-a-deployment-window).
+Only a fully successful redeployment reopens its own gates. For a manually
+controlled cutover, retain the window through the acceptance steps above.
 
 On failed rollout or acceptance, keep or restore maintenance. Preserve additive
 tables, consumed refresh tokens, session revocations, and cleared passwords.

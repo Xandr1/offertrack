@@ -1,7 +1,7 @@
 import re
 import unittest
 
-from test_staging_contracts import read, resource_block
+from contract_helpers import read, resource_block
 
 
 class AuthSecurityContractTest(unittest.TestCase):
@@ -11,7 +11,7 @@ class AuthSecurityContractTest(unittest.TestCase):
                            "AUTH_SESSION_INACTIVITY_TTL": "7d", "AUTH_SESSION_ABSOLUTE_TTL": "30d",
                            "AUTH_SESSION_MAX_ACTIVE": "10", "AUTH_COOKIE_DOMAIN": ""}.items():
             self.assertRegex(core, rf'{key}\s*=\s*"{value}"')
-        self.assertIn('${local.core_service_url}/login/oauth2/code/google', core)
+        self.assertRegex(core, r'GOOGLE_REDIRECT_URI\s*=\s*"\${local\.core_service_url}/login/oauth2/code/google"')
         for service in ("core", "web"):
             block = resource_block(core, "google_cloud_run_v2_service", service)
             self.assertRegex(block, r'default_uri_disabled\s*=\s*true')

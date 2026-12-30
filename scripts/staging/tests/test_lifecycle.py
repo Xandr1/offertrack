@@ -1,301 +1,22 @@
 from __future__ import annotations
 
-import ast
-import base64
 import contextlib
 import copy
 import io
 import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
-import textwrap
 import unittest
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import timedelta
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from staging_fixtures import Clock, DOMAIN, FakeHttp, LifecycleCase, NOW, OWNER, SENTINEL, state
 import cloud
 import lifecycle as lc
-from test_staging_contracts import read, resource_block
-
-NOW = datetime(2026, 11, 16, 12, tzinfo=UTC)
-OWNER = {"run_id": "123", "attempt": "1"}
-SENTINEL = "protected-test-credential-do-not-log"
-DOMAIN = "example.test"
+from maintenance import DEPLOYMENT_GATE
 
 
-class Clock:
-    seconds = 0
-
-    def monotonic(self):
-        return self.seconds
-
-    def pause(self, seconds):
-        self.seconds += seconds
-
-    def now(self):
-        return NOW + timedelta(seconds=self.seconds)
-
-
-def state(active=False):
-    return {"version": 1, "project": lc.PROJECT, "region": lc.REGION,
-            "state": "on" if active else "off", "phase": "ready", "lock": None,
-            "activated_at": lc.stamp(NOW) if active else None,
-            "expires_at": lc.stamp(NOW + timedelta(hours=8)) if active else None,
-            "updated_at": lc.stamp(NOW)}
-
-
-def service(name, active):
-    env = {"APP_CORE_URL": f"https://api.staging.{DOMAIN}", "APP_WEB_URL": f"https://staging.{DOMAIN}",
-           "CORS_ALLOWED_ORIGINS": f"https://staging.{DOMAIN}",
-           "GOOGLE_REDIRECT_URI": f"https://api.staging.{DOMAIN}/login/oauth2/code/google",
-           "AUTH_COOKIE_SAME_SITE": "Lax", "AUTH_COOKIE_DOMAIN": "", "AUTH_COOKIE_SECURE": "true",
-           "JWT_ACCESS_TOKEN_TTL": "15m", "AUTH_SESSION_INACTIVITY_TTL": "7d", "AUTH_SESSION_ABSOLUTE_TTL": "30d",
-           "AUTH_SESSION_MAX_ACTIVE": "10", "AI_SERVICE_AUTH_MODE": "google-id-token", "SPRING_FLYWAY_ENABLED": "false",
-           "RATE_LIMIT_FAIL_OPEN": "false", "SPRING_PROFILES_ACTIVE": "staging"}
-    entries = [{"name": key, "value": value} for key, value in env.items()]
-    entries.append({"name": "DEPENDENCY_HEALTH_KEY", "valueSource": {"secretKeyRef": {
-        "secret": "offertrack-stg-dependency-health-key", "version": "7"}}})
-    for key, value in {
-        "DATABASE_URL": "jdbc:postgresql://db.test/offertrack?sslmode=require", "DB_USER": "offertrack_app",
-        "MAIL_FROM": "test@example.test", "SMTP_HOST": "smtp.example.test", "SMTP_PORT": "587",
-        "SMTP_USERNAME": "test", "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT": "5000",
-        "SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE": "0",
-    }.items():
-        entries.append({"name": key, "value": value})
-    for key, secret in {"DB_PASSWORD": "db-app-password", "RATE_LIMIT_KEY_SECRET": "rate-limit-key-secret",
-                        "SMTP_PASSWORD": "smtp-password"}.items():
-        entries.append({"name": key, "valueSource": {"secretKeyRef": {
-            "secret": "offertrack-stg-" + secret, "version": "7"}}})
-    component = {"ai": "ai-service", "core": "core-api", "web": "web"}[name]
-    full_name = f"{lc.PARENT}/services/offertrack-stg-{name}"
-    return {"name": full_name, "etag": "etag", "generation": "1", "observedGeneration": "1",
-            "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
-            "template": {"serviceAccount": f"offertrack-stg-{name}@{lc.PROJECT}.iam.gserviceaccount.com",
-                         "timeout": "30s" if name == "web" else "60s",
-                         "scaling": {"maxInstanceCount": 2}, "vpcAccess": {"egress": "ALL_TRAFFIC" if name == "ai" else "PRIVATE_RANGES_ONLY"},
-                         "containers": [{"image": f"{lc.REGION}-docker.pkg.dev/{lc.PROJECT}/offertrack/{component}@sha256:" + "a" * 64,
-                                         "env": entries}]},
-            "ingress": "INGRESS_TRAFFIC_ALL" if name == "ai" else "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER",
-            "defaultUriDisabled": name != "ai", "invokerIamDisabled": name != "ai",
-            "scaling": {"scalingMode": "AUTOMATIC", **({} if active else {"scalingMode": "MANUAL", "manualInstanceCount": 0}),
-                        "minInstanceCount": 0, "maxInstanceCount": 2},
-            "latestCreatedRevision": full_name + f"/revisions/offertrack-stg-{name}-ready-1",
-            "latestReadyRevision": full_name + f"/revisions/offertrack-stg-{name}-ready-1",
-            "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
-            "trafficStatuses": [{"revision": full_name + f"/revisions/offertrack-stg-{name}-ready-1", "percent": 100}]}
-
-
-class FakeHttp(cloud.Http):
-    """GCP/GitHub HTTP boundary, with generation fencing and field-mask semantics."""
-    def __init__(self, active=False):
-        self.state, self.generation = state(active), 1
-        self.services = {name: service(name, active) for name in lc.SERVICES}
-        self.sql = {"name": lc.SQL, "project": lc.PROJECT, "region": lc.REGION, "databaseVersion": "POSTGRES_16",
-                    "state": "RUNNABLE", "settings": {"activationPolicy": "ALWAYS" if active else "NEVER", "settingsVersion": "1"}}
-        self.calls, self.executions = [], []
-        self.mail_executions = []
-        self.schedule = {"name": lc.SCHEDULE_NAME, "state": "PAUSED", "schedule": "* * * * *",
-                         "timeZone": "Etc/UTC", "attemptDeadline": "30s",
-                         "retryConfig": {"retryCount": 0, "maxRetryDuration": "0s"},
-                         "httpTarget": {"uri": lc.MAIL_URL + ":run", "httpMethod": "POST", "body": "e30=",
-                                        "oauthToken": {"serviceAccountEmail": lc.MAIL_INVOKER,
-                                                       "scope": "https://www.googleapis.com/auth/cloud-platform"}}}
-        core = self.services["core"]["template"]["containers"][0]
-        shared = {"APP_WEB_URL", "DATABASE_URL", "DB_USER", "MAIL_FROM", "SMTP_HOST", "SMTP_PORT",
-                  "SMTP_USERNAME", "SPRING_FLYWAY_ENABLED", "SPRING_PROFILES_ACTIVE",
-                  "RATE_LIMIT_FAIL_OPEN", "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT",
-                  "SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE", "RATE_LIMIT_KEY_SECRET", "DB_PASSWORD", "SMTP_PASSWORD"}
-        env = [copy.deepcopy(entry) for entry in core["env"] if entry["name"] in shared]
-        env.extend({"name": key, "value": value} for key, value in {
-            "OFFERTRACK_RUN_MODE": "auth-mail", "SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE": "2",
-            "MAIL_SMTP_STARTTLS_ENABLE": "true", "MAIL_SMTP_STARTTLS_REQUIRED": "true",
-            "MAIL_SMTP_CHECK_SERVER_IDENTITY": "true",
-        }.items())
-        self.mail_job = {"name": lc.SCHEDULE_NAME, "uid": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
-                         "generation": "1", "observedGeneration": "1",
-                         "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
-                         "template": {"taskCount": 1, "parallelism": 1, "template": {
-                             "serviceAccount": f"offertrack-stg-auth-mail@{lc.PROJECT}.iam.gserviceaccount.com",
-                             "timeout": "110s", "vpcAccess": {"egress": "PRIVATE_RANGES_ONLY"},
-                             "containers": [{"image": core["image"], "env": env}]}}}
-        self.migration_job = {"name": f"{lc.PARENT}/jobs/{lc.JOB}",
-                              "generation": "1", "observedGeneration": "1",
-                              "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
-                              "template": {"template": {"containers": [{"image": core["image"]}]}},
-                              "latestCreatedExecution": {"completionStatus": "EXECUTION_SUCCEEDED",
-                                                         "name": f"{lc.PARENT}/jobs/{lc.JOB}/executions/latest",
-                                                         "completionTime": lc.stamp(NOW)}}
-        self.failure = None
-        self.operation_error = False
-        self.pending_operations = 0
-        self.active_owner = False
-        self.conflict = False
-        self.maintenance = True
-        self.busy = 0
-        self.stale_tags = False
-        self.return_cleared_count = False
-        self.run_patch_pending = False
-        self.run_patch_failed = False
-        self.operations = {}
-        self.sql_polls = 0
-
-    def request(self, method, url, *, token=None, body=None, headers=None, json_response=True):
-        self.calls.append((method, url, copy.deepcopy(body)))
-        if self.failure and method == self.failure[0] and self.failure[1] in url:
-            raise cloud.ApiFailure(self.failure[2] if len(self.failure) == 3 else 503)
-        parts = urlsplit(url)
-        query = parse_qs(parts.query)
-        if parts.netloc == "storage.googleapis.com":
-            if method == "GET":
-                if self.state is None:
-                    raise cloud.ApiFailure(404)
-                if query.get("alt") == ["media"]:
-                    assert query["generation"] == [str(self.generation)]
-                    return copy.deepcopy(self.state)
-                return {"generation": str(self.generation)}
-            assert method == "POST"
-            expected = 0 if self.state is None else self.generation
-            if self.conflict or query["ifGenerationMatch"] != [str(expected)]:
-                raise cloud.ApiFailure(412)
-            self.state = copy.deepcopy(body)
-            self.generation += 1
-            return {"generation": str(self.generation)}
-        if parts.netloc == "api.github.com":
-            return {"id": int(self.state["lock"]["run_id"]), "run_attempt": int(self.state["lock"]["attempt"]),
-                    "repository": {"full_name": lc.REPO}, "status": "in_progress" if self.active_owner else "completed"}
-        if parts.netloc == "cloudresourcemanager.googleapis.com":
-            return {"projectId": lc.PROJECT, "projectNumber": lc.NUMBER, "lifecycleState": "ACTIVE"}
-        if parts.netloc == "sqladmin.googleapis.com":
-            if "/operations/" in parts.path:
-                if self.sql_polls:
-                    self.sql_polls -= 1
-                    return {"status": "RUNNING"}
-                return {"status": "DONE", **({"error": {"errors": [{"message": SENTINEL}]}} if self.operation_error else {})}
-            if parts.path.endswith("/operations"):
-                pending = self.pending_operations > 0
-                self.pending_operations -= 1
-                return {"items": [{"status": "RUNNING" if pending else "DONE"}]}
-            if method == "PATCH":
-                assert set(body) == {"settings"}
-                assert set(body["settings"]) == {"activationPolicy", "settingsVersion"}
-                if not self.operation_error:
-                    self.sql["settings"].update(body["settings"])
-                return {"name": "sql-operation-1"}
-            return copy.deepcopy(self.sql)
-        if parts.netloc == "run.googleapis.com":
-            if "/operations/" in parts.path:
-                assert method == "GET"
-                return copy.deepcopy(self.operations[parts.path.removeprefix("/v2/")])
-            if parts.path.endswith("/executions"):
-                if lc.MAIL_JOB not in parts.path:
-                    return {"executions": copy.deepcopy(self.executions)}
-                start = int(query.get("pageToken", ["0"])[0])
-                end = start + int(query.get("pageSize", ["100"])[0])
-                return {"executions": copy.deepcopy(self.mail_executions[start:end]),
-                        **({"nextPageToken": str(end)} if end < len(self.mail_executions) else {})}
-            if "/jobs/" in parts.path:
-                return copy.deepcopy(self.mail_job if lc.MAIL_JOB in parts.path else self.migration_job)
-            name = parts.path.split("/services/offertrack-stg-")[1].split("/")[0]
-            value = self.services[name]
-            if "/revisions/" in parts.path:
-                return {"name": parts.path.removeprefix("/v2/"),
-                        "conditions": [{"type": "Ready", "state": "CONDITION_SUCCEEDED"}],
-                        "containers": copy.deepcopy(value["template"]["containers"]),
-                        "timeout": value["template"]["timeout"],
-                        "vpcAccess": copy.deepcopy(value["template"]["vpcAccess"])}
-            if method == "PATCH":
-                expected_keys = {"name", "etag", "scaling"} | ({"traffic"} if "traffic" in body else set())
-                expected_mask = "scaling.scalingMode,scaling.manualInstanceCount" + (",traffic" if "traffic" in body else "")
-                if (set(body) != expected_keys or body.get("name") != value["name"]
-                        or query != {"updateMask": [expected_mask]}):
-                    raise cloud.ApiFailure(400)
-                if body.get("etag") != value["etag"]:
-                    raise cloud.ApiFailure(412)
-                scaling = body["scaling"]
-                if (set(scaling) != {"scalingMode", "manualInstanceCount"}
-                        or not ((scaling["scalingMode"] == "AUTOMATIC" and scaling["manualInstanceCount"] is None)
-                                or (scaling["scalingMode"] == "MANUAL" and type(scaling["manualInstanceCount"]) is int
-                                    and scaling["manualInstanceCount"] == 0))):
-                    raise cloud.ApiFailure(400)
-                operation = f"{lc.PARENT}/operations/run-operation-{len(self.operations) + 1}"
-                self.operations[operation] = {"name": operation, "done": True}
-                if self.run_patch_failed:
-                    self.operations[operation]["error"] = {"code": 9, "message": SENTINEL}
-                value["generation"] = value["observedGeneration"] = str(int(value["generation"]) + 1)
-                value["scaling"].update(body["scaling"])
-                if scaling["scalingMode"] == "AUTOMATIC" and not self.return_cleared_count:
-                    value["scaling"].pop("manualInstanceCount", None)
-                if self.run_patch_pending:
-                    value["reconciling"] = True
-                if "traffic" in body:
-                    value["traffic"] = copy.deepcopy(body["traffic"])
-                    if not self.stale_tags:
-                        value["trafficStatuses"] = [dict(revision=item["revision"], percent=item["percent"])
-                                                    for item in value["trafficStatuses"] if item.get("percent", 0)]
-                return {"name": operation}
-            if self.busy > 0:
-                self.busy -= 1
-                return dict(copy.deepcopy(value), reconciling=True)
-            return copy.deepcopy(value)
-        if parts.netloc == "cloudscheduler.googleapis.com":
-            if method == "POST":
-                assert body is None and parts.path.endswith((":pause", ":resume"))
-                self.schedule["state"] = "PAUSED" if parts.path.endswith(":pause") else "ENABLED"
-            return copy.deepcopy(self.schedule)
-        if parts.netloc == "secretmanager.googleapis.com":
-            return {"payload": {"data": base64.b64encode(SENTINEL.encode()).decode()}}
-        if parts.netloc == "compute.googleapis.com":
-            return {"name": "offertrack-stg-browser",
-                    "hostRules": [{"pathMatcher": "core", "hosts": [f"api.staging.{DOMAIN}"]},
-                                  {"pathMatcher": "web", "hosts": [f"staging.{DOMAIN}"]}],
-                    "pathMatchers": [
-                {"name": name, "routeRules": [{"priority": 1000, "matchRules": [{"prefixMatch": "/"}],
-                                               "routeAction": {"faultInjectionPolicy": {
-                    "abort": {"httpStatus": 503, "percentage": 100}}}}] if self.maintenance else []}
-                for name in ("core", "web")]}
-        if parts.path == "/actuator/health/dependencies":
-            assert headers == {"X-Dependency-Health-Key": SENTINEL}
-        return {"status": "ok" if parts.path == "/health" else "UP"}
-
-    def resource_writes(self):
-        return [(m, u, b) for m, u, b in self.calls if m == "PATCH"]
-
-    def lock_writes(self):
-        return [body["lock"] for method, url, body in self.calls
-                if method == "POST" and urlsplit(url).netloc == "storage.googleapis.com"]
-
-    def release_marker(self):
-        return {"core": self.services["core"]["latestReadyRevision"].rsplit("/", 1)[-1],
-                "job_generation": self.mail_job["generation"], "job_uid": self.mail_job["uid"]}
-
-    def release_expected(self):
-        core = self.services["core"]
-        return {"CORE_REVISION": core["latestReadyRevision"].rsplit("/", 1)[-1],
-                "CORE_IMAGE": core["template"]["containers"][0]["image"]}
-
-
-class LifecycleTest(unittest.TestCase):
-    def setUp(self):
-        self.env = patch.dict(os.environ, {"GITHUB_TOKEN": SENTINEL, "AI_ID_TOKEN": SENTINEL})
-        self.env.start()
-        self.addCleanup(self.env.stop)
-        self.output = io.StringIO()
-        self.capture = contextlib.redirect_stdout(self.output)
-        self.capture.__enter__()
-        self.addCleanup(self.capture.__exit__, None, None, None)
-        self.clock = Clock()
-
-    def controller(self, http, owner=OWNER):
-        return lc.Lifecycle(http, SENTINEL, DOMAIN, owner, now=self.clock.now,
-                            monotonic=self.clock.monotonic, pause=self.clock.pause)
-
+class LifecycleTest(LifecycleCase):
     def test_expired_activation_stuck_core_still_pauses_mail_and_stops_web_and_ai(self):
         http = FakeHttp(True)
         http.state.update(state="activating", phase="enable-core")
@@ -500,6 +221,18 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(2, http.services[name]["scaling"]["maxInstanceCount"])
         self.assertIn("operator action required", self.output.getvalue())
         self.assertNotIn(SENTINEL, self.output.getvalue())
+
+    def test_on_preserves_deployment_maintenance_and_points_to_redeploy(self):
+        http = FakeHttp()
+        for matcher in http.edge["pathMatchers"]:
+            matcher["routeRules"][-1]["priority"] = DEPLOYMENT_GATE
+        before = copy.deepcopy(http.edge)
+        code, summary, _ = self.run_controller("on", self.controller(http))
+        self.assertEqual(0, code)
+        self.assertEqual(before, http.edge)
+        self.assertIn("Observed maintenance: enabled (deployment)", summary)
+        self.assertIn("Deploy staging", self.output.getvalue())
+        self.assertNotIn("Terraform", self.output.getvalue())
 
     def test_legacy_adoption_under_maintenance_does_not_infer_mail_readiness(self):
         http = FakeHttp()
@@ -753,6 +486,7 @@ class LifecycleTest(unittest.TestCase):
                 code, _, error = self.run_controller("deploy-acquire", self.controller(http))
                 self.assertEqual(0, code, error)
                 if failure != "preparation":
+                    self.assertEqual(0, self.run_controller("deploy-maintenance", self.controller(http))[0])
                     if failure == "drain":
                         http.failure = ("GET", lc.MAIL_JOB + "/executions", 403)
                     code, _, error = self.run_controller("deploy-check", self.controller(http))
@@ -774,6 +508,8 @@ class LifecycleTest(unittest.TestCase):
                 deployment = self.controller(http)
                 deployment.acquire("deploy")
                 if scenario != "missing fence":
+                    deployment.phase_start("deploy")
+                    deployment.deploy_maintenance()
                     deployment.deploy_check()
                 if scenario == "migration failed":
                     http.migration_job["latestCreatedExecution"]["completionStatus"] = "EXECUTION_FAILED"
@@ -807,6 +543,8 @@ class LifecycleTest(unittest.TestCase):
                 http = FakeHttp(True)
                 deployment = self.controller(http)
                 deployment.acquire("deploy")
+                deployment.phase_start("deploy")
+                deployment.deploy_maintenance()
                 deployment.deploy_check()
                 original = http.request
 
@@ -1038,6 +776,8 @@ class LifecycleTest(unittest.TestCase):
                 start = self.clock.seconds
                 with self.subTest(scenario=scenario, enabled=enabled), self.assertRaises(lc.Failure):
                     self.controller(http).scale("core", enabled)
+                if scenario == "rejected":
+                    self.assertEqual("PATCH", http.calls[-1][0])
                 self.assertLessEqual(self.clock.seconds - start, 300)
 
     def test_explicit_renewal_replaces_expiration_and_expiry_check_rereads_it(self):
@@ -1068,17 +808,6 @@ class LifecycleTest(unittest.TestCase):
         self.controller(http).execute("on", hours=2, renew=True)
         self.assertEqual("on", http.state["state"])
 
-    def test_missing_malformed_inconsistent_and_overlong_leases_fail_closed(self):
-        for invalid in (None, {}, dict(state(True), expires_at="nonsense"),
-                        dict(state(True), expires_at=None), dict(state(True), expires_at=lc.stamp(NOW + timedelta(hours=21))),
-                        dict(state(False), expires_at=lc.stamp(NOW))):
-            with self.subTest(invalid=invalid):
-                http = FakeHttp()
-                http.state = invalid
-                with self.assertRaises(lc.Failure):
-                    self.controller(http).execute("expire")
-                self.assertEqual([], http.resource_writes())
-
     def test_duration_bounds_and_off_only_bootstrap(self):
         for hours in (0, -1, 21, 1.5):
             with self.assertRaises(lc.Failure):
@@ -1089,27 +818,6 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual("off", http.state["state"])
         with self.assertRaises(lc.Failure):
             self.controller(FakeHttp()).execute("on", initialize=True)
-
-    def test_active_lock_and_conflicting_generation_prevent_cloud_writes(self):
-        for conflict in (False, True):
-            http = FakeHttp(True)
-            if conflict:
-                http.conflict = True
-            else:
-                http.state["lock"] = {"run_id": "99", "attempt": "2", "operation": "deploy"}
-                http.active_owner = True
-            with self.assertRaises(lc.Failure):
-                self.controller(http).execute("off")
-            self.assertEqual([], http.resource_writes())
-
-    def test_interrupted_attempt_recovers_only_after_terminal_owner_confirmation(self):
-        http = FakeHttp(True)
-        http.state.update(state="stopping", phase="disable-core", lock={"run_id": "99", "attempt": "2", "operation": "off"})
-        http.services["web"]["scaling"]["scalingMode"] = "MANUAL"
-        self.controller(http).execute("expire")
-        self.assertEqual("off", http.state["state"])
-        self.assertIsNone(http.state["lock"])
-        self.assertTrue(any("/runs/99/attempts/2" in url for _, url, _ in http.calls))
 
     def test_partial_sql_startup_failure_keeps_lease_and_services_disabled_then_recovers(self):
         http = FakeHttp()
@@ -1226,14 +934,6 @@ class LifecycleTest(unittest.TestCase):
             self.controller(http).execute("expire")
         self.assertTrue(all(method == "GET" for method, _, _ in http.calls))
 
-    def test_future_activation_or_update_metadata_is_inconsistent(self):
-        for key in ("activated_at", "updated_at"):
-            http = FakeHttp(True)
-            http.state[key] = lc.stamp(NOW + timedelta(hours=1))
-            with self.assertRaisesRegex(lc.Failure, "future"):
-                self.controller(http).execute("expire")
-            self.assertEqual([], http.resource_writes())
-
     def test_drain_waits_without_polling_and_rechecks_before_sql_stop(self):
         for fault in ("generation", "enabled", "none"):
             with self.subTest(fault=fault):
@@ -1336,24 +1036,6 @@ class LifecycleTest(unittest.TestCase):
                 self.assertEqual("off", self.controller(http).execute("off"))
 
 
-    def run_controller(self, operation, controller, *, arguments=(), broken_summary=False):
-        output = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "summary.md"
-            if broken_summary:
-                path.mkdir()
-            with patch.dict(os.environ, {"GITHUB_REPOSITORY": lc.REPO, "GITHUB_REF": "refs/heads/main",
-                                         "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
-                                         "GITHUB_STEP_SUMMARY": str(path)}), \
-                    patch("sys.argv", ["lifecycle.py", operation, *arguments]), patch("lifecycle.Lifecycle", return_value=controller), \
-                    patch("lifecycle.Http"), patch("lifecycle.access_token", return_value=SENTINEL), \
-                    contextlib.redirect_stderr(output):
-                result = lc.main()
-            summary = path.read_text(encoding="utf-8") if path.is_file() else ""
-        for value in (SENTINEL, DOMAIN, lc.PROJECT, "https://", "activated_at", "run_id"):
-            self.assertNotIn(value, summary)
-        return result, summary, output.getvalue()
-
     def test_on_summary_requires_successful_health_and_reports_observed_maintenance(self):
         for maintenance in (True, False):
             with self.subTest(maintenance=maintenance):
@@ -1435,68 +1117,6 @@ class LifecycleTest(unittest.TestCase):
                         self.assertNotIn("ON verified", summary)
                         self.assertNotIn("lease unexpired", self.output.getvalue())
                         self.assertNotIn("state=on", self.output.getvalue())
-
-    def test_failed_renewal_write_cannot_be_replayed_by_unlock(self):
-        for committed in (False, True):
-            with self.subTest(committed=committed):
-                self.clock = Clock()
-                self.clock.pause(60)
-                http = FakeHttp(True)
-                original_expiry = http.state["expires_at"]
-                attempted_expiry = lc.stamp(self.clock.now() + timedelta(hours=15))
-                controller = self.controller(http)
-                request = http.request
-                attempted_generation = None
-
-                def failed_renewal(method, url, *, body=None, **kwargs):
-                    nonlocal attempted_generation
-                    if (method == "POST" and urlsplit(url).netloc == "storage.googleapis.com"
-                            and body["state"] == "activating" and attempted_generation is None):
-                        attempted_generation = http.generation
-                        self.clock.pause(1)
-                        if committed:
-                            request(method, url, body=body, **kwargs)
-                        raise cloud.ApiFailure(503)
-                    return request(method, url, body=body, **kwargs)
-
-                with patch.object(http, "request", side_effect=failed_renewal), \
-                        patch.object(controller, "release", wraps=controller.release) as release:
-                    code, summary, stderr = self.run_controller("on", controller, arguments=("--hours", "15", "--renew"))
-                release.assert_called_once_with()
-                self.assertEqual(1, code)
-                self.assertIn("Failure phase: lease", summary)
-                self.assertIn("failed phase=lease", stderr)
-                self.assertIn("HTTP 503", stderr)
-                self.assertNotIn(SENTINEL, stderr)
-                self.assertNotIn("ON verified", summary)
-                self.assertEqual([], http.resource_writes())
-                self.assertEqual(1, http.lock_writes().count(None))
-                self.assertIsNotNone(attempted_generation)
-                method, url, payload = http.calls[-1]
-                self.assertEqual("POST", method)
-                self.assertEqual([str(attempted_generation)], parse_qs(urlsplit(url).query)["ifGenerationMatch"])
-                self.assertEqual(("on", "lease", None, original_expiry, lc.stamp(self.clock.now())),
-                                 (payload["state"], payload["phase"], payload["lock"], payload["expires_at"], payload["updated_at"]))
-                self.assertEqual("on", controller.state["state"])
-                self.assertEqual(original_expiry, controller.verified_expiry)
-                self.assertEqual(original_expiry, controller.state["expires_at"])
-                self.assertIn(f"Last confirmed lease expiry (UTC): {original_expiry}", summary)
-                self.assertNotIn(attempted_expiry, summary + stderr)
-                self.assertEqual(attempted_generation + 1, http.generation)
-                if committed:
-                    self.assertEqual(str(attempted_generation), controller.generation)
-                    self.assertEqual("activating", http.state["state"])
-                    self.assertEqual(attempted_expiry, http.state["expires_at"])
-                    self.assertEqual(dict(OWNER, operation="on"), http.state["lock"])
-                    self.assertIn(lc.LOCK_RELEASE_WARNING, summary)
-                    self.assertIn("warning: " + lc.LOCK_RELEASE_WARNING, stderr)
-                else:
-                    self.assertEqual(str(http.generation), controller.generation)
-                    self.assertEqual("on", http.state["state"])
-                    self.assertEqual(original_expiry, http.state["expires_at"])
-                    self.assertEqual(lc.stamp(NOW), http.state["activated_at"])
-                    self.assertIsNone(http.state["lock"])
-                    self.assertNotIn(lc.LOCK_RELEASE_WARNING, summary + stderr)
 
     def test_expiry_during_reconciliation_uses_off_under_the_same_lock(self):
         for scenario in ("preflight", "runtime verification", "exact deadline", "still valid"):
@@ -1592,42 +1212,6 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("Unexpired lease verified", summary)
         self.assertIn(expiry, summary)
 
-    def test_lock_release_preserves_primary_failure_and_interruption(self):
-        for scenario, operation_error, release_error, expected_code, phase in (
-            ("success", None, None, 0, None),
-            ("health only", cloud.ApiFailure(503), None, 1, "health"),
-            ("release only", None, RuntimeError(SENTINEL), 1, "release-lock"),
-            ("both", cloud.ApiFailure(503), RuntimeError(SENTINEL), 1, "health"),
-            ("interrupted and release failed", KeyboardInterrupt(SENTINEL), RuntimeError(SENTINEL), 130, "health"),
-        ):
-            with self.subTest(scenario=scenario):
-                http = FakeHttp()
-                controller = self.controller(http)
-                self.output.seek(0)
-                self.output.truncate()
-                with patch.object(controller, "health", wraps=controller.health, side_effect=operation_error), \
-                        patch.object(controller, "release", wraps=controller.release, side_effect=release_error) as release:
-                    code, summary, stderr = self.run_controller("on", controller)
-                self.assertEqual(expected_code, code)
-                release.assert_called_once_with()
-                self.assertEqual(release_error is None, http.state["lock"] is None)
-                if phase:
-                    self.assertIn(f"Failure phase: {phase}", summary)
-                    self.assertIn(f"phase={phase}", stderr)
-                    self.assertNotIn("ON verified", summary)
-                    self.assertNotIn("state=on", self.output.getvalue())
-                else:
-                    self.assertIn("ON verified", summary)
-                both_failed = operation_error is not None and release_error is not None
-                self.assertEqual(both_failed, "- Warning: " + lc.LOCK_RELEASE_WARNING in summary)
-                self.assertEqual(both_failed, "warning: " + lc.LOCK_RELEASE_WARNING in stderr)
-                if isinstance(operation_error, cloud.ApiFailure):
-                    self.assertIn("HTTP 503", stderr)
-                elif isinstance(operation_error, KeyboardInterrupt):
-                    self.assertIn("interrupted phase=health", stderr)
-                self.assertNotIn(SENTINEL, stderr)
-                self.assertNotIn("Traceback", stderr)
-
     def test_unwritable_summary_preserves_primary_error_and_release_warning(self):
         controller = self.controller(FakeHttp())
         with patch.object(controller, "health", side_effect=KeyboardInterrupt(SENTINEL)), \
@@ -1694,228 +1278,3 @@ class TransportTest(unittest.TestCase):
         self.assertIn("failed phase=sql-start", output.getvalue())
         self.assertNotIn("Traceback", output.getvalue())
         self.assertNotIn(SENTINEL, output.getvalue())
-
-
-class LifecycleContractTest(unittest.TestCase):
-    def job(self, workflow, name):
-        match = re.search(rf"(?ms)^  {name}:\n.*?(?=^  [a-zA-Z_][a-zA-Z0-9_-]*:|\Z)", workflow.split("\njobs:\n", 1)[1])
-        self.assertIsNotNone(match, f"Missing workflow job: {name}")
-        return match.group()
-
-    def test_terraform_ignores_only_lifecycle_fields_and_deployment_metadata(self):
-        sql = read("infra/terraform/staging/cloud-sql.tf")
-        self.assertIn('activation_policy           = "NEVER"', sql)
-        self.assertIn("ignore_changes = [settings[0].disk_size, settings[0].activation_policy]", sql)
-        run = read("infra/terraform/staging/cloud-run.tf")
-        for name in lc.SERVICES:
-            block = resource_block(run, "google_cloud_run_v2_service", name)
-            self.assertIn('scaling_mode          = "MANUAL"', block)
-            self.assertIn("manual_instance_count = 0", block)
-            # Only revision limits are configured. Explicit service limits
-            # would need a separate policy for switching scaling modes.
-            service_scaling = re.search(r"(?ms)^  scaling \{(.*?)^  \}", block)
-            self.assertIsNotNone(service_scaling)
-            self.assertNotRegex(service_scaling.group(1), r"\b(?:min|max)_instance_count\s*=")
-            self.assertIn("ignore_changes = [client, client_version, scaling[0].scaling_mode, "
-                          "scaling[0].manual_instance_count, template[0].containers[0].image, traffic]", block)
-            self.assertIn(f'lookup(var.unchanged_service_revisions, "{name}", null)', block)
-            self.assertNotIn("ignore_changes = all", block)
-            self.assertIn("deletion_protection", block)
-        migrate = resource_block(run, "google_cloud_run_v2_job", "migrate")
-        self.assertIn("ignore_changes = [client, client_version, template[0].template[0].containers[0].image]", migrate)
-
-    def test_minimal_iam_and_dedicated_private_state_bucket(self):
-        terraform = read("infra/terraform/staging/lifecycle.tf")
-        bucket = resource_block(terraform, "google_storage_bucket", "lifecycle")
-        self.assertIn('"offertrack-staging-lifecycle-${var.project_number}"', bucket)
-        self.assertIn('public_access_prevention    = "enforced"', bucket)
-        self.assertIn("uniform_bucket_level_access = true", bucket)
-        self.assertIn("prevent_destroy = true", bucket)
-        self.assertIn("force_destroy               = false", bucket)
-        for forbidden in ('"roles/run.admin"', '"roles/cloudsql.admin"', '"roles/editor"', '"roles/owner"', '"run.jobs.run"', '"run.services.delete"'):
-            self.assertNotIn(forbidden, terraform)
-        for required in ("cloudsql.instances.get", "cloudsql.instances.update", "run.services.get", "run.services.update",
-                         "run.executions.list", "storage.objects.get", "ifGenerationMatch"):
-            self.assertIn(required, terraform + read("scripts/staging/lifecycle.py"))
-        self.assertIn("/objects/lifecycle.json'", terraform)
-        self.assertIn('assertion.workflow_ref == "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main"', terraform)
-        self.assertIn('assertion.sub == "repo:Xandr1/offertrack:ref:refs/heads/main"', terraform)
-
-    def test_lifecycle_act_as_is_limited_to_enabled_cloud_run_service_identities(self):
-        terraform = read("infra/terraform/staging/lifecycle.tf")
-        grant = resource_block(terraform, "google_service_account_iam_member", "lifecycle_runtime_user")
-        targets = re.search(
-            r"(?m)^  for_each\s*=\s*var\.enable_cloud_run_runtime \? toset\((\[.*\])\) : toset\(\[\]\)$",
-            grant,
-        )
-        self.assertIsNotNone(targets)
-        self.assertCountEqual(["ai", "core", "web"], ast.literal_eval(targets.group(1)))
-        self.assertIn("service_account_id = google_service_account.staging[each.key].name", grant)
-        self.assertIn('role               = "roles/iam.serviceAccountUser"', grant)
-        self.assertIn('member             = "serviceAccount:${google_service_account.staging["lifecycle"].email}"', grant)
-        self.assertEqual(1, terraform.count('"roles/iam.serviceAccountUser"'))
-        self.assertNotIn('"roles/iam.serviceAccountTokenCreator"', terraform)
-
-    def test_bucket_bootstrap_grants_are_available_before_creation_without_storage_admin(self):
-        terraform = read("infra/terraform/staging/lifecycle.tf")
-        creation = resource_block(terraform, "google_project_iam_custom_role", "lifecycle_bucket_create")
-        management = resource_block(terraform, "google_project_iam_custom_role", "lifecycle_bucket_manage")
-        self.assertEqual({"storage.buckets.create"}, set(re.findall(r'"(storage\.[^"]+)"', creation)))
-        self.assertEqual({"storage.buckets.get", "storage.buckets.update", "storage.buckets.getIamPolicy", "storage.buckets.setIamPolicy"},
-                         set(re.findall(r'"(storage\.[^"]+)"', management)))
-        binding = resource_block(terraform, "google_project_iam_member", "infra_lifecycle_bucket_manage")
-        self.assertIn('google_service_account.staging["infra"].email', binding)
-        self.assertIn("google_project_iam_custom_role.lifecycle_bucket_manage.name", binding)
-        self.assertIn("resource.name == 'projects/_/buckets/offertrack-staging-lifecycle-${var.project_number}'", binding)
-        self.assertIn("resource.type == 'storage.googleapis.com/Bucket'", binding)
-        self.assertNotIn("google_storage_bucket.lifecycle", binding, "Pre-bucket binding must not depend on the bucket")
-        self.assertNotIn("startsWith", binding)
-        self.assertNotIn('staging["lifecycle"]', binding)
-        self.assertNotIn('staging["deployer"]', binding)
-        bucket = resource_block(terraform, "google_storage_bucket", "lifecycle")
-        for dependency in ("google_project_iam_member.infra_lifecycle_bucket_create", "google_project_iam_member.infra_lifecycle_bucket_manage",
-                           'google_project_service.required["storage.googleapis.com"]'):
-            self.assertIn(dependency, bucket)
-        self.assertIn("retention_duration_seconds = 604800", bucket)
-        self.assertNotIn('"roles/storage.admin"', terraform)
-        self.assertNotIn('resource "google_storage_bucket_iam_member" "infra_lifecycle_bucket"', terraform)
-        state_role = resource_block(terraform, "google_project_iam_custom_role", "lifecycle_state")
-        self.assertEqual({"storage.objects.get", "storage.objects.create", "storage.objects.delete"},
-                         set(re.findall(r'"(storage\.[^"]+)"', state_role)))
-        objects = resource_block(terraform, "google_storage_bucket_iam_member", "lifecycle_state")
-        self.assertIn('for_each = toset(["lifecycle", "deployer", "infra"])', objects)
-        self.assertIn("/objects/lifecycle.json'", objects)
-        runbook = read("docs/gcp-staging-infrastructure.md")
-        for prerequisite in ("-target=google_project_iam_member.infra_lifecycle_bucket_create",
-                             "-target=google_project_iam_member.infra_lifecycle_bucket_manage",
-                             "IAM propagation", "bootstrap operator"):
-            self.assertIn(prerequisite, runbook)
-
-    def test_scheduled_expiration_and_approval_waits_cannot_hold_the_operation_group(self):
-        workflow = read(".github/workflows/staging-lifecycle.yml")
-        deploy = read(".github/workflows/deploy-staging.yml")
-        for source, worker in ((workflow, "lifecycle"), (deploy, "deploy")):
-            self.assertNotRegex(source.split("\njobs:\n", 1)[0], r"(?m)^concurrency:")
-            gate = self.job(source, "authorize")
-            self.assertIn("environment: staging", gate)
-            self.assertIn("permissions: {}", gate)
-            self.assertNotIn("id-token: write", gate)
-            self.assertNotIn("concurrency:", gate)
-            self.assertNotIn("google-github-actions/auth", gate)
-            work = self.job(source, worker)
-            self.assertIn("needs: authorize", work)
-            self.assertNotIn("always()", work.split("    steps:", 1)[0])
-            self.assertNotRegex(work, r"(?m)^    environment:")
-            self.assertIn("      group: staging-operations\n      cancel-in-progress: false", work)
-            self.assertIn("github.ref == 'refs/heads/main'", work)
-        expiration = self.job(workflow, "expire")
-        self.assertNotRegex(expiration, r"(?m)^    (?:environment|needs):")
-        self.assertIn("github.event_name == 'schedule'", expiration)
-        self.assertIn("github.ref == 'refs/heads/main'", expiration)
-        self.assertIn("STAGING_LIFECYCLE_ENABLED == 'true'", expiration)
-        self.assertIn("      group: staging-operations\n      cancel-in-progress: false", expiration)
-        self.assertIn("run: python scripts/staging/lifecycle.py expire", expiration)
-        self.assertNotIn("inputs.", expiration)
-        self.assertNotIn("--renew", expiration)
-        self.assertIn("github.event_name == 'workflow_dispatch'", self.job(workflow, "authorize"))
-        self.assertIn("github.event_name == 'workflow_dispatch'", self.job(workflow, "lifecycle"))
-        self.assertIn("needs: validate", self.job(workflow, "authorize"))
-        self.assertIn('cron: "13,43 * * * *"', workflow)
-        self.assertNotIn("STAGING_DEPLOY_ENABLED", workflow)
-        for worker in ("lifecycle", "expire"):
-            job = self.job(workflow, worker)
-            self.assertIn("id: reconcile", job)
-            self.assertIn("if: always() && steps.reconcile.outcome == 'skipped'", job)
-            self.assertIn("Outcome: skipped before reconciliation", job)
-
-    def test_manual_validation_uses_inputs_as_data_without_credentials_or_shared_concurrency(self):
-        validation = self.job(read(".github/workflows/staging-lifecycle.yml"), "validate")
-        self.assertIn("if: github.event_name == 'workflow_dispatch'", validation)
-        self.assertIn("permissions: {}", validation)
-        for forbidden in ("environment:", "concurrency:", "needs:", "uses:", "secrets.", "id-token:", "github.token"):
-            self.assertNotIn(forbidden, validation)
-        script = textwrap.dedent(validation.split("run: |\n", 1)[1])
-        self.assertNotIn("${{", script)
-        bash = shutil.which("bash")
-        self.assertIsNotNone(bash, "Bash is required to exercise the manual validation step")
-        valid = {"GITHUB_REF": "refs/heads/main", "LIFECYCLE_ENABLED": "true", "STAGING_BASE_DOMAIN": DOMAIN,
-                 "OPERATION": "on", "HOURS": "8", "RENEW": "false", "INITIALIZE": "false",
-                 "STAGING_DEPLOY_ENABLED": "false"}
-        cases = (
-            ({}, ""),
-            ({"HOURS": "1", "RENEW": "true"}, ""),
-            ({"HOURS": "20"}, ""),
-            ({"OPERATION": "off", "INITIALIZE": "true"}, ""),
-            ({"GITHUB_REF": f"refs/heads/{SENTINEL}"}, "from main"),
-            ({"LIFECYCLE_ENABLED": "false"}, "lifecycle is disabled"),
-            ({"LIFECYCLE_ENABLED": ""}, "lifecycle is disabled"),
-            ({"STAGING_BASE_DOMAIN": ""}, "repository STAGING_BASE_DOMAIN"),
-            ({"STAGING_BASE_DOMAIN": "  "}, "repository STAGING_BASE_DOMAIN"),
-            ({"OPERATION": "expire"}, "operation on or off"),
-            ({"HOURS": "1.5"}, "integer from 1 to 20"),
-            ({"HOURS": "0"}, "integer from 1 to 20"),
-            ({"HOURS": "21"}, "integer from 1 to 20"),
-            ({"HOURS": f"$(echo {SENTINEL})"}, "integer from 1 to 20"),
-            ({"OPERATION": "off", "RENEW": "true"}, "used with ON"),
-            ({"INITIALIZE": "true"}, "used with OFF"),
-            ({"INITIALIZE": SENTINEL}, "used with OFF"),
-        )
-        for override, error in cases:
-            with self.subTest(override=override):
-                result = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
-                                        env=os.environ | valid | override,
-                                        capture_output=True, text=True, check=False)
-                self.assertEqual(bool(error), result.returncode, result.stderr)
-                self.assertEqual("", result.stdout)
-                self.assertIn(error, result.stderr)
-                self.assertNotIn(SENTINEL, result.stderr)
-
-    def test_wif_allows_only_expected_environment_free_worker_subject_and_events(self):
-        terraform = read("infra/terraform/staging/lifecycle.tf")
-        provider = resource_block(terraform, "google_iam_workload_identity_pool_provider", "github_lifecycle")
-        condition = re.search(r"attribute_condition = <<-EOT\n(.*?)\n  EOT", provider, re.DOTALL).group(1)
-        expression = ast.parse(" ".join(condition.replace("&&", " and ").replace("||", " or ").split()), mode="eval").body
-
-        def evaluate(node, claims):
-            if isinstance(node, ast.BoolOp):
-                values = [evaluate(value, claims) for value in node.values]
-                return all(values) if isinstance(node.op, ast.And) else any(values)
-            if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
-                return evaluate(node.left, claims) == evaluate(node.comparators[0], claims)
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "assertion":
-                return claims.get(node.attr)
-            if isinstance(node, ast.Constant):
-                return node.value
-            raise AssertionError("Unexpected WIF CEL expression")
-
-        claims = {"repository_id": "1252789489", "repository_owner_id": "15733165", "repository": "Xandr1/offertrack",
-                  "ref": "refs/heads/main", "ref_type": "branch", "sub": "repo:Xandr1/offertrack:ref:refs/heads/main",
-                  "workflow_ref": "Xandr1/offertrack/.github/workflows/staging-lifecycle.yml@refs/heads/main", "event_name": "schedule"}
-        for event in ("schedule", "workflow_dispatch"):
-            self.assertTrue(evaluate(expression, dict(claims, event_name=event)))
-            for replacement in ({"repository_id": "other"}, {"repository_owner_id": "other"}, {"repository": "fork/offertrack"},
-                                {"ref": "refs/heads/feature"}, {"ref_type": "tag"},
-                                {"sub": "repo:Xandr1/offertrack:environment:staging"},
-                                {"sub": "repo:Xandr1/offertrack:environment:unrelated"},
-                                {"workflow_ref": "Xandr1/offertrack/.github/workflows/unrelated.yml@refs/heads/main"},
-                                {"event_name": "push"}, {"event_name": "pull_request"}, {"event_name": "workflow_run"}, {"event_name": None}):
-                with self.subTest(event=event, replacement=replacement):
-                    self.assertFalse(evaluate(expression, dict(claims, event_name=event) | replacement))
-
-    def test_workflow_coordination_preserves_release_gate_and_lifecycle_lock_order(self):
-        deploy = read(".github/workflows/deploy-staging.yml")
-        workflow = read(".github/workflows/staging-lifecycle.yml")
-        for text in (workflow, deploy):
-            self.assertIn("group: staging-operations\n      cancel-in-progress: false", text)
-            self.assertIn("environment: staging", text)
-            self.assertIn("id-token: write", text)
-            self.assertNotIn("credentials_json:", text)
-        self.assertLess(deploy.index("Verify successful CI push run for the selected commit"),
-                        deploy.index("Authenticate to Google Cloud"))
-        self.assertLess(deploy.index("lifecycle.py deploy-acquire"), deploy.index("Prepare immutable deployment images"))
-        self.assertIn("always() && steps.lifecycle_lock.outcome == 'success'", deploy)
-        self.assertIn("lifecycle.py deploy-release", deploy)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)

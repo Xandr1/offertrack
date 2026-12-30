@@ -3,10 +3,11 @@
 import { FormEvent, Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
-import { register, resendVerificationEmail } from "@/lib/api";
+import { register } from "@/lib/api";
 import { getRequestErrorMessage } from "@/lib/request-errors";
 import { clearAuthSessionQueries } from "@/lib/auth-session-cache";
 import { useFreshAuthSession } from "@/lib/auth/use-fresh-auth-session";
+import { useVerificationResend } from "@/lib/auth/use-verification-resend";
 import { GoogleAction } from "@/components/auth/google-action";
 import { newPasswordError } from "@/lib/auth/new-password";
 import { NewPasswordField } from "@/components/auth/new-password-field";
@@ -34,8 +35,10 @@ function RegistrationForm() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [sent, setSent] = useState<"registered" | "resent" | null>(null);
-  const resend = resendOnly || sent !== null;
+  const [sent, setSent] = useState(false);
+  const resend = resendOnly || sent;
+  const verification = useVerificationResend(email);
+  const requestError = resend ? verification.error : error;
   const pending = useRef(false);
 
   useEffect(() => {
@@ -46,23 +49,29 @@ function RegistrationForm() {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (session.status !== "unauthenticated" || pending.current) return;
-    const message = !resend && newPasswordError(password);
+    const address = email.trim();
+    if (resend) {
+      if (await verification.resend()) {
+        setEmail(address);
+        setSent(true);
+      }
+      return;
+    }
+    const message = newPasswordError(password);
     if (message) {
       setError(message);
       return;
     }
 
-    const address = email.trim();
     pending.current = true;
     setError(null);
     setIsSubmitting(true);
 
     try {
-      if (resend) await resendVerificationEmail({ email: address });
-      else await register({ email: address, password });
+      await register({ email: address, password });
       setPassword("");
       setEmail(address);
-      setSent(resend ? "resent" : "registered");
+      setSent(true);
     } catch (requestError) {
       setError(getRequestErrorMessage(requestError));
     } finally {
@@ -93,7 +102,7 @@ function RegistrationForm() {
           <>
             <h1 className={textStyles.pageTitle}>Check your email</h1>
             <p className={textStyles.description}>
-              If {email} needs verification, you’ll receive a link to finish setting up your account.
+              Check your inbox at <strong className="font-medium wrap-anywhere">{email}</strong> for a verification link. If you haven’t received it within 5 minutes, check your spam folder.
             </p>
           </>
         ) : resendOnly ? (
@@ -118,6 +127,7 @@ function RegistrationForm() {
                 autoComplete="email"
                 maxLength={255}
                 value={email}
+                disabled={verification.sending}
                 onChange={(event) => setEmail(event.target.value)}
                 type="email"
                 variant="auth"
@@ -128,19 +138,20 @@ function RegistrationForm() {
           {!resend && (
             <NewPasswordField id="register-password" label="Password" value={password} onChange={setPassword} />
           )}
-          {error && <div className={formStyles.error} role="alert">{error}</div>}
-          {sent === "resent" && !isSubmitting && !error && (
-            <p className={textStyles.helper} role="status">New link requested. Check your inbox and spam folder.</p>
+          {requestError && <div className={formStyles.error} role="alert">{requestError}</div>}
+          {sent && verification.message && (
+            <p className={textStyles.helper} role="status">{verification.message}</p>
           )}
-          <Button variant={sent ? "secondary" : "primary"} disabled={isSubmitting} type="submit">
+          <Button variant={sent ? "secondary" : "primary"} disabled={resend ? verification.disabled : isSubmitting} type="submit">
             {resend
-              ? (isSubmitting ? "Requesting link..." : "Resend verification link")
+              ? verification.countdown ?? (verification.sending ? "Requesting link..." : "Resend verification link")
               : (isSubmitting ? "Signing up..." : "Sign up")}
           </Button>
           {sent && (
-            <Button type="button" variant="ghost" disabled={isSubmitting} onClick={() => {
+            <Button type="button" variant="ghost" disabled={verification.sending} onClick={() => {
               setError(null);
-              setSent(null);
+              verification.clearFeedback();
+              setSent(false);
             }}>
               {resendOnly ? "Use a different email" : "Back to registration"}
             </Button>

@@ -161,7 +161,9 @@ Terraform owns:
 - service, job, repository, secret, and service-account IAM; and
 - the initial image digest used to create each resource.
 
-The deployment workflow owns only application revisions:
+The deployment workflow temporarily closes the existing browser routes during
+rollout. Terraform still detects changes to the entire URL map and owns manual
+maintenance. For application revisions the deployment workflow:
 
 - it updates the three service images and both job images by digest;
 - it temporarily creates a zero-traffic `candidate` tag;
@@ -499,6 +501,22 @@ deployment traceable.
 
 ## Deployment workflow and rollback
 
+For routine releases, use **Staging ON or OFF** to activate staging, run
+**Deploy staging**, test the application, then run OFF or let the lease expire.
+Leave `auth_maintenance_enabled=false` in the normal Terraform inputs.
+No Terraform apply is part of a routine deployment.
+
+**One-time upgrade.** Before the first automated rollout, [bootstrap the two
+edge roles](#deployment-edge-role-bootstrap), then review the separate IAM
+bindings with the current manual setting. The deployer needs
+[URL map get/update and backend use](https://cloud.google.com/compute/docs/reference/rest/v1/urlMaps/patch)
+conditioned on the browser map and its four backends, plus project-level
+[`compute.globalOperations.get`](https://cloud.google.com/compute/docs/reference/rest/v1/globalOperations/get)
+to poll the exact operation. Verify those grants during authorized acceptance.
+The lifecycle identity keeps read-only edge access. An existing or default
+manual window stays closed until an operator completes the
+[ordered change window](#ordered-change-window).
+
 `.github/workflows/deploy-staging.yml` is manual-only through
 `workflow_dispatch`. The deploy job accepts only `refs/heads/main` and requires
 the `STAGING_DEPLOY_ENABLED=true` repository-variable kill switch. Before cloud
@@ -509,7 +527,8 @@ The [source dependency OSV check](dependency-security.md) is advisory and runs
 independently of staging operations.
 
 After WIF authentication, deployment acquires the durable lifecycle lock and
-checks that the state is ON, SQL is `ALWAYS/RUNNABLE` with no pending operation,
+checks for an [outstanding URL map write](#recover-a-deployment-window).
+It also checks that the state is ON, SQL is `ALWAYS/RUNNABLE` with no pending operation,
 and the three services use automatic scaling. At least **70 minutes** must
 remain at this check, covering the job's 60-minute timeout plus margin. Before
 migration it checks again for at least **20 minutes**. OFF or an insufficient
@@ -526,7 +545,15 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
 2. reuse immutable tags, building/publishing only missing Core/AI and staging Web variants
    using [image preparation](../scripts/staging/prepare-deployment-images.sh) and
    the canonical Core URL before any candidate or migration;
-3. resolve all three digests, scan each exact registry reference, and pass the aggregate gate;
+3. resolve all three digests, scan each exact registry reference, and pass the
+   aggregate gate with existing availability unchanged. Immediately before AI,
+   verify the exact host and GET probe rules and close both matchers in one
+   fingerprint-checked PATCH unless already closed. Record the intent and
+   [request ID](https://docs.cloud.google.com/compute/docs/reference/rest/v1/urlMaps/patch)
+   before each PATCH and its operation name on acknowledgement. Wait for the operation
+   and bounded routing probes. Web `/register` and Core `/auth/csrf` must
+   return 503 with and without the candidate selector. Web `/login` and Core
+   readiness must still work;
 4. create AI at zero traffic, call its IAM-authenticated health endpoint, then
    promote it and check health at its deterministic URL;
 5. at the pre-migration lease check, pause the schedule, allow 120 seconds
@@ -541,7 +568,62 @@ The [deployment workflow](../.github/workflows/deploy-staging.yml) order is fixe
    promote it;
 10. run bounded staging smoke; update the paused sender to the scanned Core
     digest, verify the reconciled worker, and commit its release marker before
-    enabling the schedule under a valid lease.
+    enabling the schedule under a valid lease;
+11. recheck the active release and enabled schedule. Remove only deployment
+    gates and wait for both application routes to return 200. A manual window
+    instead requires verified 503s. Check the browser outcome in the summary.
+    [Real inbox delivery](auth-security-rollout.md#controlled-delivery-before-reopening)
+    is a separate acceptance exercise.
+
+### Recover a deployment window
+
+Failures before closure leave routing alone. Check the failed step and phase.
+A timeout, cancellation or lost response can leave a PATCH running even while
+both hosts still return 503. A late reopen can expose traffic. Treat routing
+as unknown until reconciled. The runner tries to confirm the terminal result
+and restore closure within its budget. Lock release and abandoned-owner
+takeover preserve unresolved writes. Recovery never replays a reopen.
+
+Before submitting a URL map PATCH, the same process can undo an unsent
+intent if the exact snapshot, owner and request ID still match. It restores
+any previous pending operation with a generation-conditional write. Once
+submission may have started, a missing acknowledgement or empty operation
+lookup cannot clear that evidence.
+
+1. Verify the prior workflow attempt is terminal. If staging is ON with enough
+   lease, **Deploy staging** reconciles a recorded operation under the lock
+   before preparation. A failed or late reopen requires verified closure before
+   a fresh rollout. Manual windows remain closed.
+2. **OFF** and due expiry still pause mail and shut down safely. Use OFF to
+   remove abandoned candidates or reclaim a terminated GitHub owner's lock.
+   ON, renewal, runtime changes and manual routing plans cannot proceed with
+   an outstanding write.
+3. If the operation acknowledgement was lost, staging is OFF or the lease is
+   too short, use the [normal infra shell](#one-time-access-and-git-bash-setup)
+   with the correct domain and an idle lock. Run
+   `python scripts/staging/terraform_apply.py --recover-edge`. This acquires the
+   shared lock without running Terraform. Only the existing infra identity
+   uses [filtered operation lookup](https://docs.cloud.google.com/compute/docs/reference/rest/v1/globalOperations/list)
+   for a missing name. The guard checks the exact request ID, operation name,
+   target and [terminal result](https://docs.cloud.google.com/compute/docs/reference/rest/v1/globalOperations/get).
+   It may restore closure. It verifies the map and both hosts with and without
+   the candidate header before clearing the write. While verified OFF the
+   service health checks wait for ON. Mail release evidence is unchanged.
+4. If the operation is still running, wait and retry. Missing, expired,
+   mismatched or ambiguous operation evidence requires operator investigation.
+   Keep staging OFF if uncertain. Never erase the pending write or use the
+   current HTTP status alone as proof. Once reconciled, activate or renew ON
+   if needed, fix the failed phase and rerun **Deploy staging**.
+
+Both exact catch-all rules must have priority **1001** for automatic recovery.
+Terraform reserves **1000** for operator control. The
+[pinned provider](https://github.com/hashicorp/terraform-provider-google/blob/v7.45.0/google/services/compute/resource_compute_url_map.go#L6214-L6238)
+tracks rule priority but omits rule descriptions. For a security cutover,
+use the guarded `true` plan before deploying. It can also take over a failed
+deployment by changing only those two priorities. Do not apply a `false`
+plan to clear failed deployment gates. ON reports which owner holds the window.
+Mixed rules or unrelated drift require operator investigation and reconciliation
+before retrying. Never edit lifecycle metadata to reopen.
 
 AI failure stops before migration. Migration failure stops before Core and Web.
 Failed candidates leave serving traffic pinned. A smoke failure after promotion
@@ -596,6 +678,19 @@ them. The Python entry point enforces this protocol locally. Raw `terraform appl
 `git tf-staging apply`, Console and direct API writes bypass it. Restrict infra
 impersonation to approved operators. Never invoke those paths for routine changes.
 
+[Plan validation](../scripts/staging/terraform_plan.py) ties the executor,
+targets and lock requirement to a single mode. Use only one mode per command.
+
+| Mode | Terraform credentials | Targets | Lifecycle lock |
+|---|---|---|---|
+| Normal | Infra impersonation | Full plan | Required for apply |
+| `--bootstrap-iam` | Foundation operator | Operation role, lifecycle and infra grants | Unlocked, workflows idle |
+| `--bootstrap-edge-roles` | Foundation operator | Two edge roles only | Required for apply, via infra |
+
+Recovery commands run separately. If apply, verification or a Core reservation
+write is interrupted, follow [lock recovery](#local-lock-and-stuck-routing-recovery)
+before making another change.
+
 ### One-time access and Git Bash setup
 
 Use trusted merged code, Python 3.11+, Terraform 1.15.8, gcloud and the existing
@@ -627,7 +722,9 @@ Never upload or log plan files, JSON, tfvars, access tokens or raw CLI diagnosti
    Both the active gcloud account and Terraform ADC must be authorized to
    impersonate `offertrack-stg-infra@offertrack-staging.iam.gserviceaccount.com`.
    Confirm the local alias sets both [GCS backend and provider impersonation](https://developer.hashicorp.com/terraform/language/backend/gcs#configuration-variables).
-   Use this operator's shell with the same `STAGING_BASE_DOMAIN`.
+   Use this operator's shell with the same `STAGING_BASE_DOMAIN`. For the first
+   automated rollout complete the [edge role bootstrap](#deployment-edge-role-bootstrap)
+   before the normal plan.
 
    ```bash
    set +x
@@ -639,7 +736,8 @@ For each normal apply, use the Python command above with the current local
 inputs. It impersonates infra for the backend and provider. Review the
 configuration and sanitized summary before typing `apply`. For IAM, check the
 principal, scope, role and permission changes. Resolve unknown inputs first.
-The guard rejects conditional grants outside the protected bootstrap set.
+The guard accepts conditional grants only for the protected bootstrap and
+the exact [deployer browser resources](#deployment-workflow-and-rollback).
 Planning and approval leave expiry free to run. Any intervening lifecycle
 write invalidates approval. The guard checks and applies the same saved plan
 under the shared lock, verifies the result, then unlocks. Rerun after stale
@@ -650,7 +748,41 @@ out of tfvars. The guard preserves a deployed name only for an unchanged
 service and verifies the replan. `No changes` ends without approval. Changed
 templates get a fresh revision while the prior serving route stays pinned.
 
+### Deployment edge role bootstrap
+
+The infra account has role viewer access. Keep it that way. With the existing
+lifecycle object initialized and workflows idle, a foundation operator needs
+approved short-lived ADC for the existing backend and custom role creation,
+plus permission to impersonate infra for the lifecycle lock. Use the same
+staging domain, current inputs and state as [above](#one-time-access-and-git-bash-setup).
+Do not initialize a new state or rerun the unlocked lifecycle bootstrap.
+
+```bash
+set +x
+unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT
+terraform -chdir=infra/terraform/staging init -reconfigure -input=false -lockfile=readonly
+python scripts/staging/terraform_apply.py --bootstrap-edge-roles --var-file runtime.local.tfvars
+```
+
+Approve creation only in `offertrack-staging`. Check the displayed permissions
+for `offertrackStgDeploymentEdge` (`compute.urlMaps.get`, `compute.urlMaps.update`,
+`compute.backendServices.use`) and `offertrackStgEdgeOperation`
+(`compute.globalOperations.get`). The guard targets these two roles, accepts
+unchanged matching roles on retry and applies the reviewed plan under the
+generation-checked lock. It refuses role edits, replacements and bindings.
+For an interrupted apply follow [lock recovery](#local-lock-and-stuck-routing-recovery).
+
+End the privileged session. After propagation, use the normal infra shell and
+`git tf-staging init -reconfigure -input=false -lockfile=readonly`, then
+`python scripts/staging/terraform_apply.py --var-file runtime.local.tfvars`.
+Review the IAM-only plan for the deployer, with five exact resource conditions
+and one operation-read binding. Keep maintenance and all runtime inputs unchanged.
+Never grant role administration to infra or deployer.
+
 ### Ordered change window
+
+Use this exceptional procedure for infrastructure changes, incompatible auth
+releases or controlled delivery acceptance that must finish before reopening.
 
 1. **Close maintenance.** While OFF or ON, apply IAM separately, then set
    only `auth_maintenance_enabled=true` with existing runtime inputs. Verify
@@ -830,14 +962,42 @@ Before enabling the deployment workflow:
 8. Execute `offertrack-stg-migrate` and require success before accepting Core or
    Web as usable. A first environment has no prior application revision to
    preserve; subsequent releases must use the workflow.
-9. In Google OAuth, register the exact callback
-   `https://api.staging.<domain>/login/oauth2/code/google`
-   and the exact staging Web origin where the OAuth client requires it.
+9. [Register the Google callback](#google-oauth-client) on the existing staging client.
 10. Run the workflow or equivalent candidate rollout once, then complete the
     real-browser OAuth/cookie/CSRF acceptance check.
 
 Do not claim a deployment until Terraform apply, role bootstrap, migration job,
 service rollout, and real staging checks have actually run.
+
+## Google OAuth client
+
+For `staging_base_domain` and `STAGING_BASE_DOMAIN` set to `myoffertrack.com`,
+both Google buttons on `https://staging.myoffertrack.com` start at
+`https://api.staging.myoffertrack.com/auth/oauth2/google/start`. Spring sends
+the user to Google and handles the callback on Core. Terraform supplies
+`GOOGLE_REDIRECT_URI=https://api.staging.<domain>/login/oauth2/code/google`.
+Core startup, lifecycle preflight and candidate checks require this exact
+callback for the configured domain.
+
+For `redirect_uri_mismatch`, an authorized operator should:
+
+1. Privately match the **serving Core revision's** `GOOGLE_CLIENT_ID` to
+   Terraform's `google_oauth_client_id`. Verify its callback value too. Resolve
+   any drift through the guarded configuration workflow. Never dump environment
+   variables, authorization URLs, cookies, client secrets, codes, state or tokens.
+2. Select the project that owns that ID in Google Cloud Console. Open
+   [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients)
+   and select the existing **Web application** with the exact client ID.
+   The display name alone is insufficient.
+3. Under **Authorized redirect URIs**, choose **Add URI**, enter
+   `https://api.staging.myoffertrack.com/login/oauth2/code/google` and **Save**.
+   [Google requires an exact match](https://developers.google.com/identity/protocols/oauth2/web-server),
+   including scheme, case, path and absence of a trailing slash. The entry
+   point, Web origin and Authorized JavaScript origins cannot substitute for
+   the callback. Preserve other approved URIs and existing credentials.
+4. After propagation and reopening, use [authorized browser acceptance](auth-security-rollout.md#real-browser-acceptance)
+   to check both buttons, eligible new and returning accounts, `/dashboard`
+   and the safe `/login?oauthError=google` failure path. Record outcomes only.
 
 ## On-demand lifecycle
 
@@ -855,7 +1015,11 @@ the Terraform backend. Terraform manages the private bucket and grants.
 Only authorized workers and the infra guard update the object using GCS
 generation preconditions. A conflict stops the operation. The object holds
 ownership, lease timestamps, retry and drain evidence and the verified mail
-release. A routing reservation temporarily binds the original and approved
+release. [Lifecycle state handling](../scripts/staging/lifecycle_state.py)
+validates v1 snapshots and fences lock updates by object generation.
+An optional `edge_write` records the close or reopen intent, request
+UUID and acknowledged operation name independently of lock ownership.
+A routing reservation temporarily binds the original and approved
 Core states to the lock. Never store credentials, runtime settings or database
 contents here. Uniform bucket IAM, public access prevention, seven-day soft
 deletion, `prevent_destroy` and `force_destroy=false` protect recovery.
@@ -1184,6 +1348,7 @@ share the remaining job budget, reserving three minutes for cleanup in the
 | Incomplete mail-aware deployment or stale sender | Keep maintenance; normal ON may restore infrastructure under maintenance with mail paused. Reconcile abandoned candidate tags through OFF, activate again, and rerun the ordered release. Do not edit the release marker to authorize old images. |
 | Cloud Run UpdateService denies `iam.serviceAccounts.actAs` during OFF | Verify the affected runtime identity in Audit Logs. Reconcile its service-account binding through Terraform while workflows are idle. After IAM propagation, check for scheduled recovery. If still stopping, run ordinary OFF without initialization and require **OFF verified**. |
 | Workflow/runner interruption | Wait for/cancel the previous GitHub attempt and confirm it is terminal; the next workflow verifies that status before taking its lock. Do not manually clear a live lock. |
+| Unresolved browser routing | Follow [deployment window recovery](#recover-a-deployment-window) before ON or changing routes. OFF remains available. |
 | `publish-result` failure | The observed deadline passed before the worker could report ON or an unexpired lease. Check the latest lifecycle outcome because another attempt may have renewed the lease. Verify OFF from a subsequent scheduled reconciliation, or use approved manual OFF on `main` and verify its outcome if shutdown is needed. |
 | Expired lease during deployment | Running deployment keeps the lock; scheduled OFF waits. After completion it shuts down, unless an explicit renewal actually completed first. |
 | Failed candidate left tags | OFF clears them while preserving stable traffic; then ON and deployment can proceed. |
@@ -1194,7 +1359,7 @@ share the remaining job budget, reserving three minutes for cleanup in the
 For an actual SQL outage, billing suspension, failed migration, or application
 health failure, repair the cause through existing authorized procedures. Never
 recover by deleting SQL/state, rolling back the auth session schema, granting
-broad admin to lifecycle, or clearing maintenance automatically.
+broad admin to lifecycle, or bypassing the verified deployment or manual gates.
 
 ### Live verification and cost comparison
 

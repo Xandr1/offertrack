@@ -18,7 +18,7 @@ export class ApiError extends Error {
   status: number;
   body: string;
 
-  constructor(status: number, body: string) {
+  constructor(status: number, body: string, readonly retryAfter: string | null = null) {
     super(body || `Request failed with status ${status}`);
     this.name = "ApiError";
     this.status = status;
