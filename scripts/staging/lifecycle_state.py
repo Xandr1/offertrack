@@ -201,17 +201,19 @@ class LifecycleState:
         self.check_owner(edge=True)
         previous = self.state.get("edge_write")
         candidate = self.candidate(edge_write=write)
-        acknowledged = None
+        generation = None
         try:
-            acknowledged = self._persist(candidate, self.generation)
+            generation = self._persist(candidate, self.generation)
             self.check_owner(edge=True)
             return previous
         except (Exception, KeyboardInterrupt):
-            # Only this execution knows PATCH hasn't started. A lost GCS
-            # acknowledgement requires the exact snapshot, owner and request ID.
-            current, generation = self.store.read()
-            if current == candidate and (acknowledged is None or generation == acknowledged):
-                self._persist(self.candidate(edge_write=previous), generation)
+            # PATCH hasn't started. The acknowledged generation fences rollback
+            # even if reads fail. Only a lost acknowledgement needs a snapshot check.
+            if generation is None:
+                current, generation = self.store.read()
+                if current != candidate:  # Includes the lock owner and request ID.
+                    raise
+            self._persist(self.candidate(edge_write=previous), generation)
             raise
 
     def resume(self, operation, *, expected_generation=None):

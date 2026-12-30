@@ -272,12 +272,12 @@ class MaintenanceTest(LifecycleCase):
                     patches = http.resource_writes()
                     previous = http.state.get("edge_write")
                     read, write = deployment.store.read, deployment.store.write
-                    failed = False
+                    failed_reads = 0
 
                     def ownership():
-                        nonlocal failed
-                        if fault == "read" and not failed and http.state.get("edge_write") != previous:
-                            failed = True
+                        nonlocal failed_reads
+                        if fault == "read" and failed_reads < 2 and http.state.get("edge_write") != previous:
+                            failed_reads += 1
                             raise cloud.ApiFailure(503)
                         return read()
 
@@ -297,12 +297,14 @@ class MaintenanceTest(LifecycleCase):
                     self.assertIsNone(http.state["lock"])
                     self.assertEqual(previous, http.state.get("edge_write"))
                     self.assertEqual(patches, http.resource_writes())
+                    if fault == "read":
+                        self.assertEqual(1, failed_reads, "Rollback must not require a second GCS read")
                     http.defer_edge = False
                     self.prepare_deploy(http).deploy_maintenance()
                     self.assertTrue(http.maintenance)
 
     def test_lost_intent_ack_cannot_overwrite_a_conflicting_snapshot(self):
-        for conflict in ("owner", "intent", "operation", "generation"):
+        for conflict in ("owner", "intent", "request_id", "operation", "generation"):
             with self.subTest(conflict=conflict):
                 http = FakeHttp(True)
                 http.maintenance = False
@@ -319,6 +321,8 @@ class MaintenanceTest(LifecycleCase):
                         http.state["lock"]["attempt"] = "2"
                     elif conflict == "intent":
                         http.state["edge_write"]["intent"] = "reopen"
+                    elif conflict == "request_id":
+                        http.state["edge_write"]["request_id"] = "77777777-1111-4444-8111-0123456789ab"
                     elif conflict == "operation":
                         http.state["edge_write"]["operation"] = "edge-change-1"
                     raise cloud.ApiFailure(503)
@@ -331,8 +335,9 @@ class MaintenanceTest(LifecycleCase):
                 self.assertFalse(http.resource_writes())
 
     def test_edge_write_keeps_last_acknowledged_generation_on_interruption(self):
-        for failure in ("intent", "ack", "stale"):
+        for failure in ("intent", "ack", "stale", "new-owner"):
             with self.subTest(failure=failure):
+                concurrent = failure in ("stale", "new-owner")
                 http = FakeHttp(True)
                 http.maintenance = False
                 deployment = self.prepare_deploy(http)
@@ -344,15 +349,19 @@ class MaintenanceTest(LifecycleCase):
                                   (failure == "ack" and write["operation"])):
                         raise KeyboardInterrupt
                     saved = original(snapshot, generation)
-                    if write and failure == "stale":
+                    if write and concurrent:
                         http.generation += 1
+                        if failure == "new-owner":
+                            http.state["lock"]["attempt"] = "2"
                     return saved
 
                 with patch.object(deployment.store, "write", side_effect=interrupt), self.assertRaises(
-                        lc.Failure if failure == "stale" else KeyboardInterrupt):
+                        lc.Failure if concurrent else KeyboardInterrupt):
                     deployment.deploy_maintenance()
                 deployment.cleanup_lock(operation_failed=True)
                 self.assertEqual(int(failure == "ack"), len(http.resource_writes()))
+                if failure == "new-owner":
+                    self.assertEqual("2", http.state["lock"]["attempt"])
                 if failure == "intent":
                     self.assertIsNone(http.state.get("edge_write"))
                 else:
