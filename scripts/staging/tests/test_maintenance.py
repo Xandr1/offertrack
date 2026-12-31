@@ -154,6 +154,7 @@ class MaintenanceTest(LifecycleCase):
         old = self.prepare_deploy(http)
         with self.assertRaises(lc.Failure):
             old.deploy_maintenance()
+        self.assertEqual(90, self.clock.seconds)
         self.assertFalse(http.maintenance)
         write = http.state.get("edge_write")
         self.assertIsNotNone(write)
@@ -443,6 +444,40 @@ class MaintenanceTest(LifecycleCase):
                     deployment.deploy_maintenance()
                 self.assertFalse(http.resource_writes())
 
+    def test_deploy_maintenance_budget_and_routing_timeout_depend_on_existing_owner(self):
+        for owner, seconds in ((None, 300), ("manual", 180), ("deployment", 180)):
+            with self.subTest(owner=owner):
+                self.clock = Clock()
+                http = FakeHttp(True)
+                http.maintenance = owner is not None
+                if owner == "deployment":
+                    for matcher in http.edge["pathMatchers"]:
+                        matcher["routeRules"][-1]["priority"] = DEPLOYMENT_GATE
+                deployment = self.prepare_deploy(http)
+                deployment.deadline = seconds
+                with self.assertRaisesRegex(lc.Failure, "Workflow time budget"):
+                    deployment.deploy_maintenance()
+                self.assertFalse(http.resource_writes())
+                self.assertNotIn("edge_write", http.state)
+
+                deployment.deadline += 1
+                http.failure = ("GET", "/register", 502)
+                with self.assertRaisesRegex(lc.Failure, "Timed out during browser routing propagation"):
+                    deployment.deploy_maintenance()
+                self.assertEqual(seconds, self.clock.seconds)
+                self.assertEqual(int(owner is None), len(http.resource_writes()))
+
+    def test_recovery_closing_after_late_reopen_keeps_normal_routing_timeout(self):
+        http, deployment = self.pending_reopen("503")
+        http.finish_edge("edge-change-2")
+        http.defer_edge = False
+        http.failure = ("GET", "/register", 502)
+        start = self.clock.seconds
+        with self.assertRaisesRegex(lc.Failure, "Timed out during browser routing propagation"):
+            deployment.recover_edge()
+        self.assertEqual(180, self.clock.seconds - start)
+        self.assertEqual("edge-change-3", http.state["edge_write"]["operation"])
+
     def test_deploy_requires_operation_success_and_effective_routing_on_both_hosts(self):
         for fault in ("propagating", "stuck", "probe", "head", "error", "conflict"):
             with self.subTest(fault=fault):
@@ -456,7 +491,7 @@ class MaintenanceTest(LifecycleCase):
                     if fault == "conflict" and method == "PATCH":
                         http.edge["fingerprint"] = "2"
                     if url.endswith("/auth/csrf") and kwargs["headers"]:
-                        if fault == "stuck" or (fault == "propagating" and self.clock.seconds < 10):
+                        if fault == "stuck" or (fault == "propagating" and self.clock.seconds < 210):
                             return 200
                     if url.endswith("/login") and fault == "probe":
                         raise cloud.ApiFailure(503)
@@ -471,13 +506,21 @@ class MaintenanceTest(LifecycleCase):
                 with patch.object(http, "request", side_effect=request):
                     if fault == "propagating":
                         deployment.deploy_maintenance()
-                        self.assertEqual(10, self.clock.seconds)
+                        self.assertEqual(210, self.clock.seconds)
+                        self.assertNotIn("edge_write", http.state)
                     else:
                         with self.assertRaises(lc.Failure) as failure:
                             deployment.deploy_maintenance()
                         self.assertNotIn(SENTINEL, str(failure.exception))
                         self.assertEqual("deploy", http.state["phase"])
-                self.assertLessEqual(self.clock.seconds, 180)
+                if fault in ("stuck", "probe"):
+                    self.assertEqual(300, self.clock.seconds)
+                    deployment.cleanup_lock(operation_failed=True)
+                    operation = http.edge_operations["edge-change-1"]
+                    self.assertEqual({"intent": "close", "operation": operation["name"],
+                                      "request_id": operation["clientOperationId"]}, http.state["edge_write"])
+                elif fault != "propagating":
+                    self.assertEqual(0, self.clock.seconds)
                 self.assertEqual(1, len(http.resource_writes()))
 
     def test_reopening_rechecks_ownership_lease_budget_and_restores_failed_routes(self):
@@ -511,8 +554,11 @@ class MaintenanceTest(LifecycleCase):
                             http.schedule["state"] = "PAUSED"
                     return response
 
+                start = self.clock.seconds
                 with patch.object(http, "request", side_effect=request), self.assertRaises(
                         KeyboardInterrupt if fault == "cancel" else lc.Failure):
                     deployment.deploy_complete(http.release_expected())
+                if fault == "propagation":
+                    self.assertEqual(180, self.clock.seconds - start)
                 self.assertTrue(http.maintenance)
                 self.assertEqual(3 if fault in ("propagation", "cancel") else 1, len(http.resource_writes()))

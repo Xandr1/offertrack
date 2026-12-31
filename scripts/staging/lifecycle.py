@@ -24,7 +24,7 @@ from cloud import ApiFailure, Failure, Http, access_token, require
 from lifecycle_state import (INFRA, JOB, LOCK_RELEASE_WARNING, MAIL_JOB, NUMBER, PHASES, PROJECT,
                              REGION, REPO, RUN_OPERATION, SERVICES, LifecycleState, MissingState,
                              instant, stamp, utcnow)
-from maintenance import BrowserEdge
+from maintenance import BrowserEdge, ROUTING_PROPAGATION_SECONDS
 
 SQL = "offertrack-stg-postgres"
 PARENT = f"projects/{PROJECT}/locations/{REGION}"
@@ -34,6 +34,7 @@ MAIL_URL = RUN + SCHEDULE_NAME
 SCHEDULE_URL = "https://cloudscheduler.googleapis.com/v1/" + SCHEDULE_NAME
 MAIL_INVOKER = f"offertrack-stg-mail-invoker@{PROJECT}.iam.gserviceaccount.com"
 MAIL_DISPATCH_GRACE_SECONDS = 120
+DEPLOY_CLOSURE_PROPAGATION_SECONDS = 300
 SQL_PENDING_SECONDS = 1200
 SQL_ACTIVATION_SECONDS = 1200
 SQL_API = f"https://sqladmin.googleapis.com/v1/projects/{PROJECT}"
@@ -333,11 +334,11 @@ class Lifecycle(LifecycleState):
         self.save(edge_write=write)
         require(self.edge.wait(write), "URL map update failed. Reconcile before continuing")
 
-    def ensure_closed(self, edge, owner, *, offline=False):
+    def ensure_closed(self, edge, owner, *, offline=False, propagation_seconds=ROUTING_PROPAGATION_SECONDS):
         if owner is None:
             self.write_edge(edge, True)
             owner = "deployment"
-        self.edge.verify(owner, offline=offline)
+        self.edge.verify(owner, offline=offline, propagation_seconds=propagation_seconds)
         self.check_owner(edge=True)
         if self.state.get("edge_write"):
             self.save(edge_write=None)
@@ -368,8 +369,10 @@ class Lifecycle(LifecycleState):
         self.require_settled_edge()
         require(self.state["phase"] == "deploy", "Deployment preparation is incomplete")
         self.require_active_lease(minutes=20)
-        self.budget(180)
-        owner = self.ensure_closed(*self.edge.read())
+        edge, owner = self.edge.read()
+        propagation_seconds = DEPLOY_CLOSURE_PROPAGATION_SECONDS if owner is None else ROUTING_PROPAGATION_SECONDS
+        self.budget(propagation_seconds)
+        owner = self.ensure_closed(edge, owner, propagation_seconds=propagation_seconds)
         self.require_active_lease(minutes=20)
         self.phase_start("deploy-maintenance")
         print(f"staging-lifecycle: verified {owner} maintenance")

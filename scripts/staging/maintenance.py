@@ -12,6 +12,8 @@ from cloud import ApiFailure, require
 MANUAL_GATE = 1000
 DEPLOYMENT_GATE = 1001
 GATE_OWNERS = {MANUAL_GATE: "manual", DEPLOYMENT_GATE: "deployment"}
+URL_MAP_OPERATION_SECONDS = 90
+ROUTING_PROPAGATION_SECONDS = 180
 OPERATION_NAME = r"[a-zA-Z0-9_-]{1,128}"
 FAULT = {"abort": {"httpStatus": 503, "percentage": 100}}
 PROBES = {
@@ -130,10 +132,10 @@ class BrowserEdge:
             require(result.get("name") == name, "URL map operation name changed")
             return result if result["status"] == "DONE" else None
 
-        result = self.client.poll(finished, 90, "URL map update")
+        result = self.client.poll(finished, URL_MAP_OPERATION_SECONDS, "URL map update")
         return "error" not in result and not result.get("httpErrorStatusCode") and not result.get("httpErrorMessage")
 
-    def verify(self, owner, *, offline=False):
+    def verify(self, owner, *, offline=False, propagation_seconds=ROUTING_PROPAGATION_SECONDS):
         require(not offline or owner, "Cannot verify open traffic while OFF")
 
         def routed():
@@ -155,5 +157,5 @@ class BrowserEdge:
             self.client.budget()
             return self.client.http.health("https://" + self.hosts["core"] + "/actuator/health/readiness", {}, "UP")
 
-        self.client.poll(routed, 180, "browser routing propagation")
+        self.client.poll(routed, propagation_seconds, "browser routing propagation")
         require(self.read()[1] == owner, "Browser maintenance changed during propagation")
